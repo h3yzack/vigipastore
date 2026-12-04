@@ -1,4 +1,4 @@
-"""Generate draft v1 test data. Fixed values are exclusively for tests.
+"""Generate version 1 reference data. Fixed values are exclusively for tests.
 
 Requires PyNaCl 1.6.2 and argon2-cffi 25.1.0; output is not production code.
 """
@@ -10,6 +10,9 @@ import struct
 from argon2.low_level import Type, hash_secret_raw
 from nacl import bindings, pwhash
 from nacl.exceptions import CryptoError
+
+if not __debug__:
+    raise RuntimeError('Reference checks require assertions; do not use python -O')
 
 
 def u16(value): return struct.pack('>H', value)

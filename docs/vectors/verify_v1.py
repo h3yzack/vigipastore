@@ -1,4 +1,4 @@
-"""Cross-check the draft fixture with OpenSSL and PyCryptodome.
+"""Cross-check the version 1 fixture with OpenSSL and PyCryptodome.
 
 Requires PyCryptodome 4.7.0 and the openssl executable. Uses test-only secrets.
 """
@@ -9,6 +9,9 @@ from pathlib import Path
 import subprocess
 
 from Crypto.Cipher import ChaCha20_Poly1305
+
+if not __debug__:
+    raise RuntimeError('Reference checks require assertions; do not use python -O')
 
 v = json.loads(Path(__file__).with_name('v1-test-vector.json').read_text())
 raw = lambda name: bytes.fromhex(v[name])
