@@ -1,0 +1,423 @@
+use crate::{Error, Result};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) const MAX_PLAINTEXT: usize = 1_048_576;
+pub(crate) const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 16;
+pub(crate) const MAX_RECORDS: usize = 100_000;
+pub(crate) const MAX_BACKUP: usize = 268_435_456;
+const MAX_MANIFEST: usize = 28 + 48 * MAX_RECORDS;
+
+/// Explicit parameters are mandatory. There is no unmeasured creation default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KdfParams {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+impl KdfParams {
+    pub fn validate(&self) -> Result<()> {
+        if !(19_456..=262_144).contains(&self.memory_kib)
+            || !(2..=10).contains(&self.iterations)
+            || !(1..=4).contains(&self.parallelism)
+        {
+            return Err(Error::ResourceLimit);
+        }
+        argon2::Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
+            .map_err(|_| Error::InvalidFormat)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct Header([u8; 96]);
+
+impl Header {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let bytes: [u8; 96] = bytes.try_into().map_err(|_| Error::InvalidFormat)?;
+        if &bytes[..8] != b"VPGVLT01" || bytes[84..] != [0; 12] {
+            return Err(Error::InvalidFormat);
+        }
+        for offset in [8, 10, 12, 14] {
+            if bytes[offset..offset + 2] != [0, 1] {
+                return Err(Error::UnsupportedFormat);
+            }
+        }
+        let header = Self(bytes);
+        header.params().validate()?;
+        Ok(header)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 96] {
+        &self.0
+    }
+
+    pub fn vault_id(&self) -> [u8; 16] {
+        self.0[16..32].try_into().expect("fixed header field")
+    }
+
+    pub fn params(&self) -> KdfParams {
+        KdfParams {
+            memory_kib: read_u32(&self.0[48..52]),
+            iterations: read_u32(&self.0[52..56]),
+            parallelism: read_u32(&self.0[56..60]),
+        }
+    }
+}
+
+fn read_u32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().expect("bounded four-byte field"))
+}
+
+/// Encrypted database row. Construction and use both validate lengths because
+/// callers may modify the public ciphertext between operations.
+#[derive(Clone)]
+pub struct EncryptedRecord {
+    pub id: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+impl EncryptedRecord {
+    pub fn parse(id: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Self> {
+        let id = id.try_into().map_err(|_| Error::InvalidFormat)?;
+        let nonce = nonce.try_into().map_err(|_| Error::InvalidFormat)?;
+        validate_ciphertext(ciphertext.len())?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(ciphertext.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        output.extend_from_slice(ciphertext);
+        Ok(Self {
+            id,
+            nonce,
+            ciphertext: output,
+        })
+    }
+}
+
+pub(crate) fn validate_ciphertext(len: usize) -> Result<()> {
+    if len > MAX_CIPHERTEXT {
+        return Err(Error::ResourceLimit);
+    }
+    if len < 16 {
+        return Err(Error::InvalidFormat);
+    }
+    Ok(())
+}
+
+/// Plaintext owned by the caller. Drop wipes owned strings on a best-effort
+/// basis; external copies, allocator/OS copies and crash dumps are not covered.
+pub struct Record {
+    pub login: String,
+    pub notes: String,
+    pub password: String,
+    pub tags: Vec<String>,
+    pub title: String,
+    pub website: String,
+}
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Record([REDACTED])")
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        self.login.zeroize();
+        self.notes.zeroize();
+        self.password.zeroize();
+        self.tags.zeroize();
+        self.title.zeroize();
+        self.website.zeroize();
+    }
+}
+
+// Parser-owned strings also need cleanup on rejection, before a Record exists.
+struct JsonInput(serde_json::Value);
+impl Drop for JsonInput {
+    fn drop(&mut self) {
+        fn wipe(value: serde_json::Value) {
+            match value {
+                serde_json::Value::String(mut text) => text.zeroize(),
+                serde_json::Value::Array(items) => items.into_iter().for_each(wipe),
+                serde_json::Value::Object(items) => {
+                    for (mut key, value) in items {
+                        key.zeroize();
+                        wipe(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        wipe(std::mem::take(&mut self.0));
+    }
+}
+
+impl Record {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PLAINTEXT {
+            return Err(Error::ResourceLimit);
+        }
+        // Bound nesting before the JSON library allocates containers. Delimiters
+        // inside strings are not containers; the JSON parser checks all syntax.
+        let (mut depth, mut in_string, mut escaped) = (0u32, false, false);
+        for &byte in bytes {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        if depth > 2 {
+                            return Err(Error::InvalidFormat);
+                        }
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1).ok_or(Error::InvalidFormat)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut input = JsonInput(serde_json::from_slice(bytes).map_err(|_| Error::InvalidFormat)?);
+        let obj = input.0.as_object_mut().ok_or(Error::InvalidFormat)?;
+        if obj.len() != 6 {
+            return Err(Error::InvalidFormat);
+        }
+        let mut output = Self {
+            login: String::new(),
+            notes: String::new(),
+            password: String::new(),
+            tags: Vec::new(),
+            title: String::new(),
+            website: String::new(),
+        };
+        // Move strings into their wiping owner, including on a subsequent error.
+        for (name, target) in [
+            ("login", &mut output.login),
+            ("notes", &mut output.notes),
+            ("password", &mut output.password),
+            ("title", &mut output.title),
+            ("website", &mut output.website),
+        ] {
+            let value = obj.get_mut(name).ok_or(Error::InvalidFormat)?;
+            if !value.is_string() {
+                return Err(Error::InvalidFormat);
+            }
+            if let serde_json::Value::String(text) = value.take() {
+                *target = text;
+            }
+        }
+        let tags = obj
+            .get_mut("tags")
+            .and_then(|v| v.as_array_mut())
+            .ok_or(Error::InvalidFormat)?;
+        if tags.len() > 128 {
+            return Err(Error::ResourceLimit);
+        }
+        output
+            .tags
+            .try_reserve_exact(tags.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        for value in tags {
+            if !value.is_string() {
+                return Err(Error::InvalidFormat);
+            }
+            if let serde_json::Value::String(text) = value.take() {
+                output.tags.push(text);
+            }
+        }
+        // Equality rejects duplicate keys, redundant escapes, whitespace, wrong
+        // property order and all other noncanonical encodings, without trusting
+        // the library's duplicate-key or map-order behavior.
+        if output.canonical_bytes()?.as_slice() != bytes {
+            return Err(Error::InvalidFormat);
+        }
+        Ok(output)
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.title.is_empty() {
+            return Err(Error::InvalidFormat);
+        }
+        if self.tags.len() > 128 {
+            return Err(Error::ResourceLimit);
+        }
+        // Only fixed ASCII field names and string values are supported. JCS's
+        // number formatting and arbitrary UTF-16 property sorting are not needed.
+        let mut length = 0usize;
+        let mut measure = |bytes: &[u8]| -> Result<()> {
+            length = length
+                .checked_add(bytes.len())
+                .ok_or(Error::ResourceLimit)?;
+            if length > MAX_PLAINTEXT {
+                return Err(Error::ResourceLimit);
+            }
+            Ok(())
+        };
+        self.write_canonical(&mut measure)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| Error::ResourceLimit)?;
+        self.write_canonical(&mut |part| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    fn write_canonical(&self, write: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        write(b"{\"login\":")?;
+        write_string(&self.login, write)?;
+        write(b",\"notes\":")?;
+        write_string(&self.notes, write)?;
+        write(b",\"password\":")?;
+        write_string(&self.password, write)?;
+        write(b",\"tags\":[")?;
+        for (i, tag) in self.tags.iter().enumerate() {
+            if i != 0 {
+                write(b",")?;
+            }
+            write_string(tag, write)?;
+        }
+        write(b"],\"title\":")?;
+        write_string(&self.title, write)?;
+        write(b",\"website\":")?;
+        write_string(&self.website, write)?;
+        write(b"}")
+    }
+}
+
+fn write_string(text: &str, write: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    write(b"\"")?;
+    let hex = b"0123456789abcdef";
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        let escape: Option<&[u8]> = match byte {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            8 => Some(b"\\b"),
+            9 => Some(b"\\t"),
+            10 => Some(b"\\n"),
+            12 => Some(b"\\f"),
+            13 => Some(b"\\r"),
+            0..=31 => Some(&[]),
+            _ => None,
+        };
+        if let Some(escape) = escape {
+            write(&text.as_bytes()[start..i])?;
+            if escape.is_empty() {
+                write(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex[(byte / 16) as usize],
+                    hex[(byte % 16) as usize],
+                ])?;
+            } else {
+                write(escape)?;
+            }
+            start = i + 1;
+        }
+    }
+    write(&text.as_bytes()[start..])?;
+    write(b"\"")
+}
+
+#[derive(Clone)]
+pub struct Inventory {
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) tag: [u8; 32],
+}
+
+impl Inventory {
+    pub fn parse(manifest: &[u8], tag: &[u8]) -> Result<Self> {
+        if manifest.len() > MAX_MANIFEST {
+            return Err(Error::ResourceLimit);
+        }
+        if manifest.len() < 28 || &manifest[..8] != b"VPGMAN01" {
+            return Err(Error::InvalidFormat);
+        }
+        let count = read_u32(&manifest[24..28]) as usize;
+        if count > MAX_RECORDS {
+            return Err(Error::ResourceLimit);
+        }
+        if manifest.len() != 28 + 48 * count {
+            return Err(Error::InvalidFormat);
+        }
+        let tag = tag.try_into().map_err(|_| Error::InvalidFormat)?;
+        let mut previous: Option<&[u8]> = None;
+        for entry in manifest[28..].as_chunks::<48>().0 {
+            if previous.is_some_and(|id| id >= &entry[..16]) {
+                return Err(Error::InvalidFormat);
+            }
+            previous = Some(&entry[..16]);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(manifest.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        bytes.extend_from_slice(manifest);
+        Ok(Self {
+            manifest: bytes,
+            tag,
+        })
+    }
+
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+    pub fn tag(&self) -> &[u8; 32] {
+        &self.tag
+    }
+}
+
+pub(crate) fn manifest(vault_id: &[u8; 16], records: &[EncryptedRecord]) -> Result<Vec<u8>> {
+    if records.len() > MAX_RECORDS {
+        return Err(Error::ResourceLimit);
+    }
+    let mut size = 284usize;
+    let mut previous = None;
+    for row in records {
+        validate_ciphertext(row.ciphertext.len())?;
+        size = size
+            .checked_add(92 + row.ciphertext.len())
+            .ok_or(Error::ResourceLimit)?;
+        if size > MAX_BACKUP {
+            return Err(Error::ResourceLimit);
+        }
+        if previous.is_some_and(|id| id >= row.id) {
+            return Err(Error::InvalidFormat);
+        }
+        previous = Some(row.id);
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(28 + 48 * records.len())
+        .map_err(|_| Error::ResourceLimit)?;
+    output.extend_from_slice(b"VPGMAN01");
+    output.extend_from_slice(vault_id);
+    output.extend_from_slice(&(records.len() as u32).to_be_bytes());
+    for row in records {
+        let mut hash = Sha256::new();
+        hash.update(row.id);
+        hash.update(row.nonce);
+        hash.update((row.ciphertext.len() as u32).to_be_bytes());
+        hash.update(&row.ciphertext);
+        output.extend_from_slice(&row.id);
+        output.extend_from_slice(&hash.finalize());
+    }
+    Ok(output)
+}
