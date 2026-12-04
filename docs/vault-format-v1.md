@@ -56,6 +56,8 @@ The record associated data is ASCII `VPGREC01`, followed by the 16-byte vault ID
 
 For the draft, bound one plaintext record to 1 MiB, at most 128 tags, and vault records to 100,000; bound ciphertext and aggregate backup input before allocating. These are design limits, not benchmarked defaults. Ciphertext includes the 16-byte authentication tag. On invalid authentication, fail the operation without showing partial plaintext. Existing records remain unchanged after failed writes.
 
+**Integrity blocker:** Per-record authentication does not authenticate the set of records. An attacker who can modify the database can remove an entire row, or replace a row with an older valid version, without invalidating the remaining ciphertext. Before format freeze, specify and test a vault-wide authenticated inventory that detects missing, substituted and unexpected records and is updated atomically with record changes. A valid old database including its old inventory can still be replayed when there is no trusted external state; document that limitation. Do not claim the current schema detects deletion or rollback.
+
 ## Backup container
 
 The backup is a standalone encrypted logical snapshot. Its first 8 bytes are ASCII `VPGBKP01`, followed by a 4-byte big-endian header length (96), the vault header, a 4-byte wrapped-key length (48), the wrapped key, a random 24-byte backup nonce, an 8-byte big-endian ciphertext length and ciphertext including a 16-byte tag. Derive a distinct 32-byte backup key using HKDF-SHA-256 with vault ID as salt and ASCII `vigipastore/v1/backup` as info. Associated data comprises all container bytes before the ciphertext, including lengths and nonce. No generic SQLite file copy is an acceptable substitute.
@@ -67,6 +69,8 @@ Read a bounded header and envelope, derive and unwrap the key, validate containe
 ## Dependency candidates and licensing
 
 Candidates to evaluate and lock in `Cargo.lock` during implementation: RustCrypto [`argon2`](https://docs.rs/argon2/latest/argon2/) for Argon2id, [`chacha20poly1305`](https://docs.rs/chacha20poly1305/latest/chacha20poly1305/) for XChaCha20-Poly1305, RustCrypto HKDF/SHA-256, and [`rusqlite`](https://docs.rs/crate/rusqlite/latest/source/README.md) with an appropriate SQLite build. Choose an OS-backed CSPRNG and secret-memory cleanup library after target verification. The cited RustCrypto crates offer MIT or Apache-2.0 terms, and rusqlite is MIT; inspect transitive and bundled dependency licenses and retain notices before distribution. These are candidates, not pinned versions or a completed legal review. Verify supported macOS, Windows and Android architectures, maintenance, advisories, build reproducibility and zeroization limitations before selection.
+
+For dependency evaluation, compare concrete documented versions rather than assuming the newest will build on every target: [`argon2` 0.5.3](https://docs.rs/crate/argon2/0.5.3/source/Cargo.toml.orig) (MIT or Apache-2.0), [`chacha20poly1305` 0.10.1](https://docs.rs/crate/chacha20poly1305/0.10.1) (MIT or Apache-2.0), [`hkdf` 0.12.4](https://docs.rs/crate/hkdf/0.12.4/source/Cargo.toml.orig) (MIT or Apache-2.0) and [`rusqlite` 0.37.0](https://docs.rs/crate/rusqlite/0.37.0/source/Cargo.toml) (MIT). These are evaluation baselines, not selected pins or findings that their transitive dependencies and target builds have passed review. Check supported compiler versions and advisories when producing the actual lockfile. The AEAD crate documents a processor-dependent constant-time limitation; verify supported CPU targets against it.
 
 ## Initial encoding vectors
 
@@ -86,3 +90,11 @@ Reproduce the record vector using Python's `json.dumps(record, ensure_ascii=Fals
 - Verify all supported target builds and transitive licenses; choose dependency versions, supported OS versions and a compatibility policy. Review this complete format before it is frozen or used for real credentials.
 
 References: [RFC 9106: Argon2](https://www.rfc-editor.org/rfc/rfc9106), [RFC 5869: HKDF](https://www.rfc-editor.org/rfc/rfc5869), [SQLite backup API](https://www.sqlite.org/backup.html), [OWASP cryptographic storage](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html).
+
+### Benchmark procedure
+
+On each target, use the same release-mode Rust implementation and generated non-sensitive test password and salt. Run three warm-ups and at least 30 measured derivations per candidate setting, recording median and 95th percentile wall time, peak process memory and failures. Test memory settings of 64 MiB, 128 MiB and 256 MiB with parallelism 1 and iterations 2, then increase iterations where hardware permits. Record device model, architecture, OS version, build, power mode, thermal conditions and available memory. Compare slowest supported desktop and Android results, including repeated unlocks under normal device load. Select one creation profile that passes agreed latency and memory targets on every supported device, within reader bounds; document target thresholds before selection. Never substitute browser or debug-mode results for release native measurements.
+
+### Cryptographic vector procedure
+
+Record fixed test-only password bytes, salt, KDF parameters, vault ID, vault key, record ID and both nonces. Generate and publish the header, derived wrapping key, wrapped key, HKDF outputs, record associated data, canonical plaintext, record ciphertext and complete backup bytes, plus expected failures after a one-byte mutation of each protected input. Reproduce each value with two independent implementations and compare byte for byte; test cross-platform outputs and restore. Fixed keys and nonces are exclusively for test fixtures. An implementation's self-generated output alone is not an independent verification. Until those vectors exist, the format remains draft.
