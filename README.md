@@ -6,14 +6,17 @@
 
 <img src="./cover.svg" alt="VigiPastore Cover" width="450" height="250" style="vertical-align: middle; margin: 10px;">
 
-Personal zero-knowledge password vault for secure password management.
+An experimental personal password vault and open-source community project.
+
+**Security status:** The current web application is intended for development and learning, not for storing real passwords. It has not had an independent security audit. Some vault metadata, including login IDs, titles, notes and tags, is stored unencrypted. The record update path also needs an ownership check before a shared deployment.
+
+The planned direction is an offline-first desktop and mobile vault with encrypted, two-way local-network sync. See the [roadmap](docs/roadmap.md) and [design specification](docs/local-first-design.md). These describe planned work, not capabilities available today. The current web application is preserved at the `baseline-pre-desktop` Git tag.
 
 ## Main Features
 
-- **Secure password storage and management using end-to-end encryption**: Store and organize passwords with encryption that protects data from server access.
+- **Password records**: Create, edit, delete, search and tag vault records.
 - **OPAQUE-based authentication for privacy-preserving login**: Login process uses OPAQUE protocol to verify credentials without exposing passwords to the server.
-- **Zero-knowledge architecture ensuring data privacy**: Design ensures the server never sees or stores unencrypted data, keeping your information private.
-- **Client-side encryption ensuring data is encrypted before transmission**: All encryption occurs on your device before data is sent, adding an extra layer of security.
+- **Client-side password encryption**: The password payload is encrypted before transmission; other record fields are currently stored in plaintext.
 
 ## Project Structure
 
@@ -97,11 +100,11 @@ This starts all services including PostgreSQL, backend API, frontend, and nginx 
 1. Open your browser and navigate to `http://localhost:5173` (local dev) or `http://localhost:8080` (Docker).
 2. Register a new account or log in.
 3. Create and manage your password vaults securely.
-4. All data is encrypted client-side before transmission.
+4. Password payloads are encrypted client-side; other record fields are not.
 
 ## Security Notice
 
-This project is intended for educational and personal use. For production use, ensure HTTPS, regular security audits, and updated dependencies.
+This project is experimental and is not ready for real credentials or production use. Do not expose the current backend as a shared service until the known authorization issue has been addressed and security has been reviewed.
 
 ## Contributing
 
