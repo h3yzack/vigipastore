@@ -117,7 +117,7 @@ Select these exact direct versions for the initial core implementation and retai
 | [`zeroize`](https://docs.rs/zeroize/1.9.2/zeroize/) | 1.9.2 | Best-effort key/buffer cleanup | MIT |
 | [`rusqlite`](https://docs.rs/rusqlite/0.43.0/rusqlite/) | 0.43.0 | `bundled`, `limits` and `hooks` for resource controls; disable loadable extensions | MIT |
 
-`serde_json` 1.0.145 is a pinned development dependency for the reference fixture. Its default map ordering works for the fixture's fixed ASCII property names; arbitrary JSON serialization is not automatically RFC 8785 compliant. The core implementation must validate exactly the specified record shape, preserve strings and reject duplicate keys before canonicalizing. Test canonical outputs against the published fixtures and Unicode/escaping cases.
+`serde_json` 1.0.145 is a pinned development dependency for the reference fixture and a runtime dependency for parsing core record JSON. The core bounds plaintext and nesting before parsing, validates the exact record shape, then serializes the fixed ASCII field names and string values with the specified escaping and requires byte-for-byte equality. This equality rejects duplicate keys and noncanonical input even though the intermediate JSON parser accepts duplicates. Arbitrary JSON serialization is not automatically RFC 8785 compliant. Test canonical outputs against the published fixtures and Unicode/escaping cases.
 
 Use Rust 1.100.1 as the initial tested compiler, rather than claiming an untested minimum compiler version. The [check manifest and lockfile](vectors/rust-check/Cargo.toml) resolve and test the selected libraries on macOS arm64. The reference crate's tests reconstruct the complete fixture using RustCrypto and exercise SQLite, OS randomness and zeroization; they do not exercise the production vault, UI or Android bridge.
 
@@ -192,4 +192,4 @@ The review identified and corrected missing record-set authentication, unspecifi
 | Complete restore validation, corrupt/truncated backups, safe replacement and export-capacity invariant | Implement and test under #5 |
 | OS floors, Android NDK/bridge, signing, actual installer graph licenses and current advisories | #6 and #7; no untested Windows or Android compatibility claim |
 
-Keep issue #1 open until the specification and reference artifacts are reviewed and merged. These follow-up requirements do not expand it into the production implementation issues.
+Issue #1 is complete and its specification and reference artifacts are present on `main`. These follow-up requirements do not expand it into the production implementation issues.

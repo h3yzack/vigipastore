@@ -12,6 +12,8 @@ An experimental personal password vault and open-source community project.
 
 The planned direction is an offline-first desktop and mobile vault with encrypted, two-way local-network sync. See the [roadmap](docs/roadmap.md) and [design specification](docs/local-first-design.md). These describe planned work, not capabilities available today. The current web application is preserved at the `baseline-pre-desktop` Git tag.
 
+The [Rust core](core/README.md) implements the new vault's in-memory encryption and format validation. Local database storage, desktop integration, backups and sync remain separate implementation work. The core is experimental and has no release KDF creation default.
+
 ## Main Features
 
 - **Password records**: Create, edit, delete, search and tag vault records.
@@ -22,6 +24,7 @@ The planned direction is an offline-first desktop and mobile vault with encrypte
 
 ```
 ├── backend/          # Python FastAPI backend
+├── core/             # Rust vault encryption and format validation
 ├── frontend/         # React + Vite frontend
 └── deployments/      # Docker Compose deployment
 ```
