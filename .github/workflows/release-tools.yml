@@ -1,0 +1,25 @@
+name: Release tooling checks
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', '.github/workflows/release*.yml']
+  push:
+    branches: [main]
+    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', '.github/workflows/release*.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tooling:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Test release identity and artifact verification
+        run: python -m unittest discover -s scripts/release/tests -v
+      - name: Validate current version set without producing a release
+        run: python scripts/release/release.py check --ref main --dry-run

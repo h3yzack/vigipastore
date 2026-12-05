@@ -97,7 +97,7 @@ and Windows session/power notifications. Lock, suspend and resume notifications
 lock the vault; unlock notifications never unlock it. The watchdog also locks
 a live session after a wall-clock discontinuity or a scheduling gap exceeding
 five seconds. Such gaps can cause conservative locking during heavy load.
-Native notification registration and delivery still need real-device testing.
+The maintainer reports successful native macOS checks with dummy records; Windows real-device verification remains in issue #14. Signed release-artifact checks remain required.
 
 Clipboard copying uses specific Rust operations for a record username/password
 or the last generated password. The renderer cannot read or write arbitrary
@@ -202,3 +202,14 @@ full keyboard/assistive-technology behavior, reset timing for consecutive clipbo
 copies, destructive deletion, clean-install recovery activation through the UI,
 Windows native behavior and release-installer checks. Automated tests cover some
 of these paths but are not a substitute for the remaining manual checks.
+
+### Verification scope update
+
+The maintainer subsequently reported that the macOS native checklist worked as
+expected with dummy records. No per-check log or tested source revision was
+supplied with that report. Issue #6 was closed under the revised scope after
+Windows manual verification was deferred to #14. PR #13 is merged and its core
+and desktop macOS/Windows CI passed. Earlier remaining-check statements above
+describe the local test session; the maintainer report is separate evidence.
+Clean signed-installer, upgrade and distribution checks remain in issue #7. See
+[release preparation](releases.md) for the current release gates.

@@ -14,7 +14,18 @@ The planned direction is an offline-first desktop and mobile vault with encrypte
 
 The [Rust core](core/README.md) implements the new vault's encryption, format validation, transactional SQLite record storage, configurable password generation, authenticated encrypted backup and separate-vault recovery. The experimental [desktop application](docs/desktop.md) provides the offline interface; sync remains future work. The core is experimental and has no release KDF creation default.
 
-## Main Features
+## Desktop development and releases
+
+The desktop app uses Node 22.22.2, Rust 1.100.1 and native Tauri prerequisites.
+See [desktop setup](docs/desktop.md), [release preparation](docs/releases.md),
+[security reporting](SECURITY.md) and [release security review](docs/release-security-review.md).
+Production vault creation remains disabled. Windows manual verification is tracked
+in [issue #14](https://github.com/h3yzack/vigipastore/issues/14). No general-use
+release readiness is claimed.
+
+The setup and features below describe the separate legacy web application.
+
+## Legacy web features
 
 - **Password records**: Create, edit, delete, search and tag vault records.
 - **OPAQUE-based authentication for privacy-preserving login**: Login process uses OPAQUE protocol to verify credentials without exposing passwords to the server.
@@ -25,7 +36,8 @@ The [Rust core](core/README.md) implements the new vault's encryption, format va
 ```
 ├── backend/          # Python FastAPI backend
 ├── core/             # Rust encrypted vault and local SQLite storage
-├── frontend/         # React + Vite frontend
+├── desktop/          # Tauri + React offline desktop app
+├── frontend/         # Legacy React + Vite web frontend
 └── deployments/      # Docker Compose deployment
 ```
 
