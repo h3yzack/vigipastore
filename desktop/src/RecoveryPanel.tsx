@@ -21,10 +21,10 @@ export default function Backup({
     [replace, setReplace] = useState(false);
   return (
     <section className="panel">
-      <h1>Backup & restore</h1>
+      <h1>{unlocked ? "Backup & restore" : "Restore vault from backup"}</h1>
       <p>
         Backups are encrypted and require the master password used when they
-        were exported.
+        were exported. This cannot reset a forgotten password.
       </p>
       {unlocked && (
         <section className="card">

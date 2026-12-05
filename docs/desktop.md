@@ -45,6 +45,13 @@ ordinary builds and release builds ignore that environment override. Existing
 vault unlock and authenticated backup recovery remain available. Device benchmarking and production profile
 selection remain governed by [the vault specification](vault-format-v1.md).
 
+While locked, the main navigation is hidden. The unlock/create screen provides
+“Restore vault from backup”. The restore screen explains that the backup's master
+password is required and cannot be reset, and provides “← Back”;
+both this button and the restore entry are disabled while an operation is pending.
+All records, Password generator, Backup & restore and Settings appear after unlock
+and disappear when the vault locks.
+
 ## Workflows and ownership
 
 The application uses one active `vault.sqlite` in Tauri's platform local-data
@@ -176,16 +183,19 @@ dummy credentials and records were used.
 The app was left locked. The dummy vault and temporary backup/recovery files
 were retained for inspection. No existing user records were deleted or replaced.
 
-A navigation defect found during these checks was corrected: All records remains
-available while locked and returns from Backup & restore or Settings to the
-unlock/create screen. Password generator remains disabled and record content
-remains unavailable until unlock. Four regression cases cover both destinations
-with an existing vault and with no vault. All four failed before the fix; all 13
-interface tests pass afterward, along with lint, formatting and the macOS debug
-app build. Both return paths were also verified in the rebuilt native macOS app
-with the existing dummy vault, without restarting or unlocking. The app was left
-locked. Empty-vault navigation is covered by automated tests; it was not repeated
-in a clean native installation.
+The locked navigation was simplified after a return-path defect was found. Main
+navigation is now hidden until unlock. The restore page explains that
+it cannot reset a forgotten password and provides “← Back”. Automated
+tests cover restore/back navigation with and without an existing vault, clearing
+the backup-password field on leaving restore, navigation appearing after unlock,
+and navigation disappearing on manual and native lock events. The replaced
+navigation tests described the earlier All records return path; the current suite
+contains 12 tests. The new behavior failed before implementation and all 12 tests
+pass afterward, along with lint, formatting and the macOS debug app build.
+Native macOS checks confirmed the hidden menu, restore/back path, menu appearing
+after unlocking the dummy vault and disappearing on manual lock. The app was
+left locked. Empty-vault navigation and native lock-event transitions are covered
+by automated tests; clean-install and OS notification checks remain pending.
 
 Still unverified: real OS screen-lock and suspend/resume notification delivery,
 full keyboard/assistive-technology behavior, reset timing for consecutive clipboard

@@ -171,26 +171,28 @@ export default function App() {
         </div>
         <div className="eyebrow">PERSONAL VAULT</div>
         <p className="vault-name">▣ &nbsp; My vault</p>
-        <nav aria-label="Main navigation">
-          {[
-            ["records", "All records"],
-            ["generator", "Password generator"],
-            ["backup", "Backup & restore"],
-            ["settings", "Settings"],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              aria-current={page === key ? "page" : undefined}
-              onClick={() => navigate(key)}
-              disabled={busy || (status.locked && key === "generator")}
-            >
-              {label}
-              {key === "records" && !status.locked && (
-                <span>{rows.length}</span>
-              )}
-            </button>
-          ))}
-        </nav>
+        {!status.locked && (
+          <nav aria-label="Main navigation">
+            {[
+              ["records", "All records"],
+              ["generator", "Password generator"],
+              ["backup", "Backup & restore"],
+              ["settings", "Settings"],
+            ].map(([key, label]) => (
+              <button
+                key={key}
+                aria-current={page === key ? "page" : undefined}
+                onClick={() => navigate(key)}
+                disabled={busy || (status.locked && key === "generator")}
+              >
+                {label}
+                {key === "records" && !status.locked && (
+                  <span>{rows.length}</span>
+                )}
+              </button>
+            ))}
+          </nav>
+        )}
         <div className="sidebar-bottom">
           <p>● Stored on this device</p>
           {!status.locked && (
@@ -214,6 +216,11 @@ export default function App() {
             : "page-content"
         }
       >
+        {status.locked && page === "backup" && (
+          <button disabled={busy} onClick={() => navigate("records")}>
+            ← Back
+          </button>
+        )}
         {error && (
           <div className="feedback error" role="alert">
             {error}

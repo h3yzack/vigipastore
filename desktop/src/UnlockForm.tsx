@@ -77,8 +77,8 @@ export default function Unlock({
               : "Create test vault"}
         </button>
       </form>
-      <button className="link" onClick={onRecover}>
-        Recover from encrypted backup
+      <button className="link" disabled={busy} onClick={onRecover}>
+        Restore vault from backup
       </button>
     </section>
   );

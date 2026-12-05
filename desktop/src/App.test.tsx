@@ -16,31 +16,75 @@ const status = {
   timeout: 300,
 };
 test.each([
-  [true, "Settings", "Unlock vault"],
-  [true, "Backup & restore", "Unlock vault"],
-  [false, "Settings", "Create test vault"],
-  [false, "Backup & restore", "Create test vault"],
+  [true, "Unlock vault"],
+  [false, "Create test vault"],
 ])(
-  "locked navigation returns from %s/%s to %s without restarting",
-  async (exists, destination, action) => {
+  "locked vault (exists=%s) offers restore and a return to %s without main navigation",
+  async (exists, action) => {
     call.mockImplementation(async (op) =>
       op.kind === "status" ? { ...status, exists } : null,
     );
     render(<App />);
     await screen.findByRole("button", { name: action });
-    await userEvent.click(screen.getByRole("button", { name: destination }));
+    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/This cannot reset a forgotten password/),
+    ).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Restore vault from backup" }),
+    );
+    expect(
+      screen.getByText(/This cannot reset a forgotten password/),
+    ).toBeInTheDocument();
     expect(screen.queryByLabelText("Master password")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "All records" }));
+    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+    await userEvent.type(
+      screen.getByLabelText("Backup master password"),
+      "dummy backup password",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "← Back" }));
     expect(screen.getByLabelText("Master password")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: action })).toBeEnabled();
-    expect(
-      screen.getByRole("button", { name: "Password generator" }),
-    ).toBeDisabled();
-    expect(
-      screen.queryByRole("button", { name: "+ New record" }),
-    ).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Restore vault from backup" }),
+    );
+    expect(screen.getByLabelText("Backup master password")).toHaveValue("");
   },
 );
+test("main navigation appears after unlock and disappears on a native lock event", async () => {
+  let locked = true;
+  let lock: () => void = () => {};
+  vi.mocked(onLocked).mockImplementation(async (cb) => {
+    lock = cb;
+    return () => {};
+  });
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked };
+    if (op.kind === "unlock") locked = false;
+    if (op.kind === "list") return [];
+    return null;
+  });
+  render(<App />);
+  await screen.findByRole("button", { name: "Unlock vault" });
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+  await userEvent.type(
+    screen.getByLabelText("Master password"),
+    "dummy password",
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Unlock vault" }));
+  await screen.findByRole("navigation", { name: "Main navigation" });
+  expect(screen.getByRole("button", { name: /^All records/ })).toBeEnabled();
+  for (const name of ["Password generator", "Backup & restore", "Settings"])
+    expect(screen.getByRole("button", { name })).toBeEnabled();
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  locked = true;
+  await act(async () => lock());
+  await screen.findByRole("button", { name: "Unlock vault" });
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("heading", { name: "Settings" }),
+  ).not.toBeInTheDocument();
+});
 test("unlock failure is accessible and never exposes backend error details", async () => {
   call.mockImplementation(async (op) => {
     if (op.kind === "status") return status;
@@ -87,6 +131,7 @@ test("manual lock clears displayed record and secret-bearing form state", async 
   await userEvent.click(screen.getByRole("button", { name: "Lock vault" }));
   await screen.findByRole("button", { name: "Unlock vault" });
   expect(screen.queryByText("private note")).not.toBeInTheDocument();
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
 });
 test("native lock event discards late responses", async () => {
   let lock: () => void = () => {};
@@ -225,7 +270,7 @@ test("clean installation recovery requires explicit activation after verificatio
   render(<App />);
   await userEvent.click(
     await screen.findByRole("button", {
-      name: "Recover from encrypted backup",
+      name: "Restore vault from backup",
     }),
   );
   await userEvent.type(
