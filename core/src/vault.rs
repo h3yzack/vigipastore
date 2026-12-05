@@ -188,6 +188,133 @@ impl Vault {
         self.change(Change::Delete(id)).map(|_| ())
     }
 
+    /// Export a consistent, fully authenticated logical snapshot.
+    pub fn export_backup(
+        &self,
+        path: impl AsRef<Path>,
+        mode: crate::BackupWriteMode,
+    ) -> Result<()> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, false)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        let bytes = crate::backup::encode(&snapshot, session, &mut || op.check())?;
+        drop(tx);
+        let stage = crate::backup::Stage::new(path.as_ref())?;
+        stage.write(&bytes, &mut || op.check())?;
+        op.check()?;
+        stage.publish(mode)
+    }
+
+    /// Explicitly import selected recovery records as new records with fresh IDs
+    /// and target-vault encryption. One transaction covers the whole selection.
+    pub fn import_records(
+        &mut self,
+        recovered: &crate::RecoveredVault,
+        selected: &[[u8; 16]],
+    ) -> Result<Vec<([u8; 16], [u8; 16])>> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        if selected.len() > crate::format::MAX_RECORDS {
+            return Err(Error::ResourceLimit);
+        }
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(selected.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        ids.extend_from_slice(selected);
+        ids.sort_unstable();
+        if ids.windows(2).any(|p| p[0] == p[1]) {
+            return Err(Error::InvalidFormat);
+        }
+        let records = recovered.records()?;
+        for id in &ids {
+            if records.binary_search_by_key(id, |r| r.id).is_err() {
+                return Err(Error::NotFound);
+            }
+        }
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, true)?;
+        let mut snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        session.open_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        if snapshot.rows.len() + ids.len() > crate::format::MAX_RECORDS {
+            return Err(Error::ResourceLimit);
+        }
+        snapshot
+            .rows
+            .try_reserve_exact(ids.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        let mut mappings = Vec::new();
+        mappings
+            .try_reserve_exact(ids.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        for source in records {
+            op.check()?;
+            if ids.binary_search(&source.id).is_err() {
+                continue;
+            }
+            let mut created = None;
+            for _ in 0..8 {
+                let row = session.encrypt_record(&source.record)?;
+                if row.id != source.id {
+                    if let Err(position) = snapshot.rows.binary_search_by_key(&row.id, |r| r.id) {
+                        created = Some((position, row));
+                        break;
+                    }
+                }
+            }
+            let (position, row) = created.ok_or(Error::EntropyFailed)?;
+            tx.execute(
+                "INSERT INTO vault_records(record_id,nonce,ciphertext) VALUES(?1,?2,?3)",
+                (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
+            )
+            .map_err(|e| op.sql_error(e))?;
+            mappings.push((source.id, row.id));
+            snapshot.rows.insert(position, row);
+        }
+        let inventory = session.authenticate_records_checked(&snapshot.rows, &mut || op.check())?;
+        storage::write_inventory(&tx, &op, &inventory)?;
+        tx.commit(&op)?;
+        Ok(mappings)
+    }
+
+    pub(crate) fn write_recovery(path: &Path, snapshot: &Snapshot) -> Result<()> {
+        let path = Storage::reserve(path)?;
+        let storage = Storage::connect(&path, false)?;
+        let op = storage.operation()?;
+        let tx = storage.begin(&op, true)?;
+        for sql in TABLES {
+            tx.execute_batch(sql).map_err(|e| op.sql_error(e))?;
+        }
+        tx.pragma_update(None, "user_version", 1)
+            .map_err(|e| op.sql_error(e))?;
+        tx.execute(
+            "INSERT INTO vault_header(singleton,header,wrapped_key) VALUES(1,?1,?2)",
+            (
+                snapshot.envelope.header().as_bytes().as_slice(),
+                snapshot.envelope.wrapped_key().as_slice(),
+            ),
+        )
+        .map_err(|e| op.sql_error(e))?;
+        for row in &snapshot.rows {
+            op.check()?;
+            tx.execute(
+                "INSERT INTO vault_records(record_id,nonce,ciphertext) VALUES(?1,?2,?3)",
+                (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
+            )
+            .map_err(|e| op.sql_error(e))?;
+        }
+        tx.execute(
+            "INSERT INTO vault_inventory(singleton,manifest,authentication_tag) VALUES(1,?1,?2)",
+            (
+                snapshot.inventory.manifest(),
+                snapshot.inventory.tag().as_slice(),
+            ),
+        )
+        .map_err(|e| op.sql_error(e))?;
+        tx.commit(&op)
+    }
+
     fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         check_envelope(
             self.envelope.as_ref().ok_or(Error::Locked)?,
@@ -417,6 +544,90 @@ mod tests {
         assert!(v.update_record(id, &record("rejected commit")).is_err());
         v.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
         assert_eq!(v.record(id).unwrap().record.title, "original");
+    }
+
+    #[test]
+    fn selected_import_inventory_failure_and_commit_failure_roll_back_entire_batch() {
+        let fixture = Fixture::new();
+        let mut source = fixture.vault();
+        let first = source.create_record(&record("one")).unwrap();
+        let second = source.create_record(&record("two")).unwrap();
+        let backup = fixture.0.join("backup");
+        source
+            .export_backup(&backup, crate::BackupWriteMode::CreateNew)
+            .unwrap();
+        let recovered = crate::RecoveredVault::open(&backup, b"test password").unwrap();
+        let mut target = Vault::create(
+            fixture.0.join("target"),
+            b"other password",
+            KdfParams {
+                memory_kib: 19456,
+                iterations: 2,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        let original = target.create_record(&record("original")).unwrap();
+        target
+            .storage
+            .db
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Update {
+                    table_name: "vault_inventory",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        assert!(target.import_records(&recovered, &[first, second]).is_err());
+        target
+            .storage
+            .db
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert_eq!(target.records().unwrap().len(), 1);
+        assert_eq!(target.record(original).unwrap().record.title, "original");
+        target.storage.db.commit_hook(Some(|| true)).unwrap();
+        assert!(target.import_records(&recovered, &[first, second]).is_err());
+        target.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(target.records().unwrap().len(), 1);
+        let token = target.cancellation_token();
+        let cancel = token.clone();
+        target
+            .storage
+            .db
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Update {
+                        table_name: "vault_inventory",
+                        ..
+                    }
+                ) {
+                    cancel.cancel();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert!(matches!(
+            target.import_records(&recovered, &[first, second]),
+            Err(Error::Cancelled)
+        ));
+        target
+            .storage
+            .db
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        token.reset();
+        assert_eq!(target.records().unwrap().len(), 1);
+        assert_eq!(
+            target
+                .import_records(&recovered, &[first, second])
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(target.records().unwrap().len(), 3);
     }
 
     #[test]

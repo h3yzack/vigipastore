@@ -1,12 +1,14 @@
 //! Version 1 vault cryptography and transactional local SQLite storage.
 #![forbid(unsafe_code)]
 
+mod backup;
 mod crypto;
 mod format;
 mod password_generator;
 mod storage;
 mod vault;
 
+pub use backup::{BackupWriteMode, RecoveredVault};
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
 pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};

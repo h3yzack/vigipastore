@@ -3,8 +3,8 @@
 This crate implements the header, key envelope, canonical login-record encoding
 and authenticated inventory in [vault format v1](../docs/vault-format-v1.md).
 The `Vault` API adds transactional SQLite persistence, locking, record CRUD and
-local search. Backup files, a user interface and synchronization are not yet
-implemented.
+local search, authenticated encrypted backups and separate recovery copies.
+A user interface and synchronization are not yet implemented.
 
 ## API and ownership
 
@@ -15,7 +15,7 @@ implemented.
 - `LockedVault::parse(header, wrapped_key)` checks fixed lengths, identifiers,
   reserved bytes and KDF bounds before any password derivation.
 - `LockedVault::unlock(password)` authenticates the envelope and derives the
-  record and inventory keys. Incorrect passwords and damaged envelopes return
+  record, inventory and backup keys. Incorrect passwords and damaged envelopes return
   the same `UnlockFailed` error. No password, fast verifier or unwrapped vault
   key is retained in the session.
 - `Record::parse` accepts only the exact canonical six-field record shape.
@@ -131,7 +131,7 @@ mode 0600. Windows directory ACLs must be provisioned by the platform adapter;
 this crate does not configure them. These checks do not defend against a
 compromised process or an attacker concurrently replacing files in a writable
 parent directory. `open` is for an existing active vault, not arbitrary imported
-files; the future restore/import flow must validate a private recovery copy.
+files; use `RecoveredVault::open` for backup recovery.
 
 If initial creation fails after reserving a new path, an incomplete file can
 remain. It is never automatically replaced or deleted; callers should report
@@ -202,3 +202,86 @@ membership, deterministic byte-mapping counts, whole-candidate rejection,
 entropy failure after partial generation and bounded retries. They verify the
 implementation's behavior, not the statistical quality of the operating
 system's random source.
+
+## Encrypted backup and recovery
+
+`Vault::export_backup(path, BackupWriteMode::CreateNew)` requires an unlocked
+vault. It reads one SQLite transaction, verifies the complete inventory and every
+record, and exports the exact v1 logical snapshot: header, wrapped key, inventory
+and encrypted rows. It does not copy SQLite pages, journals or deleted data.
+An independent HKDF backup key encrypts the snapshot with a fresh random 24-byte
+nonce and authenticates the entire outer prefix. Locking drops all derived keys.
+
+`CreateNew` refuses any existing destination. `ReplaceExisting` is an explicit
+option restricted to existing regular files bearing the v1 backup signature;
+it refuses databases, symlinks, directories and unrelated files. The signature
+check identifies a replacement destination; it does not authenticate the old
+backup. Keep separate dated copies when previous generations matter.
+
+`RecoveredVault::open(path, password)` reads a bounded regular backup file,
+validates versions, lengths, KDF bounds, counts and ordering, authenticates the
+key envelope and outer snapshot, then verifies the inventory and every canonical
+record before returning a recovery handle. The 256 MiB file limit is enforced
+before allocating the payload; trailing data, duplicate IDs and partial records
+are rejected. Wrong passwords and damaged key envelopes both return
+`UnlockFailed`. Other authentication failures return `IntegrityFailed`.
+
+Recovery is deliberately explicit:
+
+1. `recovered.records()` returns records for review without changing an active
+   vault. The handle retains only encrypted rows and derived keys, with redacted
+   diagnostics; drop it to discard its owned keys. Returned records are owned by
+   the caller and require the same cleanup as ordinary vault records.
+2. `recovered.create_vault(unused_path)` builds a new, separate encrypted SQLite
+   vault and publishes it without replacement. The returned handle is locked;
+   unlock it with the backup's master password. Existing files and orphaned
+   sidecars at the requested destination cause refusal. Activation in a desktop
+   application is a separate user choice; this API does not change any default
+   vault path. The original backup remains unchanged.
+3. `target.import_records(&recovered, &selected_ids)` requires an unlocked target.
+   Selected IDs must exist and be unique. Each imported record gets a new random
+   ID, fresh nonce and encryption under the target's keys. The return value maps
+   source IDs to new target IDs in source-ID order. Existing records remain
+   unchanged, including records with matching titles. All selected inserts and
+   the replacement inventory commit together; failure rolls the batch back.
+
+Exports and recovery builds stage encrypted files in a random directory beside
+the destination. Unix staging directories use mode 0700 and files 0600; Windows
+privacy depends on the caller-provisioned parent directory ACL. Decrypted
+snapshots and keys use best-effort wiping memory, never plaintext staging files.
+Both operations are blocking and must run off the UI thread. Export and import
+use the existing cooperative operation deadline and cancellation token; backup
+opening and new-vault recovery use format/resource bounds and do not expose a
+cancellation token. Large valid snapshots can exceed the five-second storage
+operation deadline and fail without replacing a destination.
+
+Publication requires a local filesystem supporting same-filesystem hard links
+for atomic creation without replacement. Explicit backup replacement uses the
+platform's same-filesystem rename operation. Unsupported operations fail; there
+is no copy/delete fallback. Staged file contents are synchronized before
+publication. Parent-directory synchronization is attempted on Unix after
+publication; its failure cannot undo a successful publication and is not
+reported as a failed export. Windows directory synchronization is not supplied.
+These are atomic visibility guarantees on supporting filesystems, not a promise
+of power-loss durability on every filesystem, device, network share or removable
+medium. A failure opening the newly published recovery database can leave the
+complete new copy for retry; it never removes an existing vault.
+
+Ordinary errors remove the operation's staging directory on drop, best effort.
+Forced termination can leave private encrypted staging remnants. Do not promote
+or delete unknown remnants automatically: preserve the original backup and use
+the normal authenticated recovery flow. A caller-controlled private parent is
+required; path checks do not prevent a same-user attacker racing replacements
+inside a writable directory. Export/restore never prove that a backup is the
+latest generation. Old backups remain readable with their original password;
+there is no forgotten-password recovery or remote revocation.
+
+Tests match the published backup byte for byte, restore after the source vault
+is removed, cover empty and Unicode records, selected imports, malformed and
+oversized inputs, wrong passwords, tampering and sidecar refusal. Fault tests
+interrupt staging writes, reject publication, deny inventory writes, cancel
+imports and reject commits. Child-process tests terminate export and recovery
+staging before publication and verify existing destination bytes survive.
+Sentinel scans inspect backup and interrupted staging artifacts; they are
+limited regression checks, not proof against all plaintext leakage or hardware
+failure. Platform CI remains required before merge.

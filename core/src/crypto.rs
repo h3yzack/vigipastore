@@ -158,6 +158,7 @@ pub struct UnlockedVault {
     vault_id: [u8; 16],
     record_key: Zeroizing<[u8; 32]>,
     inventory_key: Zeroizing<[u8; 32]>,
+    backup_key: Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -170,13 +171,34 @@ impl UnlockedVault {
     fn from_key(vault_id: [u8; 16], key: Zeroizing<[u8; 32]>) -> Result<Self> {
         let record_key = expand_key(&vault_id, &key, b"vigipastore/v1/records")?;
         let inventory_key = expand_key(&vault_id, &key, b"vigipastore/v1/inventory")?;
-        // The vault key is discarded after deriving the needed domains. Backup
-        // support will add its own derived key when implemented under issue #5.
+        let backup_key = expand_key(&vault_id, &key, b"vigipastore/v1/backup")?;
+        // Discard the vault key; retain only independent derived domains.
         Ok(Self {
             vault_id,
             record_key,
             inventory_key,
+            backup_key,
         })
+    }
+
+    pub(crate) fn backup_cipher(
+        &self,
+        prefix: &[u8; 192],
+        bytes: &mut Vec<u8>,
+        encrypt: bool,
+    ) -> Result<()> {
+        let cipher = XChaCha20Poly1305::new_from_slice(self.backup_key.as_ref())
+            .map_err(|_| Error::InvalidFormat)?;
+        let nonce = XNonce::from_slice(&prefix[160..184]);
+        if encrypt {
+            cipher
+                .encrypt_in_place(nonce, prefix, bytes)
+                .map_err(|_| Error::IntegrityFailed)
+        } else {
+            cipher
+                .decrypt_in_place(nonce, prefix, bytes)
+                .map_err(|_| Error::IntegrityFailed)
+        }
     }
 
     pub fn encrypt_record(&self, record: &Record) -> Result<EncryptedRecord> {
