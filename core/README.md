@@ -2,8 +2,9 @@
 
 This crate implements the header, key envelope, canonical login-record encoding
 and authenticated inventory in [vault format v1](../docs/vault-format-v1.md).
-It does not read or write SQLite, export backup files, provide a user interface
-or implement synchronization.
+The `Vault` API adds transactional SQLite persistence, locking, record CRUD and
+local search. Backup files, a user interface and synchronization are not yet
+implemented.
 
 ## API and ownership
 
@@ -60,8 +61,91 @@ canonical JSON, size limits, entropy failure and fresh randomness. Fixed entropy
 is available only through private helpers in unit tests, not the public API.
 
 The `Core checks` workflow runs these commands on macOS, Windows and Linux.
-Local verification covers macOS ARM64; other runner results must be checked on
-the pull request before merge. Android target builds and device measurements
+Local storage verification covers macOS ARM64; the storage suite must also pass
+on the workflow runners before merge. Android target builds and device measurements
 remain separate validation work. No cross-platform KDF creation profile has
 been selected: a release must not offer vault creation until the measurements
 and selection required by the format specification are recorded.
+
+## Local SQLite storage
+
+`Vault::create(path, password, params)` reserves a new file without overwriting
+an existing one, creates schema version 1 and commits the header and authenticated
+empty inventory together. `Vault::open(path)` validates an existing database and
+returns a locked handle. `unlock` checks the complete authenticated record set;
+failed unlock attempts leave the handle locked. `lock` discards the derived keys.
+Creation still requires explicit KDF parameters and is subject to the release
+profile gate above.
+
+`create_record`, `record`, `update_record`, `delete_record` and `records` require
+an unlocked handle. Records have stable random IDs. `search` performs a
+case-insensitive substring search over title, login, website, notes and tags after
+full verification; passwords are excluded. Empty search lists all records and
+queries are bounded to 1,024 UTF-8 bytes. Search preserves Unicode without
+normalization; it uses Unicode lowercase mapping, not locale-specific collation
+or full case folding. Returned records belong to the caller; locking the vault
+cannot revoke or erase copies already returned to a UI.
+
+Every read uses one SQLite snapshot. Every mutation takes an immediate write
+transaction, verifies the current header, inventory and all records, then writes
+one row and its replacement inventory atomically. Concurrent handles read the
+latest committed state before writing, rather than using a stale plaintext
+cache. Required titles, canonical JSON, record limits and export-capacity limits
+are enforced before commit. Failures roll back; missing or invalid authentication
+never causes the core to regenerate an inventory.
+
+The parser rejects extra application schema objects and incorrect column/blob
+shapes. The accepted v1 table definitions match the documented DDL, allowing
+ASCII whitespace and letter-case differences. The core has no schema migration
+or repair operation. Main-file versions newer than 1 are rejected before opening
+SQLite; WAL-visible versions are checked in a transaction. Checkpoint-on-close
+is disabled so rejecting an unrecognized WAL-backed database does not checkpoint
+its contents into the main file. Ordinary write commits retain SQLite's automatic
+checkpoint behavior. SQLite shared-memory bookkeeping may still change during
+WAL access; this is not a promise that opening a database has no filesystem
+side effects.
+
+The main file and each WAL, rollback journal or shared-memory file are limited
+to 512 MiB, with a 1 GiB combined limit checked before open and before each
+operation. SQLite page growth is capped at the main-file size limit. Connections
+bound SQL/blob sizes, expression depth, columns, schema
+objects, parameters and attached databases, disable trusted-schema behavior and
+use a one-second busy timeout, memory-only temporary storage and full synchronous
+writes. The bundled build does not enable loadable extensions. Record and
+inventory validation has a cooperative five-second deadline, checked between
+rows and through SQLite's progress handler. Argon2 uses its separate resource
+policy and does not consume this deadline.
+
+`cancellation_token()` returns a handle that another thread may cancel. A
+cancelled token stays cancelled until reset. Cancellation and deadlines roll
+back before the final commit boundary. Commit and rollback cleanup are not
+interrupted by the progress callback; an operation already committing may
+succeed even if cancellation arrives concurrently. OS I/O stalls, hardware
+failures and filesystem durability guarantees remain outside a cooperative
+CPU/SQL deadline.
+
+Use a caller-controlled private application-data directory on a local
+filesystem. The core canonicalizes the parent, refuses symlink/non-file database
+and sidecar entries, and opens SQLite with its no-follow flag. New Unix files use
+mode 0600. Windows directory ACLs must be provisioned by the platform adapter;
+this crate does not configure them. These checks do not defend against a
+compromised process or an attacker concurrently replacing files in a writable
+parent directory. `open` is for an existing active vault, not arbitrary imported
+files; the future restore/import flow must validate a private recovery copy.
+
+If initial creation fails after reserving a new path, an incomplete file can
+remain. It is never automatically replaced or deleted; callers should report
+the failure and preserve the path for explicit recovery or cleanup. Existing
+files are never overwritten by creation. Orphaned WAL, journal or shared-memory
+files at the requested path also cause creation to be refused, preserving them
+for explicit recovery.
+
+Storage tests cover restart persistence, CRUD/search, locking, schema and BLOB
+validation, tampering, concurrent handles, busy writers, cancellation, failed
+inventory writes, rejected commits, SQLite allocation limits and progress
+deadlines. A child-process test forces uncommitted pages into a rollback journal,
+then kills the writer and checks recovery of the last complete record/inventory
+pair. Another leaves a newer schema in a WAL and verifies rejection without
+changing database/WAL bytes. Sentinel scans check actual database, WAL and hot rollback-journal
+artifacts; they are limited regression checks, not proof of complete secrecy or
+power-loss durability on every filesystem.
