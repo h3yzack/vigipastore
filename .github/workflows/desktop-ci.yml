@@ -2,10 +2,10 @@ name: Desktop checks
 on:
   pull_request:
     branches: [main]
-    paths: ['desktop/**', 'core/**', '.github/workflows/desktop-ci.yml']
+    paths: ['desktop/**', 'core/**', '.gitattributes', '.github/workflows/desktop-ci.yml']
   push:
     branches: [main]
-    paths: ['desktop/**', 'core/**', '.github/workflows/desktop-ci.yml']
+    paths: ['desktop/**', 'core/**', '.gitattributes', '.github/workflows/desktop-ci.yml']
   workflow_dispatch:
 permissions:
   contents: read
