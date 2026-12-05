@@ -15,6 +15,32 @@ const status = {
   creationEnabled: true,
   timeout: 300,
 };
+test.each([
+  [true, "Settings", "Unlock vault"],
+  [true, "Backup & restore", "Unlock vault"],
+  [false, "Settings", "Create test vault"],
+  [false, "Backup & restore", "Create test vault"],
+])(
+  "locked navigation returns from %s/%s to %s without restarting",
+  async (exists, destination, action) => {
+    call.mockImplementation(async (op) =>
+      op.kind === "status" ? { ...status, exists } : null,
+    );
+    render(<App />);
+    await screen.findByRole("button", { name: action });
+    await userEvent.click(screen.getByRole("button", { name: destination }));
+    expect(screen.queryByLabelText("Master password")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "All records" }));
+    expect(screen.getByLabelText("Master password")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: action })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Password generator" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "+ New record" }),
+    ).not.toBeInTheDocument();
+  },
+);
 test("unlock failure is accessible and never exposes backend error details", async () => {
   call.mockImplementation(async (op) => {
     if (op.kind === "status") return status;

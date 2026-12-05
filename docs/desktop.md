@@ -145,3 +145,50 @@ real supported system. Record OS version, architecture and result for each check
 
 These manual checks remain open until results are recorded. macOS local build
 checks and Windows CI builds must be reported separately from manual testing.
+
+### macOS native verification — 6 December 2026
+
+Environment: macOS 14.5 (23F79), ARM64. Tested the local 0.1.0 debug app bundle
+with explicit development vault creation enabled. The bundle was produced during
+issue #6 implementation; no source revision is embedded in it. These observations
+do not certify a signed release artifact or replace Windows testing. Only approved
+dummy credentials and records were used.
+
+| Check | Observed result |
+| --- | --- |
+| Create and confirm test vault | Created an empty vault; record controls became available. |
+| Create, read and edit a record | Saved a dummy login record, revealed its password explicitly, edited its title and tags, and saved Unicode values through native paste. |
+| Search | Pasting the dummy password into search produced no matches; clearing the query restored the record list. |
+| Password generator | Selected length 8 and generated an eight-character password with all four classes enabled. |
+| Wrong password | Displayed the generic unlock failure and remained locked. |
+| Manual lock/unlock | Removed record/generator controls and plaintext views; the approved test password unlocked the vault again. |
+| Clipboard expiry | Copied a dummy password and verified it pasted immediately; after the cleanup interval, pasting into the empty search field inserted nothing. |
+| Preserve replacement clipboard value | Replaced the copied secret with unrelated test text using native Copy; the replacement still pasted after the original cleanup interval. |
+| Lock and clipboard | Copied a generated password, locked and unlocked; the clipboard was empty when checked afterward. This sequence did not measure the exact cleanup instant. |
+| Delete confirmation | Presented only the modal controls in the accessibility tree. Tab remained within the modal/document focus cycle; Escape cancelled and retained the record. Destructive deletion was not exercised. |
+| Native backup export | Exported a 603-byte encrypted test backup through the native save dialog. |
+| Recovery review | Opened that backup through the native file dialog and displayed one authenticated record without changing the active vault. |
+| Separate recovery copy | Created a separate 16,384-byte SQLite recovery file alongside the active vault. |
+| Selected-record import | Imported the selected recovery record as a new record; the active vault count increased from one to two. |
+| Inactivity | Set a one-minute session timeout, left the app idle for more than one minute, then observed the unlock screen with record and recovery views removed. |
+| Restart | Restarted the app; it opened locked with the five-minute default. Unlocking showed both dummy records still present. |
+
+The app was left locked. The dummy vault and temporary backup/recovery files
+were retained for inspection. No existing user records were deleted or replaced.
+
+A navigation defect found during these checks was corrected: All records remains
+available while locked and returns from Backup & restore or Settings to the
+unlock/create screen. Password generator remains disabled and record content
+remains unavailable until unlock. Four regression cases cover both destinations
+with an existing vault and with no vault. All four failed before the fix; all 13
+interface tests pass afterward, along with lint, formatting and the macOS debug
+app build. Both return paths were also verified in the rebuilt native macOS app
+with the existing dummy vault, without restarting or unlocking. The app was left
+locked. Empty-vault navigation is covered by automated tests; it was not repeated
+in a clean native installation.
+
+Still unverified: real OS screen-lock and suspend/resume notification delivery,
+full keyboard/assistive-technology behavior, reset timing for consecutive clipboard
+copies, destructive deletion, clean-install recovery activation through the UI,
+Windows native behavior and release-installer checks. Automated tests cover some
+of these paths but are not a substitute for the remaining manual checks.

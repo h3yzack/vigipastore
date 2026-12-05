@@ -182,10 +182,7 @@ export default function App() {
               key={key}
               aria-current={page === key ? "page" : undefined}
               onClick={() => navigate(key)}
-              disabled={
-                busy ||
-                (status.locked && (key === "records" || key === "generator"))
-              }
+              disabled={busy || (status.locked && key === "generator")}
             >
               {label}
               {key === "records" && !status.locked && (
