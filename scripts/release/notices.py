@@ -20,7 +20,7 @@ def collect(root, metadata, output):
     for manifest in sorted((root / 'desktop/node_modules').rglob('package.json')):
         if manifest.is_symlink():
             continue
-        data = json.loads(manifest.read_text())
+        data = json.loads(manifest.read_text(encoding='utf-8'))
         if data.get('name') and data.get('version'):
             packages.append(('npm', data['name'], data['version'], data.get('license'), manifest.parent))
     for index, (ecosystem, name, version, license_id, directory) in enumerate(sorted(packages, key=lambda p: p[:3])):
@@ -37,8 +37,8 @@ def collect(root, metadata, output):
             missing.append({'ecosystem': ecosystem, 'name': name, 'version': version, 'missing': 'license identifier or packaged text'})
     report = {'scope': 'Cargo metadata packages and installed npm packages, including build and development dependencies; not a legal compatibility determination',
               'packages': entries, 'needs_review': missing}
-    (output / 'dependency-inventory.json').write_text(json.dumps(report, indent=2) + '\n')
-    (output / 'README.txt').write_text('VigiPastore is GPL-3.0-only. See VigiPastore-LICENSE and the matching source archive.\nDependency inventory includes build/development packages as well as runtime packages.\nReview needs_review and platform SDK/installer redistributions before publishing.\nNo license compatibility approval is implied by this collection.\n')
+    (output / 'dependency-inventory.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
+    (output / 'README.txt').write_text('VigiPastore is GPL-3.0-only. See VigiPastore-LICENSE and the matching source archive.\nDependency inventory includes build/development packages as well as runtime packages.\nReview needs_review and platform SDK/installer redistributions before publishing.\nNo license compatibility approval is implied by this collection.\n', encoding='utf-8', newline='\n')
     return report
 
 
@@ -48,5 +48,5 @@ if __name__ == '__main__':
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    result = collect(args.root, json.loads(args.metadata.read_text()), args.output)
+    result = collect(args.root, json.loads(args.metadata.read_text(encoding='utf-8')), args.output)
     print(f"Collected {len(result['packages'])} package entries; {len(result['needs_review'])} need license review")

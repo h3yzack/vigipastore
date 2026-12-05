@@ -32,7 +32,7 @@ def validate_profile(dry_run, development_creation):
 
 
 def git(root, *args):
-    return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+    return subprocess.check_output(['git', '-C', str(root), *args], text=True, encoding='utf-8').strip()
 
 
 def validate_source(root, ref, dry_run):
@@ -51,11 +51,11 @@ def validate_source(root, ref, dry_run):
 
 
 def check(root, ref, dry_run):
-    package = json.loads((root / 'desktop/package.json').read_text())
-    lock = json.loads((root / 'desktop/package-lock.json').read_text())
-    cargo = tomllib.loads((root / 'desktop/src-tauri/Cargo.toml').read_text())
-    cargo_lock = tomllib.loads((root / 'desktop/src-tauri/Cargo.lock').read_text())
-    tauri = json.loads((root / 'desktop/src-tauri/tauri.conf.json').read_text())
+    package = json.loads((root / 'desktop/package.json').read_text(encoding='utf-8'))
+    lock = json.loads((root / 'desktop/package-lock.json').read_text(encoding='utf-8'))
+    cargo = tomllib.loads((root / 'desktop/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
+    cargo_lock = tomllib.loads((root / 'desktop/src-tauri/Cargo.lock').read_text(encoding='utf-8'))
+    tauri = json.loads((root / 'desktop/src-tauri/tauri.conf.json').read_text(encoding='utf-8'))
     versions = [lock['version'], lock['packages']['']['version'], cargo['package']['version'], tauri['version']]
     versions.extend(p['version'] for p in cargo_lock['package'] if p['name'] == 'vigipastore-desktop')
     version = validate_versions(package['version'], versions, ref, dry_run)
@@ -80,12 +80,12 @@ def write_manifest(root, version, commit, platform, dry_run, files, signed=False
         if Path(name).name != name or not path.is_file() or path.is_symlink():
             raise ValueError('Assets must be regular files with flat names')
         data['files'].append({'name': name, 'size': path.stat().st_size, 'sha256': digest(path)})
-    (root / f'manifest-{platform}.json').write_text(json.dumps(data, indent=2) + '\n')
+    (root / f'manifest-{platform}.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
     return data
 
 
 def verify_manifest(path, commit, version):
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding='utf-8'))
     if data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS:
         raise ValueError('Artifact identity mismatch')
     if not data['files'] or data['vault_creation'] != 'disabled':
@@ -139,7 +139,7 @@ def assemble(root, inputs, output, version, commit, dry_run):
                     '-o', str(output.resolve() / f'vigipastore-{version}-source.tar.gz'), commit], check=True)
     shutil.copy2(root / 'LICENSE', output / 'LICENSE')
     paths = sorted(output.iterdir())
-    (output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {path.name}\n' for path in paths))
+    (output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {path.name}\n' for path in paths), encoding='utf-8', newline='\n')
 
 
 def main():
@@ -158,7 +158,7 @@ def main():
     if args.command == 'check':
         print(json.dumps({'version': version, 'commit': commit, 'dry_run': args.dry_run}))
         if os.environ.get('GITHUB_OUTPUT'):
-            with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+            with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as stream:
                 stream.write(f'version={version}\ncommit={commit}\n')
     elif args.command == 'stage':
         stage(args.root, args.output, args.target_dir, version, commit, args.platform, args.dry_run, args.signed)
