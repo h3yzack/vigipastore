@@ -384,13 +384,18 @@ impl Inventory {
     }
 }
 
-pub(crate) fn manifest(vault_id: &[u8; 16], records: &[EncryptedRecord]) -> Result<Vec<u8>> {
+pub(crate) fn manifest_checked(
+    vault_id: &[u8; 16],
+    records: &[EncryptedRecord],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     if records.len() > MAX_RECORDS {
         return Err(Error::ResourceLimit);
     }
     let mut size = 284usize;
     let mut previous = None;
     for row in records {
+        check()?;
         validate_ciphertext(row.ciphertext.len())?;
         size = size
             .checked_add(92 + row.ciphertext.len())
@@ -411,6 +416,7 @@ pub(crate) fn manifest(vault_id: &[u8; 16], records: &[EncryptedRecord]) -> Resu
     output.extend_from_slice(vault_id);
     output.extend_from_slice(&(records.len() as u32).to_be_bytes());
     for row in records {
+        check()?;
         let mut hash = Sha256::new();
         hash.update(row.id);
         hash.update(row.nonce);

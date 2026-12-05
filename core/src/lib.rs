@@ -1,11 +1,14 @@
-//! Version 1 vault cryptography. Persistence and platform integration are separate.
+//! Version 1 vault cryptography and transactional local SQLite storage.
 #![forbid(unsafe_code)]
 
 mod crypto;
 mod format;
+mod storage;
+mod vault;
 
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
+pub use vault::{CancellationToken, StoredRecord, Vault};
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors
 /// are included: those can contain input data or distinguish envelope failures.
@@ -18,6 +21,11 @@ pub enum Error {
     IntegrityFailed,
     EntropyFailed,
     Busy,
+    Io,
+    Cancelled,
+    Locked,
+    NotFound,
+    AlreadyExists,
 }
 
 impl std::fmt::Display for Error {
@@ -29,7 +37,12 @@ impl std::fmt::Display for Error {
             Self::UnlockFailed => "unable to unlock vault",
             Self::IntegrityFailed => "vault integrity check failed",
             Self::EntropyFailed => "operating system randomness unavailable",
-            Self::Busy => "vault cryptography unavailable",
+            Self::Busy => "vault operation is busy",
+            Self::Io => "vault storage operation failed",
+            Self::Cancelled => "vault operation cancelled",
+            Self::Locked => "vault is locked",
+            Self::NotFound => "record not found",
+            Self::AlreadyExists => "vault already exists",
         })
     }
 }

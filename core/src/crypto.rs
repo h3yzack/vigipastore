@@ -1,4 +1,4 @@
-use crate::format::{manifest, validate_ciphertext};
+use crate::format::validate_ciphertext;
 use crate::{EncryptedRecord, Error, Header, Inventory, KdfParams, Record, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
@@ -218,7 +218,15 @@ impl UnlockedVault {
     }
 
     pub fn authenticate_records(&self, records: &[EncryptedRecord]) -> Result<Inventory> {
-        let manifest = manifest(&self.vault_id, records)?;
+        self.authenticate_records_checked(records, &mut || Ok(()))
+    }
+
+    pub(crate) fn authenticate_records_checked(
+        &self,
+        records: &[EncryptedRecord],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Inventory> {
+        let manifest = crate::format::manifest_checked(&self.vault_id, records, check)?;
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
             .map_err(|_| Error::InvalidFormat)?;
         mac.update(&manifest);
@@ -235,12 +243,22 @@ impl UnlockedVault {
         inventory: &Inventory,
         records: &[EncryptedRecord],
     ) -> Result<Vec<Record>> {
+        self.open_records_checked(inventory, records, &mut || Ok(()))
+    }
+
+    pub(crate) fn open_records_checked(
+        &self,
+        inventory: &Inventory,
+        records: &[EncryptedRecord],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Record>> {
+        check()?;
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
             .map_err(|_| Error::InvalidFormat)?;
         mac.update(&inventory.manifest);
         mac.verify_slice(&inventory.tag)
             .map_err(|_| Error::IntegrityFailed)?;
-        if manifest(&self.vault_id, records)? != inventory.manifest {
+        if crate::format::manifest_checked(&self.vault_id, records, check)? != inventory.manifest {
             return Err(Error::IntegrityFailed);
         }
         let mut output = Vec::new();
@@ -248,6 +266,7 @@ impl UnlockedVault {
             .try_reserve_exact(records.len())
             .map_err(|_| Error::ResourceLimit)?;
         for row in records {
+            check()?;
             validate_ciphertext(row.ciphertext.len())?;
             let mut plaintext = Zeroizing::new(Vec::new());
             plaintext
