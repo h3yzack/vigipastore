@@ -149,3 +149,56 @@ pair. Another leaves a newer schema in a WAL and verifies rejection without
 changing database/WAL bytes. Sentinel scans check actual database, WAL and hot rollback-journal
 artifacts; they are limited regression checks, not proof of complete secrecy or
 power-loss durability on every filesystem.
+
+## Password generation
+
+`generate_password(&PasswordOptions::default())` generates 20 characters with
+uppercase ASCII letters, lowercase ASCII letters, digits and symbols. Length is
+configurable, including 8 or 10 characters. For example:
+
+```rust
+use vigipastore_core::{generate_password, GeneratedPassword, PasswordOptions, Result};
+
+fn new_password() -> Result<GeneratedPassword> {
+    let options = PasswordOptions {
+        length: 10,
+        ..PasswordOptions::default()
+    };
+    generate_password(&options)
+}
+```
+
+Each selected class must appear at least once; unselected classes are excluded.
+The available classes are `A–Z`, `a–z`, `0–9`, and all 32 ASCII punctuation
+characters. Spaces, control characters and non-ASCII characters are excluded.
+This is independent of a vault and does not require unlocking or persistence.
+
+Valid lengths are 1–1,024 characters, with at least as many characters as selected
+classes. Empty selections, zero lengths and impossible class/length combinations
+return `InvalidConfiguration` before requesting randomness. Lengths above 1,024
+and allocation/retry exhaustion return `ResourceLimit`; OS entropy failure
+returns `EntropyFailed`. No weaker random source is substituted. These checks
+validate configuration, not password strength or a website's password rules.
+
+Generation uses the OS CSPRNG and rejects random bytes outside the largest range
+that maps equally to every allowed character. It samples a complete candidate
+uniformly, then rejects the whole candidate if a selected class is missing.
+Consequently, successful outputs are uniform over the strings meeting the
+configured class rules, assuming uniform independent input bytes. It does not
+seed one character per class and shuffle, which would give a different
+distribution. Resource limits allow at most 1,024 candidates and 128 byte draws
+per character selection; exhaustion produces an error without a partial result.
+
+`GeneratedPassword::expose()` gives explicit borrowed access to the password.
+Debug formatting is redacted, and the type has no `Display` or `Clone`
+implementation. Generated passwords, discarded candidates and random-byte
+buffers use best-effort zeroization. Callers own any additional copies they make;
+OS/allocator copies and crash reports are outside that cleanup guarantee. The
+module emits no logs and stores no generated passwords.
+
+Generator tests cover all 15 class selections at their shortest valid lengths
+and at 8, 10, 20, 73 and 1,024 characters, invalid configurations, exact symbol
+membership, deterministic byte-mapping counts, whole-candidate rejection,
+entropy failure after partial generation and bounded retries. They verify the
+implementation's behavior, not the statistical quality of the operating
+system's random source.

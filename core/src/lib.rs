@@ -3,11 +3,13 @@
 
 mod crypto;
 mod format;
+mod password_generator;
 mod storage;
 mod vault;
 
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
+pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};
 pub use vault::{CancellationToken, StoredRecord, Vault};
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors
@@ -26,6 +28,7 @@ pub enum Error {
     Locked,
     NotFound,
     AlreadyExists,
+    InvalidConfiguration,
 }
 
 impl std::fmt::Display for Error {
@@ -43,6 +46,7 @@ impl std::fmt::Display for Error {
             Self::Locked => "vault is locked",
             Self::NotFound => "record not found",
             Self::AlreadyExists => "vault already exists",
+            Self::InvalidConfiguration => "invalid password generation configuration",
         })
     }
 }
