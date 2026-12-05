@@ -1,0 +1,254 @@
+use std::{fs, path::PathBuf};
+use vigipastore_core::{BackupWriteMode, Error, KdfParams, Record, RecoveredVault, Vault};
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let mut id = [0u8; 16];
+        getrandom::getrandom(&mut id).unwrap();
+        let path = std::env::temp_dir().join(format!("vpg-backup-{:x?}", id));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+    fn vault(&self, name: &str) -> Vault {
+        Vault::create(
+            self.path(name),
+            b"test password",
+            KdfParams {
+                memory_kib: 19456,
+                iterations: 2,
+                parallelism: 1,
+            },
+        )
+        .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn record(title: &str) -> Record {
+    Record {
+        title: title.into(),
+        login: "üser@example.test".into(),
+        password: "backup-SECRET-sentinel-秘密".into(),
+        notes: "private-notes-sentinel".into(),
+        website: String::new(),
+        tags: vec!["家".into()],
+    }
+}
+#[test]
+fn populated_backup_review_clean_restore_and_selected_import() {
+    let f = Fixture::new();
+    let mut source = f.vault("source");
+    let id = source.create_record(&record("Unicode 家")).unwrap();
+    source.create_record(&record("second")).unwrap();
+    source
+        .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+        .unwrap();
+    let first = fs::read(f.path("backup")).unwrap();
+    for sentinel in [
+        "backup-SECRET-sentinel-秘密",
+        "private-notes-sentinel",
+        "üser@example.test",
+    ] {
+        assert!(!first
+            .windows(sentinel.len())
+            .any(|w| w == sentinel.as_bytes()));
+    }
+    assert!(matches!(
+        source.export_backup(f.path("backup"), BackupWriteMode::CreateNew),
+        Err(Error::AlreadyExists)
+    ));
+    source
+        .export_backup(f.path("backup"), BackupWriteMode::ReplaceExisting)
+        .unwrap();
+    assert_ne!(first, fs::read(f.path("backup")).unwrap());
+    drop(source);
+    fs::remove_file(f.path("source")).unwrap();
+    let recovered = RecoveredVault::open(f.path("backup"), b"test password").unwrap();
+    assert_eq!(recovered.records().unwrap().len(), 2);
+    let mut restored = recovered.create_vault(f.path("restored")).unwrap();
+    assert!(restored.is_locked());
+    restored.unlock(b"test password").unwrap();
+    assert_eq!(restored.record(id).unwrap().record.title, "Unicode 家");
+    let mut target = f.vault("target");
+    let original = target.create_record(&record("original")).unwrap();
+    let pairs = target.import_records(&recovered, &[id]).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].0, id);
+    assert_ne!(pairs[0].1, id);
+    assert_eq!(target.record(original).unwrap().record.title, "original");
+    assert_eq!(
+        target.record(pairs[0].1).unwrap().record.title,
+        "Unicode 家"
+    );
+    let before = fs::read(f.path("target")).unwrap();
+    assert!(matches!(
+        recovered.create_vault(f.path("target")),
+        Err(Error::AlreadyExists)
+    ));
+    assert_eq!(before, fs::read(f.path("target")).unwrap());
+    assert!(target.import_records(&recovered, &[id, id]).is_err());
+    assert!(target.import_records(&recovered, &[[0; 16]]).is_err());
+    assert_eq!(target.records().unwrap().len(), 2);
+}
+#[test]
+fn empty_backup_locked_operations_and_cancelled_export() {
+    let f = Fixture::new();
+    let mut v = f.vault("vault");
+    v.export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+        .unwrap();
+    assert_eq!(fs::metadata(f.path("backup")).unwrap().len(), 284);
+    let recovered = RecoveredVault::open(f.path("backup"), b"test password").unwrap();
+    assert!(recovered.records().unwrap().is_empty());
+    let token = v.cancellation_token();
+    token.cancel();
+    let before = fs::read(f.path("backup")).unwrap();
+    assert!(matches!(
+        v.export_backup(f.path("backup"), BackupWriteMode::ReplaceExisting),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(before, fs::read(f.path("backup")).unwrap());
+    token.reset();
+    v.lock();
+    assert!(matches!(
+        v.export_backup(f.path("new"), BackupWriteMode::CreateNew),
+        Err(Error::Locked)
+    ));
+    assert!(matches!(
+        v.import_records(&recovered, &[]),
+        Err(Error::Locked)
+    ));
+}
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../docs/vectors/v1-test-vector.json")).unwrap();
+    let s = v[name].as_str().unwrap();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+#[test]
+fn independent_fixture_and_hostile_backup_inputs() {
+    let f = Fixture::new();
+    let bytes = fixture_bytes("backup");
+    let pw = fixture_bytes("password");
+    fs::write(f.path("backup"), &bytes).unwrap();
+    let r = RecoveredVault::open(f.path("backup"), &pw).unwrap();
+    assert_eq!(r.records().unwrap().len(), 1);
+    assert!(matches!(
+        RecoveredVault::open(f.path("backup"), b"wrong"),
+        Err(Error::UnlockFailed)
+    ));
+    for length in [0, 8, 12, 108, 160, 184, 191, 192, bytes.len() - 1] {
+        fs::write(f.path("bad"), &bytes[..length]).unwrap();
+        assert!(RecoveredVault::open(f.path("bad"), &pw).is_err());
+    }
+    for offset in [
+        0,
+        7,
+        11,
+        12,
+        27,
+        60,
+        110,
+        140,
+        160,
+        185,
+        192,
+        bytes.len() - 1,
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        fs::write(f.path("bad"), bad).unwrap();
+        assert!(
+            RecoveredVault::open(f.path("bad"), &pw).is_err(),
+            "offset {offset}"
+        );
+    }
+    let mut bad = bytes.clone();
+    bad.extend_from_slice(&[0]);
+    fs::write(f.path("bad"), bad).unwrap();
+    assert!(RecoveredVault::open(f.path("bad"), &pw).is_err());
+    let mut bad = bytes;
+    bad[184..192].copy_from_slice(&u64::MAX.to_be_bytes());
+    fs::write(f.path("bad"), bad).unwrap();
+    assert!(RecoveredVault::open(f.path("bad"), &pw).is_err());
+}
+
+#[test]
+fn recovery_refuses_sidecars_and_export_never_replaces_a_vault() {
+    let f = Fixture::new();
+    let v = f.vault("vault");
+    v.export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+        .unwrap();
+    let r = RecoveredVault::open(f.path("backup"), b"test password").unwrap();
+    let before = fs::read(f.path("vault")).unwrap();
+    assert!(v
+        .export_backup(f.path("vault"), BackupWriteMode::ReplaceExisting)
+        .is_err());
+    assert_eq!(before, fs::read(f.path("vault")).unwrap());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = f.path(&format!("recovery{suffix}"));
+        fs::write(&path, b"preserve sidecar").unwrap();
+        assert!(matches!(
+            r.create_vault(f.path("recovery")),
+            Err(Error::AlreadyExists)
+        ));
+        assert!(!f.path("recovery").exists());
+        assert_eq!(fs::read(&path).unwrap(), b"preserve sidecar");
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 2);
+}
+#[test]
+fn oversized_backup_file_and_kdf_request_are_rejected_before_password_work() {
+    let f = Fixture::new();
+    let path = f.path("oversized");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(268435457).unwrap();
+    assert!(matches!(
+        RecoveredVault::open(path, b"test password"),
+        Err(Error::ResourceLimit)
+    ));
+    let mut bytes = fixture_bytes("backup");
+    bytes[60..64].copy_from_slice(&u32::MAX.to_be_bytes());
+    fs::write(f.path("bad"), bytes).unwrap();
+    assert!(matches!(
+        RecoveredVault::open(f.path("bad"), b"test password"),
+        Err(Error::ResourceLimit)
+    ));
+}
+#[cfg(unix)]
+#[test]
+fn backup_and_recovery_permissions_and_symlink_refusal() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let f = Fixture::new();
+    let v = f.vault("vault");
+    v.export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(f.path("backup")).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    symlink(f.path("backup"), f.path("link")).unwrap();
+    assert!(RecoveredVault::open(f.path("link"), b"test password").is_err());
+    assert!(v
+        .export_backup(f.path("link"), BackupWriteMode::ReplaceExisting)
+        .is_err());
+    let r = RecoveredVault::open(f.path("backup"), b"test password").unwrap();
+    drop(r.create_vault(f.path("restored")).unwrap());
+    assert_eq!(
+        fs::metadata(f.path("restored"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
