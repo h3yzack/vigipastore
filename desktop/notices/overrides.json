@@ -1,0 +1,572 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "ecosystem": "cargo",
+      "name": "alloc-stdlib",
+      "version": "0.3.0",
+      "license": "BSD-3-Clause",
+      "cargo_vcs": {
+        "commit": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
+        "path": "alloc-stdlib"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/alloc.txt",
+          "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+          "source": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "block2",
+      "version": "0.6.2",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+        "path": "crates/block2"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "clipboard-win",
+      "version": "5.5.0",
+      "license": "BSL-1.0",
+      "cargo_vcs": {
+        "commit": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c",
+        "path": ""
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/clipboard.txt",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+          "source": "https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "dispatch2",
+      "version": "0.3.1",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+        "path": "crates/dispatch2"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2",
+      "version": "0.6.5",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+        "path": "crates/objc2"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-app-kit",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-app-kit"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-cloud-kit",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-cloud-kit"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-data",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-data"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-foundation",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-foundation"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-graphics",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-graphics"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-image",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-image"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-text",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-text"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-core-video",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-core-video"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-encode",
+      "version": "4.1.0",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+        "path": "crates/objc2-encode"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-exception-helper",
+      "version": "0.1.1",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+        "path": "crates/objc2-exception-helper"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-foundation",
+      "version": "0.3.2",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-foundation"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-io-surface",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-io-surface"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-quartz-core",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-quartz-core"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-uniform-type-identifiers",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-uniform-type-identifiers"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "objc2-web-kit",
+      "version": "0.3.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path": "framework-crates/objc2-web-kit"
+      },
+      "complete": false,
+      "texts": [
+        {
+          "path": "texts/objc-d7d2fa2.txt",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "source": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+        }
+      ],
+      "pending": "Repository licensing policy preserved; full copyright/license notices and Apple SDK redistribution review remain open."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "selectors",
+      "version": "0.41.0",
+      "license": "MPL-2.0",
+      "cargo_vcs": {
+        "commit": "34d25f741765a0bdb894f8271852e633299352d8",
+        "path": "selectors"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/MPL-2.0.txt",
+          "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+          "source": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+        },
+        {
+          "package_path": "lib.rs",
+          "package_sha256": "d54c6e13e9e952dac17d209171df8657e3cae93beaddace4906150cdec8d02e9",
+          "start": 0,
+          "end": 205,
+          "source": "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs"
+        }
+      ],
+      "source_code": "https://crates.io/api/v1/crates/selectors/0.41.0/download"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "tauri-plugin",
+      "version": "2.8.0",
+      "license": "Apache-2.0 OR MIT",
+      "cargo_vcs": {
+        "commit": "9379ff12ec0d87b969bb3e845acc5e34f19f5b31",
+        "path": "crates/tauri-plugin"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/tauri.txt",
+          "sha256": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
+          "source": "https://github.com/tauri-apps/tauri/blob/9379ff12ec0d87b969bb3e845acc5e34f19f5b31/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "tauri-plugin-idlemonitor",
+      "version": "0.2.4",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "b133394f35ee752e720c3f4af59dda4fd4d1222a",
+        "path": ""
+      },
+      "complete": false,
+      "texts": [],
+      "pending": "Declared license verified, but complete version-specific notice text is not yet verified.",
+      "source_code": "https://github.com/mindflowgo/tauri-idlemonitor/blob/b133394f35ee752e720c3f4af59dda4fd4d1222a/README.md"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "user-idle2",
+      "version": "0.6.2",
+      "license": "MIT OR Apache-2.0",
+      "cargo_vcs": {
+        "commit": "b9e435401c469ff845e04a29811f908919d3ae2c",
+        "path": ""
+      },
+      "complete": false,
+      "texts": [],
+      "pending": "Declared license verified, but complete version-specific notice text is not yet verified.",
+      "source_code": "https://github.com/pieterdd/user-idle2-rs/blob/b9e435401c469ff845e04a29811f908919d3ae2c/Cargo.toml"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com",
+      "version": "0.39.1",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+        "path": "crates/webview2-com"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/webview.txt",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "source": "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com-macros",
+      "version": "0.8.1",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "dffa41a8a46d3f5565eefbff2de57d38d399f158",
+        "path": "crates/callback-macros"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/webview-macro.txt",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "source": "https://github.com/wravery/webview2-rs/blob/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com-sys",
+      "version": "0.39.1",
+      "license": "MIT",
+      "cargo_vcs": {
+        "commit": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+        "path": "crates/bindings"
+      },
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/webview.txt",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "source": "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "npm",
+      "name": "saxes",
+      "version": "6.0.0",
+      "license": "ISC",
+      "complete": true,
+      "texts": [
+        {
+          "path": "texts/saxes.txt",
+          "sha256": "0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e",
+          "source": "https://github.com/lddubeau/saxes/blob/211fa0ebec9b628affc09219199639887174bfc3/LICENSE"
+        }
+      ]
+    },
+    {
+      "ecosystem": "npm",
+      "name": "esrecurse",
+      "version": "4.3.0",
+      "license": "BSD-2-Clause",
+      "complete": true,
+      "texts": [
+        {
+          "package_path": "esrecurse.js",
+          "package_sha256": "aa99847033c240a621fe987f0e06b754f388f22abd11a05bdf9cdd00794b7350",
+          "start": 0,
+          "end": 1330,
+          "source": "https://github.com/estools/esrecurse/blob/8ceb63797813d9ac69572a671b95cf58ffdf35b6/esrecurse.js"
+        }
+      ]
+    },
+    {
+      "ecosystem": "npm",
+      "name": "imurmurhash",
+      "version": "0.1.4",
+      "license": "MIT",
+      "complete": true,
+      "texts": [
+        {
+          "package_path": "README.md",
+          "package_sha256": "4491517f7deb68d0b2a3bb590e785e276a60f12448447a9650d0bd50161a101c",
+          "start": 3696,
+          "end": 4763,
+          "source": "https://registry.npmjs.org/imurmurhash/0.1.4"
+        }
+      ]
+    },
+    {
+      "ecosystem": "npm",
+      "name": "natural-compare",
+      "version": "1.4.0",
+      "license": "MIT",
+      "complete": false,
+      "texts": [
+        {
+          "package_path": "README.md",
+          "package_sha256": "ced6cb1fe6ee15a32c63ea8c7e0425454e80456a890c6df3909429530566d40a",
+          "start": 3229,
+          "end": 3352,
+          "source": "https://github.com/litejs/natural-compare-lite/blob/eec83eee67cfac84d6db30cdd65363f155673770/README.md"
+        }
+      ],
+      "pending": "Original copyright and MIT link preserved; complete linked grant text still requires verification if this tool is redistributed."
+    }
+  ]
+}

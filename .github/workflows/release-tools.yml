@@ -2,10 +2,10 @@ name: Release tooling checks
 on:
   pull_request:
     branches: [main]
-    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', '.github/workflows/release*.yml']
+    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', 'desktop/notices/**', '.github/workflows/release*.yml']
   push:
     branches: [main]
-    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', '.github/workflows/release*.yml']
+    paths: ['.gitattributes', 'scripts/release/**', 'desktop/release/**', 'desktop/notices/**', '.github/workflows/release*.yml']
   workflow_dispatch:
 permissions:
   contents: read

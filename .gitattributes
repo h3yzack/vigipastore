@@ -1,4 +1,5 @@
 # Keep desktop and release text consistent across macOS and Windows checkouts.
 desktop/** text=auto eol=lf
+desktop/notices/texts/** -text
 scripts/release/** text=auto eol=lf
 .github/** text=auto eol=lf

@@ -43,7 +43,10 @@ npm ci --prefix desktop
 python3 -m unittest discover -s scripts/release/tests -v
 python3 scripts/release/release.py check --ref main --dry-run
 cargo metadata --locked --format-version 1 --manifest-path desktop/src-tauri/Cargo.toml > desktop/cargo-metadata.json
-python3 scripts/release/notices.py --metadata desktop/cargo-metadata.json --output desktop/release-resources
+# Use x86_64-pc-windows-msvc for Windows instead.
+cargo metadata --locked --format-version 1 --manifest-path desktop/src-tauri/Cargo.toml --filter-platform aarch64-apple-darwin > desktop/cargo-target-metadata.json
+npm ls --omit=dev --all --json --prefix desktop > desktop/npm-runtime-tree.json
+python3 scripts/release/notices.py --metadata desktop/cargo-metadata.json --target-metadata desktop/cargo-target-metadata.json --target aarch64-apple-darwin --npm-tree desktop/npm-runtime-tree.json --output desktop/release-resources
 cd desktop
 npm run tauri -- build --config release/common.json --config release/macos.json
 # On Windows use release/windows.json instead of release/macos.json.
@@ -123,13 +126,23 @@ On Windows PowerShell, compare each downloaded asset with its listed checksum:
 Get-FileHash .\VigiPastore-<version>-windows-x64.exe -Algorithm SHA256
 ```
 
-The notice collector includes all Cargo metadata packages and installed npm
-packages, including development/build dependencies. It preserves license and
-notice files supplied at package roots and lists missing information in
-`needs_review`. It is not a legal compatibility assessment or a complete inventory
-of operating-system SDKs and installer redistributions. Resolve relevant missing
-texts, review actual distributed dependencies and include necessary copyright
-notices before publication.
+The notice collector retains the full Cargo and installed npm inventory. A
+separate, filtered Cargo graph and production npm tree label target roles without
+removing other-platform, build or test inputs. `needs_review` lists unresolved
+normal/build/unclassified entries; `out_of_scope_gaps` retains other-target and
+npm-tool gaps. Omitting the target leaves entries unclassified and keeps their
+gaps active. Targeted CLI collection requires both Cargo metadata files.
+
+Verified notice resources and embedded extracts are pinned by package version,
+license declaration, source commit where available, and SHA-256. Changed reviewed
+inputs fail collection. The local crates map to the already bundled root GPL.
+Policy-only material remains `review_pending` even when copied; `text_collected`
+means material was collected, not that compatibility or every distribution
+obligation was approved. `SOURCE-NOTICES.txt` supplies recorded source locations.
+The inventory also includes unresolved declarations without fabricated notices.
+Review progress and decisions are tracked in issue #7, not a separate register.
+Platform SDK/installer redistributions and copied generator output still require
+review before publication.
 
 ## Release readiness
 
