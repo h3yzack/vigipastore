@@ -1,0 +1,840 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use vigipastore_core::{
+    BackupWriteMode, CancellationToken, KdfParams, PasswordOptions, Record, RecoveredVault, Vault,
+};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, String>;
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+pub(crate) fn creation_enabled() -> bool {
+    cfg!(all(
+        debug_assertions,
+        feature = "development-vault-creation"
+    ))
+}
+pub(crate) struct Gate {
+    transition: Mutex<()>,
+    epoch: AtomicU64,
+    last_activity: AtomicU64,
+    timeout: AtomicU64,
+    unlocked: AtomicBool,
+    recovery: AtomicBool,
+}
+impl Gate {
+    pub(crate) fn new() -> Self {
+        Self {
+            transition: Mutex::new(()),
+            epoch: AtomicU64::new(0),
+            last_activity: AtomicU64::new(now()),
+            timeout: AtomicU64::new(300),
+            unlocked: AtomicBool::new(false),
+            recovery: AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+    pub(crate) fn timeout(&self) -> u64 {
+        self.timeout.load(Ordering::SeqCst)
+    }
+    pub(crate) fn touch(&self) {
+        self.last_activity.store(now(), Ordering::SeqCst);
+    }
+    pub(crate) fn expired(&self) -> bool {
+        now()
+            .checked_sub(self.last_activity.load(Ordering::SeqCst))
+            .is_none_or(|elapsed| elapsed >= self.timeout())
+    }
+    pub(crate) fn valid(&self, epoch: u64) -> bool {
+        epoch == self.epoch() && (!self.has_session() || !self.expired())
+    }
+    pub(crate) fn lock(&self) {
+        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        self.unlocked.store(false, Ordering::SeqCst);
+        self.recovery.store(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn complete(&self, epoch: u64, unlocked: bool, recovery: bool) -> bool {
+        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.valid(epoch) {
+            return false;
+        }
+        if unlocked || recovery {
+            self.touch();
+        }
+        self.unlocked.store(unlocked, Ordering::SeqCst);
+        self.recovery.store(recovery, Ordering::SeqCst);
+        true
+    }
+    pub(crate) fn set_timeout(&self, seconds: u64) -> Result<()> {
+        if !(60..=3600).contains(&seconds) {
+            return Err("InvalidConfiguration".into());
+        }
+        self.timeout.store(seconds, Ordering::SeqCst);
+        Ok(())
+    }
+    pub(crate) fn has_session(&self) -> bool {
+        self.is_unlocked() || self.recovery.load(Ordering::SeqCst)
+    }
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.unlocked.load(Ordering::SeqCst)
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Operation {
+    Status {},
+    Create {
+        password: String,
+        confirmation: String,
+    },
+    Unlock {
+        password: String,
+    },
+    List {
+        query: Option<String>,
+    },
+    Read {
+        id: String,
+    },
+    Save {
+        id: Option<String>,
+        record: RecordInput,
+    },
+    Delete {
+        id: String,
+    },
+    Generate {
+        length: usize,
+        uppercase: bool,
+        lowercase: bool,
+        digits: bool,
+        symbols: bool,
+    },
+    Export {
+        replace: bool,
+    },
+    Recover {
+        password: String,
+    },
+    RecoveryList {},
+    RecoveryCreate {},
+    RecoveryActivate {},
+    RecoveryImport {
+        ids: Vec<String>,
+    },
+    CloseRecovery {},
+    Configure {
+        seconds: u64,
+    },
+    Copy {
+        id: Option<String>,
+        field: String,
+    },
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordInput {
+    pub title: String,
+    pub login: String,
+    pub password: String,
+    pub website: String,
+    pub notes: String,
+    pub tags: Vec<String>,
+}
+impl From<RecordInput> for Record {
+    fn from(r: RecordInput) -> Self {
+        Self {
+            title: r.title,
+            login: r.login,
+            password: r.password,
+            website: r.website,
+            notes: r.notes,
+            tags: r.tags,
+        }
+    }
+}
+fn id(s: &str) -> Result<[u8; 16]> {
+    if s.len() != 32 || !s.is_ascii() {
+        return Err("InvalidFormat".into());
+    }
+    let mut id = [0; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "InvalidFormat")?;
+    }
+    Ok(id)
+}
+fn hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn error(e: vigipastore_core::Error) -> String {
+    format!("{e:?}")
+}
+fn summary(r: vigipastore_core::StoredRecord) -> Value {
+    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login})
+}
+struct Data {
+    vault: Option<Vault>,
+    recovery: Option<RecoveredVault>,
+    generated: Option<Zeroizing<String>>,
+}
+impl Data {
+    fn lock(&mut self) {
+        if let Some(v) = &mut self.vault {
+            v.lock();
+        }
+        self.recovery = None;
+        self.generated = None;
+    }
+}
+pub(crate) struct Controller {
+    pub(crate) gate: Arc<Gate>,
+    data: Mutex<Data>,
+    path: PathBuf,
+    cancellation: Mutex<Option<CancellationToken>>,
+}
+impl Controller {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            gate: Arc::new(Gate::new()),
+            data: Mutex::new(Data {
+                vault: None,
+                recovery: None,
+                generated: None,
+            }),
+            path,
+            cancellation: Mutex::new(None),
+        }
+    }
+    pub(crate) fn lock(&self) {
+        self.gate.lock();
+        if let Ok(token) = self.cancellation.lock() {
+            if let Some(token) = &*token {
+                token.cancel();
+            }
+        }
+        if let Ok(mut data) = self.data.try_lock() {
+            data.lock();
+        }
+    }
+    pub(crate) fn purge_locked(&self) {
+        if !self.gate.has_session() {
+            if let Ok(mut data) = self.data.try_lock() {
+                data.lock();
+            }
+        }
+    }
+    pub(crate) fn status(&self) -> Value {
+        json!({"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
+    }
+    fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
+        if !self.gate.valid(epoch) {
+            data.lock();
+            return Err("Locked".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn apply(
+        &self,
+        epoch: u64,
+        operation: Operation,
+        path: Option<PathBuf>,
+    ) -> Result<Value> {
+        let mut data = self.data.lock().map_err(|_| "Busy")?;
+        self.ensure(epoch, &mut data)?;
+        if let Some(v) = &data.vault {
+            v.cancellation_token().reset();
+        }
+        let result = (|| match operation {
+            Operation::Status {} => Ok(self.status()),
+            Operation::Create {
+                password,
+                confirmation,
+            } => {
+                let password = Zeroizing::new(password);
+                let confirmation = Zeroizing::new(confirmation);
+                if !creation_enabled() {
+                    return Err("CreationGated".into());
+                }
+                if password.as_str() != confirmation.as_str() {
+                    return Err("ConfirmationMismatch".into());
+                }
+                if data.vault.is_some() || self.path.exists() {
+                    return Err("AlreadyExists".into());
+                }
+                // Explicit development profile only. Never compiled as release creation policy.
+                let v = Vault::create(
+                    &self.path,
+                    password.as_bytes(),
+                    KdfParams {
+                        memory_kib: 65536,
+                        iterations: 2,
+                        parallelism: 1,
+                    },
+                )
+                .map_err(error)?;
+                *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
+                data.vault = Some(v);
+                Ok(Value::Null)
+            }
+            Operation::Unlock { password } => {
+                let password = Zeroizing::new(password);
+                data.lock();
+                self.gate.unlocked.store(false, Ordering::SeqCst);
+                if data.vault.is_none() {
+                    let v = Vault::open(&self.path).map_err(error)?;
+                    *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
+                    data.vault = Some(v);
+                }
+                data.vault
+                    .as_mut()
+                    .ok_or("Locked")?
+                    .unlock(password.as_bytes())
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            Operation::List { query } => {
+                let v = data.vault.as_ref().ok_or("Locked")?;
+                let rows = v.search(query.as_deref().unwrap_or("")).map_err(error)?;
+                Ok(Value::Array(rows.into_iter().map(summary).collect()))
+            }
+            Operation::Read { id: record_id } => {
+                let r = data
+                    .vault
+                    .as_ref()
+                    .ok_or("Locked")?
+                    .record(id(&record_id)?)
+                    .map_err(error)?;
+                Ok(
+                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags}),
+                )
+            }
+            Operation::Save {
+                id: record_id,
+                record,
+            } => {
+                let v = data.vault.as_mut().ok_or("Locked")?;
+                let record: Record = record.into();
+                let record_id = if let Some(s) = record_id {
+                    let i = id(&s)?;
+                    v.update_record(i, &record).map_err(error)?;
+                    i
+                } else {
+                    v.create_record(&record).map_err(error)?
+                };
+                Ok(json!(hex(&record_id)))
+            }
+            Operation::Delete { id: record_id } => {
+                data.vault
+                    .as_mut()
+                    .ok_or("Locked")?
+                    .delete_record(id(&record_id)?)
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            Operation::Generate {
+                length,
+                uppercase,
+                lowercase,
+                digits,
+                symbols,
+            } => {
+                if !self.gate.is_unlocked() {
+                    return Err("Locked".into());
+                }
+                let p = vigipastore_core::generate_password(&PasswordOptions {
+                    length,
+                    uppercase,
+                    lowercase,
+                    digits,
+                    symbols,
+                })
+                .map_err(error)?;
+                let value = p.expose().to_owned();
+                data.generated = Some(Zeroizing::new(value.clone()));
+                Ok(json!(value))
+            }
+            Operation::Export { replace } => {
+                data.vault
+                    .as_ref()
+                    .ok_or("Locked")?
+                    .export_backup(
+                        path.ok_or("Cancelled")?,
+                        if replace {
+                            BackupWriteMode::ReplaceExisting
+                        } else {
+                            BackupWriteMode::CreateNew
+                        },
+                    )
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            Operation::Recover { password } => {
+                let password = Zeroizing::new(password);
+                data.recovery = None;
+                data.recovery = Some(
+                    RecoveredVault::open(path.ok_or("Cancelled")?, password.as_bytes())
+                        .map_err(error)?,
+                );
+                Ok(Value::Null)
+            }
+            Operation::RecoveryList {} => Ok(Value::Array(
+                data.recovery
+                    .as_ref()
+                    .ok_or("NotFound")?
+                    .records()
+                    .map_err(error)?
+                    .into_iter()
+                    .map(summary)
+                    .collect(),
+            )),
+            Operation::RecoveryCreate {} => {
+                let destination = path.ok_or("Cancelled")?;
+                if destination == self.path {
+                    return Err("AlreadyExists".into());
+                }
+                data.recovery
+                    .as_ref()
+                    .ok_or("NotFound")?
+                    .create_vault(destination)
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            Operation::RecoveryActivate {} => {
+                if self.path.exists() || data.vault.is_some() {
+                    return Err("AlreadyExists".into());
+                }
+                let v = data
+                    .recovery
+                    .as_ref()
+                    .ok_or("NotFound")?
+                    .create_vault(&self.path)
+                    .map_err(error)?;
+                *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
+                data.vault = Some(v);
+                data.recovery = None;
+                Ok(Value::Null)
+            }
+            Operation::RecoveryImport { ids } => {
+                if ids.len() > 100000 {
+                    return Err("ResourceLimit".into());
+                }
+                let ids = ids.iter().map(|s| id(s)).collect::<Result<Vec<_>>>()?;
+                let Data {
+                    vault, recovery, ..
+                } = &mut *data;
+                vault
+                    .as_mut()
+                    .ok_or("Locked")?
+                    .import_records(recovery.as_ref().ok_or("NotFound")?, &ids)
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            Operation::CloseRecovery {} => {
+                data.recovery = None;
+                Ok(Value::Null)
+            }
+            Operation::Configure { seconds } => {
+                self.gate.set_timeout(seconds)?;
+                Ok(Value::Null)
+            }
+            Operation::Copy { .. } => Err("InvalidFormat".into()),
+        })();
+        // A lock racing derivation/SQLite invalidates both success and failure data.
+        self.ensure(epoch, &mut data)?;
+        if !self.gate.complete(
+            epoch,
+            data.vault.as_ref().is_some_and(|v| !v.is_locked()),
+            data.recovery.is_some(),
+        ) {
+            data.lock();
+            return Err("Locked".into());
+        }
+        result
+    }
+    pub(crate) fn secret(
+        &self,
+        epoch: u64,
+        record_id: Option<String>,
+        field: String,
+    ) -> Result<Zeroizing<String>> {
+        let mut data = self.data.lock().map_err(|_| "Busy")?;
+        self.ensure(epoch, &mut data)?;
+        if !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        let value = if let Some(record_id) = record_id {
+            let r = data
+                .vault
+                .as_ref()
+                .ok_or("Locked")?
+                .record(id(&record_id)?)
+                .map_err(error)?;
+            match field.as_str() {
+                "password" => r.record.password.clone(),
+                "login" => r.record.login.clone(),
+                _ => return Err("InvalidFormat".into()),
+            }
+        } else {
+            if field != "generated" {
+                return Err("InvalidFormat".into());
+            }
+            data.generated
+                .as_ref()
+                .ok_or("NotFound")?
+                .as_str()
+                .to_owned()
+        };
+        self.ensure(epoch, &mut data)?;
+        Ok(Zeroizing::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lock_invalidates_pending_requests_and_defaults_to_five_minutes() {
+        let gate = Gate::new();
+        let epoch = gate.epoch();
+        assert_eq!(gate.timeout(), 300);
+        gate.lock();
+        assert!(!gate.valid(epoch));
+    }
+    #[test]
+    fn inactivity_expiry_and_invalid_timeouts_fail_closed() {
+        let gate = Gate::new();
+        assert!(gate.set_timeout(0).is_err());
+        assert!(gate.set_timeout(3601).is_err());
+        gate.set_timeout(60).unwrap();
+        let epoch = gate.epoch();
+        gate.unlocked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.last_activity
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(!gate.valid(epoch));
+    }
+    #[test]
+    fn completed_work_cannot_resurrect_a_locked_session() {
+        let gate = Gate::new();
+        let epoch = gate.epoch();
+        gate.lock();
+        assert!(!gate.complete(epoch, true, false));
+        assert!(!gate.is_unlocked());
+    }
+    #[test]
+    fn creation_feature_cannot_enable_ordinary_release_builds() {
+        assert_eq!(
+            creation_enabled(),
+            cfg!(all(
+                debug_assertions,
+                feature = "development-vault-creation"
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vpg-desktop-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn source(&self) -> Vault {
+            Vault::create(
+                self.path("source"),
+                b"test password",
+                KdfParams {
+                    memory_kib: 19456,
+                    iterations: 2,
+                    parallelism: 1,
+                },
+            )
+            .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn op(value: Value) -> Operation {
+        serde_json::from_value(value).unwrap()
+    }
+    fn record() -> Record {
+        Record {
+            title: "Test 家".into(),
+            login: "test@example.test".into(),
+            password: "password sentinel".into(),
+            notes: "private notes".into(),
+            website: "https://example.test".into(),
+            tags: vec!["tag".into()],
+        }
+    }
+    #[test]
+    fn full_workflow_uses_core_and_lists_only_metadata() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        let id = source.create_record(&record()).unwrap();
+        drop(source);
+        let c = Controller::new(f.path("source"));
+        let epoch = c.gate.epoch();
+        assert!(c
+            .apply(epoch, Operation::List { query: None }, None)
+            .is_err());
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let rows = c
+            .apply(
+                epoch,
+                Operation::List {
+                    query: Some("家".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert!(rows[0].get("password").is_none());
+        assert!(rows[0].get("notes").is_none());
+        let mut r = record();
+        r.title = "Edited".into();
+        let dto = RecordInput {
+            title: r.title.clone(),
+            login: r.login.clone(),
+            password: r.password.clone(),
+            website: r.website.clone(),
+            notes: r.notes.clone(),
+            tags: r.tags.clone(),
+        };
+        c.apply(
+            epoch,
+            Operation::Save {
+                id: Some(hex(&id)),
+                record: dto,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(epoch, Operation::Read { id: hex(&id) }, None)
+                .unwrap()["title"],
+            "Edited"
+        );
+        let generated = c
+            .apply(
+                epoch,
+                Operation::Generate {
+                    length: 8,
+                    uppercase: true,
+                    lowercase: true,
+                    digits: true,
+                    symbols: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(generated.as_str().unwrap().len(), 8);
+        assert_eq!(
+            c.secret(epoch, None, "generated".into()).unwrap().as_str(),
+            generated.as_str().unwrap()
+        );
+        assert!(c.secret(epoch, Some(hex(&id)), "notes".into()).is_err());
+        c.apply(
+            epoch,
+            Operation::Export { replace: false },
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        c.apply(epoch, Operation::Delete { id: hex(&id) }, None)
+            .unwrap();
+        c.apply(
+            epoch,
+            Operation::Recover {
+                password: "test password".into(),
+            },
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(epoch, Operation::RecoveryList {}, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        c.apply(
+            epoch,
+            Operation::RecoveryImport {
+                ids: vec![hex(&id)],
+            },
+            None,
+        )
+        .unwrap();
+        let rows = c
+            .apply(epoch, Operation::List { query: None }, None)
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_ne!(rows[0]["id"], hex(&id));
+        c.lock();
+        assert!(c
+            .apply(epoch, Operation::List { query: None }, None)
+            .is_err());
+        assert!(c.secret(c.gate.epoch(), None, "generated".into()).is_err());
+        assert!(c
+            .apply(
+                c.gate.epoch(),
+                Operation::Unlock {
+                    password: "wrong".into()
+                },
+                None
+            )
+            .is_err());
+        assert!(!c.gate.is_unlocked());
+    }
+    #[test]
+    fn clean_install_recovery_can_be_activated_but_never_overwrites_existing_vault() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        source.create_record(&record()).unwrap();
+        source
+            .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+            .unwrap();
+        drop(source);
+        let c = Controller::new(f.path("active"));
+        let epoch = c.gate.epoch();
+        c.apply(
+            epoch,
+            Operation::Recover {
+                password: "test password".into(),
+            },
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        assert!(c.gate.has_session());
+        assert!(!c.gate.is_unlocked());
+        c.apply(
+            epoch,
+            Operation::RecoveryCreate {},
+            Some(f.path("separate")),
+        )
+        .unwrap();
+        assert!(!f.path("active").exists());
+        c.apply(epoch, Operation::RecoveryActivate {}, None)
+            .unwrap();
+        assert!(c.status()["exists"].as_bool().unwrap());
+        assert!(!c.gate.is_unlocked());
+        let before = std::fs::read(f.path("active")).unwrap();
+        c.apply(
+            epoch,
+            Operation::Recover {
+                password: "test password".into(),
+            },
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        assert!(c
+            .apply(epoch, Operation::RecoveryActivate {}, None)
+            .is_err());
+        assert_eq!(before, std::fs::read(f.path("active")).unwrap());
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(epoch, Operation::List { query: None }, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn locked_recovery_has_inactivity_limit_and_no_stale_results() {
+        let f = Fixture::new();
+        let source = f.source();
+        source
+            .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+            .unwrap();
+        drop(source);
+        let c = Controller::new(f.path("empty"));
+        let epoch = c.gate.epoch();
+        c.apply(
+            epoch,
+            Operation::Recover {
+                password: "test password".into(),
+            },
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        c.gate.last_activity.store(0, Ordering::SeqCst);
+        assert_eq!(
+            c.apply(epoch, Operation::RecoveryList {}, None)
+                .unwrap_err(),
+            "Locked"
+        );
+        assert!(c.data.lock().unwrap().recovery.is_none());
+    }
+    #[test]
+    fn ipc_rejects_unknown_fields_malformed_ids_and_gated_creation() {
+        assert!(
+            serde_json::from_value::<Operation>(json!({"kind":"status","path":"/arbitrary"}))
+                .is_err()
+        );
+        for s in [
+            "",
+            "12",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "éééééééééééééééé",
+        ] {
+            assert!(id(s).is_err());
+        }
+        let f = Fixture::new();
+        let c = Controller::new(f.path("active"));
+        if !creation_enabled() {
+            assert_eq!(c.apply(0,op(json!({"kind":"create","password":"test password","confirmation":"test password"})),None).unwrap_err(),"CreationGated");
+            assert!(!f.path("active").exists());
+        }
+    }
+}

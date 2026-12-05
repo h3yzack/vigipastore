@@ -1,0 +1,2 @@
+# Keep desktop text files consistent across macOS and Windows checkouts.
+desktop/** text=auto eol=lf
