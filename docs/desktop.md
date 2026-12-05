@@ -1,0 +1,147 @@
+# Desktop vault
+
+The experimental desktop application lives in `desktop/`. It uses React and
+TypeScript in a Tauri 2 shell and calls the shared Rust core directly. It ships
+no FastAPI process, database server, account service or network sync. The legacy
+`frontend/` and `backend/` applications are separate and unchanged.
+
+## Development and verification
+
+Use Node 22.22.2, npm 10 and Rust 1.100.1 with rustfmt and Clippy. Install the
+native prerequisites from the [Tauri documentation](https://v2.tauri.app/start/prerequisites/):
+Xcode tooling on macOS; MSVC tooling and WebView2 on Windows. Installer OS floors,
+signing, notarization and distribution are release work under issue #7.
+
+```sh
+cd desktop
+npm ci
+npm run tauri -- dev
+# Explicit debug-only test vault creation:
+npm run tauri -- dev --features development-vault-creation
+
+npm test
+npm run lint
+npm run format:check
+npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+npm run tauri -- build --no-bundle
+```
+
+The native crate has its own Cargo workspace and lockfile. The root workspace
+continues to test the portable core without desktop system dependencies. The
+`Desktop checks` workflow runs interface checks, native tests and release builds
+on macOS and Windows; it also tests that enabling the development creation feature
+in a standard release build does not enable vault creation. No installers are
+published by this workflow.
+
+New-vault creation requires both a debug build and explicit
+`development-vault-creation`. Its 64 MiB, two-iteration, one-lane Argon2id profile
+is a development input, not an approved production default. Ordinary debug and
+release builds keep creation disabled. For isolated manual testing, that explicit debug feature also permits setting
+`VIGIPASTORE_DEV_DATA_DIR` to a private test directory before starting the app;
+ordinary builds and release builds ignore that environment override. Existing
+vault unlock and authenticated backup recovery remain available. Device benchmarking and production profile
+selection remain governed by [the vault specification](vault-format-v1.md).
+
+## Workflows and ownership
+
+The application uses one active `vault.sqlite` in Tauri's platform local-data
+directory for `org.vigipastore.desktop`. It opens locked after restart. Master
+password entry and confirmation, local record CRUD/search, configurable password
+generation, manual locking, encrypted backup export and recovery are exposed
+through narrowly scoped Rust commands. All record fields are encrypted by the
+core before persistence. Website values are text; the application does not fetch
+favicons, visit websites or load remote content.
+
+The record list receives only IDs, titles and usernames. Detailed plaintext is
+requested for a selected record. Passwords remain masked until revealed. Record
+forms require a title; deletion requires a modal confirmation with keyboard focus
+contained by the native HTML dialog. Errors use fixed messages, without backend
+paths, input data or parser diagnostics. Neither application layer logs secrets.
+
+Backup destinations and recovery sources are chosen through native dialogs in
+Rust; the renderer receives no general filesystem access. Export defaults to
+refusing replacement; replacing a backup requires explicit selection. Recovery
+first verifies the entire backup and presents its record summaries. Users may
+create a separate recovered SQLite file or explicitly import selected records
+into an unlocked active vault. On a clean installation, the separate action
+“Use recovered vault on this device” creates the active vault only if its path
+and sidecars are unused. It opens locked and requires the backup password.
+Existing active vaults are never replaced by recovery. See the
+[core backup limitations](../core/README.md#encrypted-backup-and-recovery).
+
+## Locking and clipboard
+
+Rust enforces five-minute inactivity locking; the timeout can be changed from
+one to 60 minutes for the current session and returns to five minutes on restart.
+Trusted user input reports activity. A native watchdog checks expiry twice per
+second, and commands check the session epoch and expiry before and after work.
+Locking increments the epoch, cancels cooperative core work, drops recovery and
+generator state, and discards keys when the serialized worker releases the vault.
+A final serialized transition prevents a late unlock from restoring a locked
+session. Operations already committing may finish; their plaintext responses
+cannot reactivate the old session. UI lock handling removes displayed records,
+forms, generated passwords and recovery state, and rejects old pending responses.
+
+The pinned lifecycle plugin registers macOS workspace/distributed notifications
+and Windows session/power notifications. Lock, suspend and resume notifications
+lock the vault; unlock notifications never unlock it. The watchdog also locks
+a live session after a wall-clock discontinuity or a scheduling gap exceeding
+five seconds. Such gaps can cause conservative locking during heavy load.
+Native notification registration and delivery still need real-device testing.
+
+Clipboard copying uses specific Rust operations for a record username/password
+or the last generated password. The renderer cannot read or write arbitrary
+clipboard contents through IPC. Rust keeps a SHA-256 digest and a 30-second
+cleanup deadline, rather than retaining another plaintext clipboard copy. It
+compares the current value before clearing; a changed value is preserved.
+New copies replace the previous timer, and locking attempts immediate cleanup
+of an unchanged owned copy. Clipboard access can fail. Cross-process read/check/
+clear is not an atomic operating-system transaction, and clipboard history,
+external managers, OS copies and already-returned JavaScript strings cannot be
+securely erased. This is best-effort cleanup, not a secure-erasure guarantee.
+
+## Desktop security boundary
+
+Only the bundled main window receives the `request`, `lock_now` and `activity`
+permissions and event-listening permissions. General filesystem, shell, HTTP,
+SQL and clipboard plugin commands are not granted. Navigation is restricted to
+the bundled origin, plus the exact loopback development URL in debug builds;
+new-window requests are denied. The CSP excludes remote content and frames.
+Payload variants reject unknown fields; the core validates record, password,
+KDF and backup resource limits. Keep all work on a caller-controlled device and
+private application-data directory. Unix directories are created with mode
+0700 and new vault files with 0600; Windows uses inherited user-profile ACLs,
+which must be verified on supported systems. Existing directory permissions are
+not silently changed.
+
+Dependencies are pinned in npm/Cargo lockfiles. Direct runtime dependencies are
+Tauri 2.13.0 (MIT or Apache-2.0), its dialog plugin 2.9.0 (MIT or Apache-2.0),
+`tauri-plugin-idlemonitor` 0.2.4 (MIT), arboard 3.7.0 (MIT or Apache-2.0), React
+19.3.1 (MIT), serde, serde_json, sha2, zeroize and the shared core. Installer
+license notices and the complete distribution dependency inventory must be
+checked under issue #7; this list is not a completed distribution license review.
+
+## Manual platform verification
+
+Automated interface and controller tests are not evidence that native screen-lock
+notifications, clipboard delivery, assistive technology or installers work on a
+real supported system. Record OS version, architecture and result for each check:
+
+- Create a test vault using the explicit development feature; verify password
+  confirmation, restart, unlock, CRUD/search and Unicode values.
+- Navigate by keyboard; check visible focus, record selection, password reveal,
+  deletion-dialog focus containment, Escape cancellation and return focus.
+- Copy a test secret; check removal after 30 seconds. Replace it with unrelated
+  text first and verify that text survives. Copy again before expiry and verify
+  the newest copy gets its full interval. Lock and check unchanged-copy cleanup.
+- Set one-minute inactivity; verify locking even with no renderer activity.
+  Suspend/resume and lock/unlock the OS session; verify the vault stays locked.
+- Export, close the app, restore on a clean test installation, activate explicitly
+  and unlock. Restore alongside an existing vault and confirm no overwrite.
+- Confirm a normal release build cannot create a vault and uses no server.
+
+These manual checks remain open until results are recorded. macOS local build
+checks and Windows CI builds must be reported separately from manual testing.

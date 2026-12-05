@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "vault-commands"
+description = "Bounded vault operations; no general filesystem, shell, network or clipboard IPC."
+commands.allow = ["request", "lock_now", "activity"]

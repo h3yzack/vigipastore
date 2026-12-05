@@ -1,0 +1,437 @@
+import Shield from "./Shield";
+import DeleteDialog from "./DeleteDialog";
+import Settings from "./SettingsPanel";
+import Backup from "./RecoveryPanel";
+import Generator from "./GeneratorPanel";
+import Details from "./RecordDetails";
+import Unlock from "./UnlockForm";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { request, onLocked, activity } from "./api";
+import type { Operation, Status, Summary, VaultRecord } from "./types";
+import RecordForm, { emptyRecord } from "./RecordForm";
+const messages: Record<string, string> = {
+  UnlockFailed: "Unable to unlock. Check the master password and vault file.",
+  IntegrityFailed: "Integrity verification failed. The file may be damaged.",
+  Locked: "The vault is locked. Please unlock it again.",
+  CreationGated:
+    "Vault creation is disabled until the required device benchmarks are approved.",
+  AlreadyExists: "That destination already exists. Choose an unused file.",
+  ConfirmationMismatch: "The master passwords do not match.",
+  Cancelled: "Operation cancelled.",
+  ResourceLimit:
+    "This operation exceeds the supported resource or time limits.",
+  InvalidConfiguration: "Check the length, character classes or timeout.",
+  ClipboardUnavailable: "The clipboard is unavailable.",
+  NotFound: "The selected record or recovery copy is no longer available.",
+};
+export default function App() {
+  const [status, setStatus] = useState<Status | null>(null),
+    [page, setPage] = useState("records"),
+    [rows, setRows] = useState<Summary[]>([]),
+    [query, setQuery] = useState(""),
+    [selected, setSelected] = useState<VaultRecord | null>(null),
+    [editing, setEditing] = useState(false),
+    [deleting, setDeleting] = useState(false),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    [notice, setNotice] = useState("");
+  const revision = useRef(0),
+    selection = useRef(""),
+    searchRevision = useRef(0);
+  const reset = useCallback(() => {
+    revision.current++;
+    selection.current = "";
+    setRows([]);
+    setSelected(null);
+    setQuery("");
+    setEditing(false);
+    setDeleting(false);
+    setBusy(false);
+    setError("");
+    setNotice("");
+    setPage("records");
+    setStatus((s) => (s ? { ...s, locked: true } : s));
+  }, []);
+  const run = useCallback(async (operation: Operation) => {
+    const version = revision.current;
+    const value = await request(operation);
+    if (version !== revision.current) throw "Cancelled";
+    return value;
+  }, []);
+  const refreshStatus = useCallback(async () => {
+    const s = (await run({ kind: "status" })) as Status;
+    setStatus(s);
+  }, [run]);
+  const report = useCallback(
+    (e: unknown) => {
+      if (e === "Locked") {
+        reset();
+        void refreshStatus();
+      } else
+        setError(
+          messages[String(e)] ??
+            "The operation could not be completed. No sensitive details are logged.",
+        );
+    },
+    [refreshStatus, reset],
+  );
+  const perform = async (action: () => Promise<void>) => {
+    const version = revision.current;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await action();
+    } catch (e) {
+      if (version === revision.current) report(e);
+    } finally {
+      if (version === revision.current) setBusy(false);
+    }
+  };
+  useEffect(() => {
+    let mounted = true;
+    let stop: (() => void) | undefined;
+    void onLocked(() => {
+      if (mounted) {
+        reset();
+        void refreshStatus().catch(() => {});
+      }
+    }).then((unlisten) => {
+      if (mounted) stop = unlisten;
+      else unlisten();
+    });
+    void refreshStatus().catch((e) => {
+      if (mounted) report(e);
+    });
+    return () => {
+      mounted = false;
+      stop?.();
+    };
+  }, [refreshStatus, report, reset]);
+  useEffect(() => {
+    let last = 0;
+    const touch = (e: Event) => {
+      if (e.isTrusted && Date.now() - last > 1000) {
+        last = Date.now();
+        activity();
+      }
+    };
+    for (const name of ["pointerdown", "keydown", "wheel"])
+      window.addEventListener(name, touch, { passive: true });
+    return () => {
+      for (const name of ["pointerdown", "keydown", "wheel"])
+        window.removeEventListener(name, touch);
+    };
+  }, []);
+  const reload = useCallback(async () => {
+    const n = ++searchRevision.current;
+    const data = (await run({ kind: "list", query })) as Summary[];
+    if (n === searchRevision.current) setRows(data);
+  }, [query, run]);
+  useEffect(() => {
+    if (status && !status.locked && page === "records")
+      void reload().catch((e) => {
+        if (e !== "Cancelled") report(e);
+      });
+  }, [status?.locked, page, reload, report]);
+  const choose = (row: Summary) => {
+    selection.current = row.id;
+    setSelected(null);
+    setEditing(false);
+    void perform(async () => {
+      const record = (await run({ kind: "read", id: row.id })) as VaultRecord;
+      if (selection.current === row.id) setSelected(record);
+    });
+  };
+  const navigate = (next: string) => {
+    selection.current = "";
+    setPage(next);
+    setSelected(null);
+    setEditing(false);
+    setDeleting(false);
+    setError("");
+    setNotice("");
+  };
+  if (!status)
+    return (
+      <main className="loading">
+        <h1>VigiPastore</h1>
+        <p role="status">Opening local vault…</p>
+        {error && <p role="alert">{error}</p>}
+      </main>
+    );
+  return (
+    <div className="shell">
+      <div className="experimental">
+        △ Experimental build — use test credentials only
+      </div>
+      <aside>
+        <div className="brand">
+          <Shield /> VigiPastore
+        </div>
+        <div className="eyebrow">PERSONAL VAULT</div>
+        <p className="vault-name">▣ &nbsp; My vault</p>
+        <nav aria-label="Main navigation">
+          {[
+            ["records", "All records"],
+            ["generator", "Password generator"],
+            ["backup", "Backup & restore"],
+            ["settings", "Settings"],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              aria-current={page === key ? "page" : undefined}
+              onClick={() => navigate(key)}
+              disabled={
+                busy ||
+                (status.locked && (key === "records" || key === "generator"))
+              }
+            >
+              {label}
+              {key === "records" && !status.locked && (
+                <span>{rows.length}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <p>● Stored on this device</p>
+          {!status.locked && (
+            <button
+              onClick={() => {
+                reset();
+                void request({ kind: "lock" })
+                  .then(refreshStatus)
+                  .catch(report);
+              }}
+            >
+              Lock vault
+            </button>
+          )}
+        </div>
+      </aside>
+      <main
+        className={
+          page === "records" && !status.locked
+            ? "vault-content"
+            : "page-content"
+        }
+      >
+        {error && (
+          <div className="feedback error" role="alert">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="feedback" role="status">
+            {notice}
+          </div>
+        )}
+        {status.locked && page !== "backup" && page !== "settings" ? (
+          <Unlock
+            key={revision.current}
+            status={status}
+            busy={busy}
+            onSubmit={(password, confirmation) =>
+              void perform(async () => {
+                await run(
+                  status.exists
+                    ? { kind: "unlock", password }
+                    : { kind: "create", password, confirmation },
+                );
+                await refreshStatus();
+              })
+            }
+            onRecover={() => navigate("backup")}
+          />
+        ) : page === "records" ? (
+          <>
+            <section className="record-list">
+              <header>
+                <h1>All records</h1>
+                <button
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => {
+                    selection.current = "";
+                    setSelected(null);
+                    setEditing(true);
+                  }}
+                >
+                  + New record
+                </button>
+              </header>
+              <label className="search">
+                <span className="sr-only">Search records</span>
+                <input
+                  placeholder="Search records"
+                  value={query}
+                  maxLength={1024}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <p className="muted">{rows.length} records</p>
+              <div aria-label="Records">
+                {rows.map((row) => (
+                  <button
+                    key={row.id}
+                    disabled={busy}
+                    className={
+                      "record-row " + (selected?.id === row.id ? "active" : "")
+                    }
+                    onClick={() => choose(row)}
+                  >
+                    <span className="avatar">
+                      {row.title.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span>
+                      <strong>{row.title}</strong>
+                      <small>{row.login}</small>
+                    </span>
+                  </button>
+                ))}
+                {!rows.length && (
+                  <p className="empty">
+                    {query
+                      ? "No matching records."
+                      : "Your vault is empty. Add your first record."}
+                  </p>
+                )}
+              </div>
+            </section>
+            <section className="details">
+              {editing ? (
+                <RecordForm
+                  key={selected?.id ?? "new"}
+                  initial={selected ?? emptyRecord}
+                  busy={busy}
+                  onCancel={() => setEditing(false)}
+                  onSave={(record) =>
+                    void perform(async () => {
+                      const id = (await run({
+                        kind: "save",
+                        id: selected?.id ?? null,
+                        record,
+                      })) as string;
+                      setEditing(false);
+                      await reload();
+                      setSelected(
+                        (await run({ kind: "read", id })) as VaultRecord,
+                      );
+                      setNotice("Record saved.");
+                    })
+                  }
+                />
+              ) : selected ? (
+                <>
+                  <header>
+                    <div className="record-heading">
+                      <span className="avatar large">
+                        {selected.title.slice(0, 1)}
+                      </span>
+                      <div>
+                        <h1>{selected.title}</h1>
+                        <p className="muted">Login record</p>
+                      </div>
+                    </div>
+                    <div className="actions">
+                      <button disabled={busy} onClick={() => setEditing(true)}>
+                        Edit
+                      </button>
+                      <button
+                        className="danger"
+                        disabled={busy}
+                        onClick={() => setDeleting(true)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </header>
+                  <Details
+                    key={selected.id}
+                    record={selected}
+                    copy={(field) =>
+                      void perform(async () => {
+                        await run({ kind: "copy", id: selected.id, field });
+                        setNotice(
+                          "Copied. Clears after 30 seconds if unchanged.",
+                        );
+                      })
+                    }
+                  />
+                  <button
+                    className="link"
+                    onClick={() => navigate("generator")}
+                  >
+                    Generate a password
+                  </button>
+                </>
+              ) : (
+                <div className="empty">
+                  <h2>Your local vault</h2>
+                  <p>Select a record to view it, or create a new one.</p>
+                </div>
+              )}
+            </section>
+          </>
+        ) : page === "generator" ? (
+          <Generator
+            key={revision.current}
+            busy={busy}
+            run={run}
+            perform={perform}
+            notify={setNotice}
+          />
+        ) : page === "backup" ? (
+          <Backup
+            key={revision.current}
+            unlocked={!status.locked}
+            exists={status.exists}
+            onActivate={async () => {
+              await run({ kind: "recovery_activate" });
+              await refreshStatus();
+              navigate("records");
+            }}
+            busy={busy}
+            run={run}
+            perform={perform}
+            notify={setNotice}
+            onRefresh={reload}
+          />
+        ) : (
+          <Settings
+            status={status}
+            busy={busy}
+            save={(seconds) =>
+              void perform(async () => {
+                await run({ kind: "configure", seconds });
+                await refreshStatus();
+                setNotice("Inactivity timeout updated for this session.");
+              })
+            }
+          />
+        )}
+      </main>
+      <footer>
+        <span>{status.locked ? "♧ Vault locked" : "♧ Vault unlocked"}</span>
+        <span>Auto-lock after {status.timeout / 60} minutes of inactivity</span>
+      </footer>
+      {deleting && selected && (
+        <DeleteDialog
+          title={selected.title}
+          busy={busy}
+          cancel={() => setDeleting(false)}
+          confirm={() =>
+            void perform(async () => {
+              await run({ kind: "delete", id: selected.id });
+              setSelected(null);
+              setDeleting(false);
+              await reload();
+              setNotice("Record deleted.");
+            })
+          }
+        />
+      )}
+    </div>
+  );
+}

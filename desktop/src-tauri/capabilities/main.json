@@ -1,0 +1,1 @@
+{"identifier":"main","description":"Only the bundled main window may invoke vault commands and receive lock notifications.","windows":["main"],"permissions":["vault-commands","core:event:allow-listen","core:event:allow-unlisten"]}
