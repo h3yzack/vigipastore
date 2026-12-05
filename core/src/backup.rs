@@ -499,7 +499,10 @@ mod tests {
         } else {
             stage.write(&hex("backup"), &mut || Ok(())).unwrap();
         }
-        fs::write(dir.join("ready"), stage.directory.to_str().unwrap()).unwrap();
+        // Publish the completed path atomically: existence alone must not let
+        // the parent observe an empty/partial fs::write before killing us.
+        fs::write(dir.join("ready.pending"), stage.directory.to_str().unwrap()).unwrap();
+        fs::rename(dir.join("ready.pending"), dir.join("ready")).unwrap();
         loop {
             std::thread::park();
         }

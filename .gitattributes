@@ -1,2 +1,4 @@
-# Keep desktop text files consistent across macOS and Windows checkouts.
+# Keep desktop and release text consistent across macOS and Windows checkouts.
 desktop/** text=auto eol=lf
+scripts/release/** text=auto eol=lf
+.github/** text=auto eol=lf

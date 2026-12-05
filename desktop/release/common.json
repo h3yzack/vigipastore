@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "active": true,
+    "resources": {
+      "../release-resources/": "licenses/"
+    }
+  }
+}
