@@ -264,12 +264,15 @@ impl Stage {
         let mut random = [0; 16];
         getrandom::getrandom(&mut random).map_err(|_| Error::EntropyFailed)?;
         let directory = parent.join(format!(".vigipastore-stage-{:x?}", random));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         builder.create(&directory).map_err(|_| Error::Io)?;
         let file = directory.join("encrypted");
         Ok(Self {
