@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'core/**'
+      - 'scripts/benchmarks/**'
       - 'desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'core/**'
+      - 'scripts/benchmarks/**'
       - 'desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -45,6 +47,8 @@ jobs:
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
       - name: Check lint
-        run: cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test format vectors and failure handling
-        run: cargo +1.100.1 test --locked --workspace
+        run: cargo +1.100.1 test --locked --workspace --all-features
+      - name: Test benchmark evidence validation
+        run: python3 -m unittest discover -s scripts/benchmarks/tests -v

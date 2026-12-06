@@ -68,13 +68,44 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def write_manifest(root, version, commit, platform, dry_run, files, signed=False):
+def validate_creation_profile(profile):
+    if not isinstance(profile, dict) or set(profile) != {'id', 'params'} or not isinstance(profile.get('id'), str) or not re.fullmatch(r'[a-z0-9-]{1,64}', profile['id']):
+        raise ValueError('Invalid creation profile identity')
+    params = profile['params']
+    if not isinstance(params, dict) or set(params) != {'memory_kib', 'iterations', 'parallelism'} or any(type(value) is not int for value in params.values()):
+        raise ValueError('Invalid creation profile parameters')
+    if not 19456 <= params['memory_kib'] <= 262144 or not 2 <= params['iterations'] <= 10 or params['parallelism'] != 1:
+        raise ValueError('Creation profile outside reader/common-profile bounds')
+
+
+def load_creation_profile(root, platform):
+    if platform not in PLATFORMS:
+        raise ValueError('Unknown creation target')
+    data = json.loads((root / 'core/creation-profile.json').read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1 or data.get('algorithm') != 'argon2id-v1.3':
+        raise ValueError('Unsupported creation policy')
+    profile = {'id': data.get('id'), 'params': data.get('params')}
+    validate_creation_profile(profile)
+    targets = data.get('enabled_targets')
+    if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets) or len(set(targets)) != len(targets) or set(targets) - {'macos-arm64', 'windows-x64', 'android-arm64'}:
+        raise ValueError('Invalid creation targets')
+    if data.get('status') == 'disabled':
+        return None
+    if data.get('status') != 'approved-experimental':
+        raise ValueError('Unapproved creation policy')
+    return profile if platform in targets else None
+
+
+def write_manifest(root, version, commit, platform, dry_run, files, signed=False, creation_profile=None):
     if platform not in PLATFORMS or not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('Unknown platform or invalid commit')
     if not files or (not dry_run and not signed):
         raise ValueError('Packages and verified signing evidence are required')
+    if creation_profile is not None:
+        validate_creation_profile(creation_profile)
     data = {'version': version, 'commit': commit, 'platform': platform, 'dry_run': dry_run,
-            'signed': signed, 'vault_creation': 'disabled', 'files': []}
+            'signed': signed, 'vault_creation': 'enabled' if creation_profile else 'disabled',
+            'creation_profile': creation_profile, 'files': []}
     for name in sorted(files):
         path = root / name
         if Path(name).name != name or not path.is_file() or path.is_symlink():
@@ -84,12 +115,17 @@ def write_manifest(root, version, commit, platform, dry_run, files, signed=False
     return data
 
 
-def verify_manifest(path, commit, version):
+def verify_manifest(path, commit, version, expected_profile=None):
     data = json.loads(path.read_text(encoding='utf-8'))
-    if data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS:
+    if data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS or path.name != f"manifest-{data['platform']}.json":
         raise ValueError('Artifact identity mismatch')
-    if not data['files'] or data['vault_creation'] != 'disabled':
-        raise ValueError('Missing assets or unsafe build profile')
+    if expected_profile is not None:
+        validate_creation_profile(expected_profile)
+    if data.get('creation_profile') is not None:
+        validate_creation_profile(data['creation_profile'])
+    expected_state = 'enabled' if expected_profile else 'disabled'
+    if not data['files'] or data.get('vault_creation') != expected_state or data.get('creation_profile') != expected_profile:
+        raise ValueError('Missing assets or creation profile differs from source policy')
     names = set()
     for entry in data['files']:
         name = entry['name']
@@ -117,14 +153,17 @@ def stage(root, output, target_dir, version, commit, platform, dry_run, signed):
     archive_name = f'licenses-{platform}.tar.gz'
     with tarfile.open(output / archive_name, 'w:gz') as archive:
         archive.add(notices, arcname='licenses')
-    write_manifest(output, version, commit, platform, dry_run, [name, archive_name], signed)
+    write_manifest(output, version, commit, platform, dry_run, [name, archive_name], signed, load_creation_profile(root, platform))
 
 
 def assemble(root, inputs, output, version, commit, dry_run):
     if output.exists():
         raise ValueError('Choose an unused output directory')
     manifests = sorted(inputs.rglob('manifest-*.json'))
-    data = [verify_manifest(path, commit, version) for path in manifests]
+    data = []
+    for path in manifests:
+        platform = path.stem.removeprefix('manifest-')
+        data.append(verify_manifest(path, commit, version, load_creation_profile(root, platform)))
     if len(data) != 2 or {item['platform'] for item in data} != PLATFORMS:
         raise ValueError('Both platform artifacts are required exactly once')
     if any(item['dry_run'] != dry_run or (not dry_run and not item['signed']) for item in data):

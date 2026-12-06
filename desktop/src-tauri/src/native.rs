@@ -130,13 +130,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_idlemonitor::init())
         .setup(|app| {
-            let directory = if crate::controller::creation_enabled() {
-                std::env::var_os("VIGIPASTORE_DEV_DATA_DIR")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or(app.path().app_local_data_dir()?)
-            } else {
-                app.path().app_local_data_dir()?
-            };
+            let directory = crate::controller::data_directory(
+                app.path().app_local_data_dir()?,
+                std::env::var_os("VIGIPASTORE_DEV_DATA_DIR").map(std::path::PathBuf::from),
+            );
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]

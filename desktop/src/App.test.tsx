@@ -17,7 +17,7 @@ const status = {
 };
 test.each([
   [true, "Unlock vault"],
-  [false, "Create test vault"],
+  [false, "Create vault"],
 ])(
   "locked vault (exists=%s) offers restore and a return to %s without main navigation",
   async (exists, action) => {
@@ -174,12 +174,38 @@ test("create confirmation and gated creation are visible before any vault is wri
   );
   render(<App />);
   expect(
-    await screen.findByRole("button", { name: "Create test vault" }),
+    await screen.findByRole("button", { name: "Create vault" }),
   ).toBeDisabled();
   expect(screen.getByLabelText("Confirm master password")).toBeInTheDocument();
   expect(
     screen.getByText(/New vault creation is disabled/),
   ).toBeInTheDocument();
+});
+test("first launch offers normal vault creation and submits master password confirmation", async () => {
+  call.mockImplementation(async (op) =>
+    op.kind === "status"
+      ? { ...status, exists: false, creationEnabled: true }
+      : null,
+  );
+  render(<App />);
+  const create = await screen.findByRole("button", { name: "Create vault" });
+  expect(create).toBeEnabled();
+  await userEvent.type(
+    screen.getByLabelText("Master password", { exact: true }),
+    "synthetic password",
+  );
+  await userEvent.type(
+    screen.getByLabelText("Confirm master password"),
+    "synthetic password",
+  );
+  await userEvent.click(create);
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith({
+      kind: "create",
+      password: "synthetic password",
+      confirmation: "synthetic password",
+    }),
+  );
 });
 test("CRUD requires an explicit deletion confirmation and reveals passwords only on request", async () => {
   const id = "22".repeat(16);

@@ -13,8 +13,7 @@ const messages: Record<string, string> = {
   UnlockFailed: "Unable to unlock. Check the master password and vault file.",
   IntegrityFailed: "Integrity verification failed. The file may be damaged.",
   Locked: "The vault is locked. Please unlock it again.",
-  CreationGated:
-    "Vault creation is disabled until the required device benchmarks are approved.",
+  CreationGated: "Vault creation is unavailable in this build.",
   AlreadyExists: "That destination already exists. Choose an unused file.",
   ConfirmationMismatch: "The master passwords do not match.",
   Cancelled: "Operation cancelled.",

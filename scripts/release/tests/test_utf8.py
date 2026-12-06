@@ -77,6 +77,12 @@ class Utf8Tests(unittest.TestCase):
             git('config', 'user.email', 'release@example.test')
             git('add', '.')
             git('commit', '-qm', 'fixture')
+            (root / 'core').mkdir(exist_ok=True)
+            (root / 'core/creation-profile.json').write_text(json.dumps({
+                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
+                'status': 'disabled', 'enabled_targets': [],
+                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
+            }), encoding='utf-8')
             inputs = root / 'inputs'
             with cp1252_default():
                 version, commit = release.check(root, 'main', True)

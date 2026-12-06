@@ -4,7 +4,7 @@ This roadmap records agreed product direction, not a release schedule. The exist
 
 ## Product direction
 
-Build a free, community-oriented, open-source password manager for macOS and Windows, followed by Android. Mobile uses React Native; iPhone support is a possible later addition, outside the initial release scope. Each device maintains a local encrypted vault. Paired devices synchronize changes in both directions over a local network, without a cloud account or an always-on server. The app must remain useful offline. Donations or sponsorships may support the project; advertising is not part of the plan.
+Build a free, community-oriented, open-source password manager for macOS first, followed by Android and local-network synchronization. Windows distribution follows after those workflows are stable. Mobile uses React Native; iPhone support is a possible later addition, outside the initial release scope. Each device maintains a local encrypted vault. Paired devices synchronize changes in both directions over a local network, without a cloud account or an always-on server. The app must remain useful offline. Donations or sponsorships may support the project; advertising is not part of the plan.
 
 See [local-first design](local-first-design.md) for requirements and unresolved decisions.
 
@@ -14,19 +14,22 @@ GitHub milestones use version numbers. The following scopes are planning targets
 
 | Target | Planned outcome |
 | --- | --- |
-| `v0.1.0` | First usable experimental macOS and Windows vault: local unlock, record management, encrypted backup and restore. No network sync. |
+| `v0.1.0` | First usable experimental macOS ARM64 vault: local unlock, record management, encrypted backup and restore. No network sync. |
 | `v0.2.0` | Experimental Android vault with compatible vault formats and local backup and restore. |
 | `v0.3.0` | Authenticated device pairing and two-way local-network synchronization, conflict handling and multi-device testing. |
+| Later milestone (unassigned) | Windows distribution and native validation after the macOS, Android and synchronization workflows are stable. |
 | `v1.0.0` | General-use readiness after security review, recovery testing, documented limitations and release hardening. |
 
 Prereleases such as `v0.1.0-alpha.1` are for testing and do not imply that the vault is ready for real credentials. Intermediate releases and revised scopes may be needed. The following workstreams describe dependencies across these targets, rather than separate version numbers.
 
 1. **Design and review.** Specify the threat model, vault format, key lifecycle, pairing and sync semantics. Select implementation technology. Review the design before implementing security-critical protocols.
 2. **Local vault foundation.** Implement a versioned encrypted vault using embedded SQLite, local unlock, record management, schema migrations, encrypted backup and restore. Start with an empty vault; migration from the existing web app is not planned because there are no existing records to preserve.
-3. **Desktop application.** Use React and TypeScript with Tauri and the shared Rust core. Package and test for macOS and Windows. Implement locking, safe data storage, accessible UI, backup and recovery. Reuse suitable existing UI; the FastAPI/PostgreSQL web backend is not part of the new app.
+3. **Desktop application.** Use React and TypeScript with Tauri and the shared Rust core. Release and test on macOS first; retain Windows portability checks and defer Windows distribution and native release testing. Implement locking, safe data storage, accessible UI, backup and recovery. Reuse suitable existing UI; the FastAPI/PostgreSQL web backend is not part of the new app.
 4. **Android vault.** Use React Native and TypeScript with the shared Rust core, accessed through a Kotlin Turbo Native Module and UniFFI bindings. Implement the same vault format, offline unlock, and encrypted backup and restore on Android. Test compatibility across platforms.
 5. **Pairing and two-way sync.** Pair explicitly using a reviewed authenticated protocol, with local discovery as a convenience. Synchronize offline additions, edits and deletions; preserve concurrent changes; expose pending changes, last sync and conflicts. Test interrupted sync, stale devices, restored backups and multiple peers.
 6. **Release readiness.** Review the protocol and implementation, invite community scrutiny, fix documented findings, test real devices and clean installations, document recovery and limitations, and verify license compliance and signed distribution. An external audit is not a mandatory release gate. Public source and a passing build do not by themselves establish security.
+
+Windows release work is outside `v0.1.0`; issue #14 remains open for future Windows native verification. Existing Windows CI is retained as portability coverage. The initial common KDF creation profile requires macOS and representative Android measurements; Windows measurements are deferred until Windows support is scheduled.
 
 Milestones can overlap when their prerequisites are met. Early builds must be labeled experimental and must not encourage use with real passwords before the security and recovery work is ready.
 

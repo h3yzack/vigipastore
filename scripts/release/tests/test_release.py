@@ -89,6 +89,12 @@ class AssemblyTests(unittest.TestCase):
     def test_assembly_requires_both_platforms_and_matching_profiles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'core').mkdir(exist_ok=True)
+            (root / 'core/creation-profile.json').write_text(json.dumps({
+                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
+                'status': 'disabled', 'enabled_targets': [],
+                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
+            }), encoding='utf-8')
             inputs = root / 'inputs'
             inputs.mkdir()
             platform = inputs / 'windows'
@@ -140,6 +146,12 @@ class AssemblyTests(unittest.TestCase):
             git('commit', '-qm', 'fixture')
             commit = git('rev-parse', 'HEAD')
             (root / 'tracked').write_text('uncommitted change')
+            (root / 'core').mkdir(exist_ok=True)
+            (root / 'core/creation-profile.json').write_text(json.dumps({
+                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
+                'status': 'disabled', 'enabled_targets': [],
+                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
+            }), encoding='utf-8')
             inputs = root / 'inputs'
             for platform, name in [('windows-x64', 'app.exe'), ('macos-arm64', 'app.dmg')]:
                 folder = inputs / platform

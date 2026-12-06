@@ -91,7 +91,8 @@ jobs:
           cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
           cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
-          cargo test --locked --release --manifest-path desktop/src-tauri/Cargo.toml --features development-vault-creation creation_feature_cannot_enable_ordinary_release_builds
+          cargo test --locked --release --manifest-path desktop/src-tauri/Cargo.toml --features development-vault-creation release_creation_ -- --include-ignored
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --locked --release --no-default-features --lib --manifest-path desktop/src-tauri/Cargo.toml --features development-vault-creation release_creation_ -- --include-ignored
       - name: Collect dependency license metadata and supplied texts
         run: |
           cargo metadata --locked --format-version 1 --manifest-path desktop/src-tauri/Cargo.toml > desktop/cargo-metadata.json
