@@ -4,13 +4,13 @@ This crate implements the header, key envelope, canonical login-record encoding
 and authenticated inventory in [vault format v1](../docs/vault-format-v1.md).
 The `Vault` API adds transactional SQLite persistence, locking, record CRUD and
 local search, authenticated encrypted backups and separate recovery copies.
-A user interface and synchronization are not yet implemented.
+The experimental desktop interface uses this crate; synchronization remains planned.
 
 ## API and ownership
 
 - `LockedVault::create(password, params)` creates an in-memory encrypted header
   and an unlocked session using OS randomness. Parameters are explicit: there is
-  no creation default. Storage must persist an authenticated empty inventory in
+  no implicit default in this low-level API. `creation_profile(target)` supplies the measured experimental policy for approved targets. Storage must persist an authenticated empty inventory in
   the same transaction as the header and wrapped key.
 - `LockedVault::parse(header, wrapped_key)` checks fixed lengths, identifiers,
   reserved bytes and KDF bounds before any password derivation.
@@ -62,10 +62,11 @@ is available only through private helpers in unit tests, not the public API.
 
 The `Core checks` workflow runs these commands on macOS, Windows and Linux.
 Local storage verification covers macOS ARM64; the storage suite must also pass
-on the workflow runners before merge. Android target builds and device measurements
-remain separate validation work. No cross-platform KDF creation profile has
-been selected: a release must not offer vault creation until the measurements
-and selection required by the format specification are recorded.
+on the workflow runners before merge. The Android ARM64 benchmark harness cross-builds and runs on Android 16.
+The measured experimental creation policy is stored in `core/creation-profile.json`:
+Argon2id v1.3, 256 MiB, five iterations and one lane, enabled for macOS ARM64.
+Measurements on macOS 14.5 with 16 GiB RAM and Android 16 are tracked in #18.
+Committed-build and distribution validation remain separate gates.
 
 ## Local SQLite storage
 
@@ -285,3 +286,11 @@ staging before publication and verify existing destination bytes survive.
 Sentinel scans inspect backup and interrupted staging artifacts; they are
 limited regression checks, not proof against all plaintext leakage or hardware
 failure. Platform CI remains required before merge.
+
+## KDF measurement tooling
+
+The opt-in `benchmark-tools` feature builds a separate device benchmark binary
+using the production unlock path. See [measurement commands and evidence
+requirements](../scripts/benchmarks/README.md). Issue #18 tracks macOS and
+representative Android measurements and initial profile selection. Windows
+measurements are deferred. The tool does not automatically approve profiles. The separately recorded experimental policy enables standard macOS ARM64 creation; Windows release creation remains disabled.

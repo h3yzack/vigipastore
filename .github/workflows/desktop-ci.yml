@@ -52,5 +52,9 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build native release without publishing installers
         run: npm run tauri -- build --no-bundle
-      - name: Verify release creation remains disabled even with development feature
-        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features development-vault-creation creation_feature_cannot_enable_ordinary_release_builds
+      - name: Verify approved release creation and development isolation
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features development-vault-creation release_creation_ -- --include-ignored
+      - name: Verify release assertions cannot activate development behavior
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
+        run: cargo test --locked --release --no-default-features --lib --manifest-path src-tauri/Cargo.toml --features development-vault-creation release_creation_ -- --include-ignored

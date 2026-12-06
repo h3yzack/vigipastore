@@ -3,7 +3,11 @@
 The release pipeline prepares artifacts for review. It never publishes a release.
 The first planned prerelease is `v0.1.0-alpha.1`; no tag is created by the pipeline.
 Current application versions are `0.1.0` and must be changed together before that
-prerelease tag is created. Standard builds keep new-vault creation disabled.
+prerelease tag is created. Standard macOS ARM64 builds enable experimental vault creation using the measured source policy; other release targets keep it disabled.
+
+## Current release scope
+
+`v0.1.0` is planned for macOS ARM64 only. Android and macOS–Android LAN sync follow; Windows distribution and native release testing are deferred to a later milestone. Existing Windows CI remains portability coverage. The current pipeline still packages both platforms and requires both signing paths for non-dry runs; a separately reviewed workflow change is required before preparing a macOS-only public release. This scope decision does not change workflow behavior.
 
 ## Build modes
 
@@ -13,7 +17,7 @@ prerelease tag is created. Standard builds keep new-vault creation disabled.
 | Version tag or manual non-dry run | Exact matching `v<version>` tag contained in `main` | Required; missing credentials or invalid verification fail the job | Unpublished draft prerelease |
 
 Both modes run interface and core tests, formatting/type/lint checks, native
-controller tests and the optimized release creation-gate regression. Neither mode
+controller tests and the optimized release creation-policy regressions. Neither mode
 uses `development-vault-creation` to package the application. The common packaging
 configuration is an override; normal development and desktop CI remain unchanged.
 
@@ -106,7 +110,7 @@ and verification are untested until real credentials are supplied.
 ## Assets and verification
 
 Each package has a JSON manifest containing version, source commit, architecture,
-dry-run/signing status, disabled-creation status, file sizes and SHA-256 hashes.
+dry-run/signing status, target-specific creation status/profile, file sizes and SHA-256 hashes. Creation claims must match `core/creation-profile.json` from the build source.
 Assembly rejects missing platforms, mixed identities/profiles, duplicate names,
 unsafe paths and changed bytes. The final archive includes the exact commit's
 Git source archive, GPL license, per-platform notice archives and `SHA256SUMS`.
@@ -150,9 +154,9 @@ review before publication.
 | --- | --- |
 | PR/main checks | Implemented; PR #13 core and desktop matrix passed before merge. |
 | Release tooling | Unit and local packaging results are recorded in the release review; hosted dry run remains required. |
-| Production vault creation | Disabled; complete the format specification's desktop/Android measurements and approve a common profile before enabling it. |
+| Production vault creation | Measured experimental macOS ARM64 policy: Argon2id v1.3, 256 MiB, five iterations, one lane (#18). Existing vault parameters remain unchanged; final committed-build and release validation remain required. |
 | macOS native workflows | Earlier local verification plus maintainer-reported checklist success; signed clean-installer and upgrade checks remain. |
-| Windows native workflows | Deferred to #14; required before Windows publication. |
+| Windows native workflows | Deferred to #14 and later Windows release work; not a macOS v0.1.0 gate. |
 | Signing/notarization | Workflow paths configured; credentials and successful verification remain required. |
 | License/source | Matching source and notice collection configured; review missing texts and platform components. |
 | Vulnerability reporting | Follow SECURITY.md; private reporting availability needs verification. |

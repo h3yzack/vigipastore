@@ -20,11 +20,42 @@ pub(crate) fn now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-pub(crate) fn creation_enabled() -> bool {
+pub(crate) fn development_creation_enabled() -> bool {
     cfg!(all(
         debug_assertions,
+        vigipastore_development_profile,
         feature = "development-vault-creation"
     ))
+}
+pub(crate) fn creation_params() -> Option<KdfParams> {
+    if development_creation_enabled() {
+        return Some(KdfParams {
+            memory_kib: 65536,
+            iterations: 2,
+            parallelism: 1,
+        });
+    }
+    let target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "macos-arm64"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "windows-x64"
+    } else {
+        return None;
+    };
+    vigipastore_core::creation_profile(target)
+        .ok()
+        .flatten()
+        .map(|profile| profile.params)
+}
+pub(crate) fn creation_enabled() -> bool {
+    creation_params().is_some()
+}
+pub(crate) fn data_directory(default: PathBuf, development_override: Option<PathBuf>) -> PathBuf {
+    if development_creation_enabled() {
+        development_override.unwrap_or_else(|| default.join("development"))
+    } else {
+        default
+    }
 }
 pub(crate) struct Gate {
     transition: Mutex<()>,
@@ -267,26 +298,14 @@ impl Controller {
             } => {
                 let password = Zeroizing::new(password);
                 let confirmation = Zeroizing::new(confirmation);
-                if !creation_enabled() {
-                    return Err("CreationGated".into());
-                }
+                let params = creation_params().ok_or("CreationGated")?;
                 if password.as_str() != confirmation.as_str() {
                     return Err("ConfirmationMismatch".into());
                 }
                 if data.vault.is_some() || self.path.exists() {
                     return Err("AlreadyExists".into());
                 }
-                // Explicit development profile only. Never compiled as release creation policy.
-                let v = Vault::create(
-                    &self.path,
-                    password.as_bytes(),
-                    KdfParams {
-                        memory_kib: 65536,
-                        iterations: 2,
-                        parallelism: 1,
-                    },
-                )
-                .map_err(error)?;
+                let v = Vault::create(&self.path, password.as_bytes(), params).map_err(error)?;
                 *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
                 data.vault = Some(v);
                 Ok(Value::Null)
@@ -516,6 +535,57 @@ mod tests {
         assert!(!gate.valid(epoch));
     }
     #[test]
+    fn ordinary_macos_creation_uses_measured_policy_and_development_path_is_debug_only() {
+        let macos_target = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(
+            creation_enabled(),
+            macos_target
+                || cfg!(all(
+                    debug_assertions,
+                    vigipastore_development_profile,
+                    feature = "development-vault-creation"
+                ))
+        );
+        let default = PathBuf::from("ordinary-app-data");
+        let override_path = PathBuf::from("development-only-path");
+        let no_override = data_directory(default.clone(), None);
+        assert_eq!(
+            no_override,
+            if development_creation_enabled() {
+                default.join("development")
+            } else {
+                default.clone()
+            }
+        );
+        let selected = data_directory(default.clone(), Some(override_path.clone()));
+        if cfg!(all(
+            debug_assertions,
+            vigipastore_development_profile,
+            feature = "development-vault-creation"
+        )) {
+            assert_eq!(selected, override_path);
+        } else {
+            assert_eq!(selected, default);
+        }
+        if macos_target
+            && !cfg!(all(
+                debug_assertions,
+                vigipastore_development_profile,
+                feature = "development-vault-creation"
+            ))
+        {
+            assert_eq!(
+                creation_params().unwrap(),
+                KdfParams {
+                    memory_kib: 262144,
+                    iterations: 5,
+                    parallelism: 1
+                }
+            );
+        }
+    }
+
+    #[test]
     fn inactivity_expiry_and_invalid_timeouts_fail_closed() {
         let gate = Gate::new();
         assert!(gate.set_timeout(0).is_err());
@@ -537,14 +607,31 @@ mod tests {
         assert!(!gate.is_unlocked());
     }
     #[test]
-    fn creation_feature_cannot_enable_ordinary_release_builds() {
+    #[ignore = "invoke explicitly under Cargo release profile"]
+    // This test intentionally asserts compilation configuration in an explicit CI invocation.
+    #[allow(clippy::assertions_on_constants)]
+    fn release_creation_uses_approved_profile_even_with_development_feature() {
+        assert!(!cfg!(vigipastore_development_profile));
+        assert!(!development_creation_enabled());
         assert_eq!(
-            creation_enabled(),
-            cfg!(all(
-                debug_assertions,
-                feature = "development-vault-creation"
-            ))
+            data_directory(
+                PathBuf::from("release-data"),
+                Some(PathBuf::from("ignored-override"))
+            ),
+            PathBuf::from("release-data")
         );
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(
+                creation_params().unwrap(),
+                KdfParams {
+                    memory_kib: 262144,
+                    iterations: 5,
+                    parallelism: 1
+                }
+            );
+        } else {
+            assert!(!creation_enabled());
+        }
     }
 }
 
@@ -601,6 +688,39 @@ mod workflow_tests {
             tags: vec!["tag".into()],
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn release_creation_persists_approved_header_and_rejects_replacement() {
+        let f = Fixture::new();
+        let path = f.path("new-vault");
+        let c = Controller::new(path.clone());
+        assert_eq!(c.apply(0, op(json!({"kind":"create","password":"synthetic password","confirmation":"different"})), None).unwrap_err(), "ConfirmationMismatch");
+        assert!(!path.exists());
+        c.apply(0, op(json!({"kind":"create","password":"synthetic password","confirmation":"synthetic password"})), None).unwrap();
+        assert_eq!(c.status()["locked"], false);
+        assert_eq!(c.status()["exists"], true);
+        let backup = f.path("new-backup");
+        c.data
+            .lock()
+            .unwrap()
+            .vault
+            .as_ref()
+            .unwrap()
+            .export_backup(&backup, BackupWriteMode::CreateNew)
+            .unwrap();
+        let bytes = std::fs::read(backup).unwrap();
+        let expected = if development_creation_enabled() {
+            (65536_u32, 2_u32)
+        } else {
+            (262144_u32, 5_u32)
+        };
+        assert_eq!(&bytes[60..64], &expected.0.to_be_bytes());
+        assert_eq!(&bytes[64..68], &expected.1.to_be_bytes());
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(c.apply(0, op(json!({"kind":"create","password":"synthetic password","confirmation":"synthetic password"})), None).unwrap_err(), "AlreadyExists");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
     #[test]
     fn full_workflow_uses_core_and_lists_only_metadata() {
         let f = Fixture::new();

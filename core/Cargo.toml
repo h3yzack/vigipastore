@@ -15,3 +15,11 @@ rusqlite = { version = "=0.43.0", features = ["bundled", "limits", "hooks"] }
 serde_json = "=1.0.145"
 sha2 = "=0.10.9"
 zeroize = "=1.9.2"
+
+[features]
+benchmark-tools = []
+
+[[bin]]
+name = "vigipastore-kdf-benchmark"
+path = "tools/kdf_benchmark.rs"
+required-features = ["benchmark-tools"]

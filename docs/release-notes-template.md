@@ -1,6 +1,6 @@
 Experimental desktop prerelease — use dummy credentials only.
 
-Production vault creation is disabled pending the required device benchmarks and approved KDF profile. Existing compatible vaults and encrypted backups can be opened. Restoring a backup requires its master password; it does not reset a forgotten password.
+macOS ARM64 builds support local vault creation with the measured experimental Argon2id profile (256 MiB, five iterations, one lane). Other release targets keep creation disabled. Existing compatible vaults and encrypted backups retain their stored parameters. Restoring a backup requires its master password; it does not reset a forgotten password.
 
 Before publishing, replace this draft checklist with verified release-specific results:
 

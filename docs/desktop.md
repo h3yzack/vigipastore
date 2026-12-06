@@ -32,18 +32,25 @@ npm run tauri -- build --no-bundle
 The native crate has its own Cargo workspace and lockfile. The root workspace
 continues to test the portable core without desktop system dependencies. The
 `Desktop checks` workflow runs interface checks, native tests and release builds
-on macOS and Windows; it also tests that enabling the development creation feature
-in a standard release build does not enable vault creation. No installers are
+on macOS and Windows; it also verifies that the development feature cannot weaken the approved release
+profile, enable an unapproved target, or redirect release application data. No installers are
 published by this workflow.
 
-New-vault creation requires both a debug build and explicit
-`development-vault-creation`. Its 64 MiB, two-iteration, one-lane Argon2id profile
-is a development input, not an approved production default. Ordinary debug and
-release builds keep creation disabled. For isolated manual testing, that explicit debug feature also permits setting
-`VIGIPASTORE_DEV_DATA_DIR` to a private test directory before starting the app;
-ordinary builds and release builds ignore that environment override. Existing
-vault unlock and authenticated backup recovery remain available. Device benchmarking and production profile
-selection remain governed by [the vault specification](vault-format-v1.md).
+Standard macOS ARM64 builds enable local vault creation using the versioned
+experimental policy in `core/creation-profile.json`: Argon2id v1.3, 256 MiB,
+five iterations and one lane. The selected parameters were measured on macOS
+14.5 with 16 GiB RAM and Android 16; public evidence is tracked in issue #18.
+Other target release builds keep creation disabled. A new installation offers
+“Create vault”, master-password confirmation and encrypted-backup recovery; no
+account registration or transmitted master password is involved.
+
+The explicit debug-only `development-vault-creation` feature retains its synthetic
+64 MiB/two-iteration/one-lane profile for isolated tests. It uses a separate `development/` subdirectory by
+default and permits the `VIGIPASTORE_DEV_DATA_DIR` override. Release builds ignore this override and never
+select the development profile, even when the feature is supplied. Existing
+vaults and backups continue to use their authenticated stored parameters;
+creation policy changes do not retune them. General-use release readiness remains
+subject to issue #7 and [the vault specification](vault-format-v1.md).
 
 While locked, the main navigation is hidden. The unlock/create screen provides
 “Restore vault from backup”. The restore screen explains that the backup's master

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod creation_policy;
 mod crypto;
 mod format;
 mod password_generator;
@@ -9,6 +10,7 @@ mod storage;
 mod vault;
 
 pub use backup::{BackupWriteMode, RecoveredVault};
+pub use creation_policy::{creation_profile, CreationProfile};
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
 pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};

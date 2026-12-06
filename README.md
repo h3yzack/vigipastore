@@ -12,14 +12,16 @@ An experimental personal password vault and open-source community project.
 
 The planned direction is an offline-first desktop and mobile vault with encrypted, two-way local-network sync. See the [roadmap](docs/roadmap.md) and [design specification](docs/local-first-design.md). These describe planned work, not capabilities available today. The current web application is preserved at the `baseline-pre-desktop` Git tag.
 
-The [Rust core](core/README.md) implements the new vault's encryption, format validation, transactional SQLite record storage, configurable password generation, authenticated encrypted backup and separate-vault recovery. The experimental [desktop application](docs/desktop.md) provides the offline interface; sync remains future work. The core is experimental and has no release KDF creation default.
+The [Rust core](core/README.md) implements the new vault's encryption, format validation, transactional SQLite record storage, configurable password generation, authenticated encrypted backup and separate-vault recovery. The experimental [desktop application](docs/desktop.md) provides the offline interface; sync remains future work. The core remains experimental; macOS creation uses a measured, versioned KDF profile.
 
 ## Desktop development and releases
 
 The desktop app uses Node 22.22.2, Rust 1.100.1 and native Tauri prerequisites.
 See [desktop setup](docs/desktop.md), [release preparation](docs/releases.md),
 [security reporting](SECURITY.md) and [release security review](docs/release-security-review.md).
-Production vault creation remains disabled. Windows manual verification is tracked
+The first planned release, v0.1.0, targets macOS ARM64. Android and local-network
+sync follow; Windows distribution is deferred. Standard macOS ARM64 builds support
+vault creation with the measured experimental profile. Windows manual verification is tracked
 in [issue #14](https://github.com/h3yzack/vigipastore/issues/14). No general-use
 release readiness is claimed.
 

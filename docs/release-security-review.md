@@ -7,7 +7,7 @@ are outside the current desktop release scope.
 
 | Boundary | Implementation / evidence | Remaining limits |
 | --- | --- | --- |
-| Encrypted persistence | Shared core authenticates headers, records and complete inventories; published fixture and core failure-path tests exist. | Endpoint compromise and offline guessing remain; production creation profile is not approved. |
+| Encrypted persistence | Shared core authenticates headers, records and complete inventories; published fixture and core failure-path tests exist. | Endpoint compromise and offline guessing remain; experimental creation uses the measured policy in #18; general-use readiness remains separate. |
 | Recovery | Separate authenticated recovery, explicit activation/import, refusal to replace an active vault; core tests and macOS dummy-data checks. | Signed installer recovery/upgrade checks remain; Windows native checks are in #14. |
 | Renderer privileges | Narrow command variants, origin restrictions and CSP; no general filesystem/network/shell permissions. | Returned plaintext exists in JavaScript and cannot be guaranteed erased. |
 | Session transitions | Native session epochs, cooperative cancellation and serialized completion; late-response and delayed-save regressions. | Operations already committing may finish; real platform lifecycle behavior needs release-artifact checks. |
@@ -19,10 +19,11 @@ are outside the current desktop release scope.
 
 ## Decisions and gates
 
-- Preserve the existing debug-only creation feature and ordinary release gate.
-  Do not enable real-vault creation by choosing parameters from incomplete Mac
-  measurements or CI hardware. Follow the benchmark and approval procedure in
-  vault-format-v1.md.
+- The experimental macOS creation policy was selected under #18 from macOS and
+  Android 16 device measurements: Argon2id v1.3, 256 MiB, five iterations, one lane.
+  Keep the development profile and data-directory override debug-only; verify the
+  committed release build against the recorded policy. Existing vaults retain
+  their authenticated parameters. Windows release creation remains disabled.
 - Build unsigned/ad-hoc dry-run packages only as unpublished test artifacts.
   Tagged draft preparation requires signing; no workflow publishes a release.
 - Require source commit and asset hashes in manual verification evidence. Earlier

@@ -60,8 +60,8 @@ export default function Unlock({
             </p>
             {!status.creationEnabled && (
               <p>
-                New vault creation is disabled until device benchmarks are
-                approved. You can restore an existing backup.
+                New vault creation is disabled in this build. You can restore an
+                existing backup.
               </p>
             )}
           </>
@@ -74,7 +74,7 @@ export default function Unlock({
             ? "Please wait…"
             : status.exists
               ? "Unlock vault"
-              : "Create test vault"}
+              : "Create vault"}
         </button>
       </form>
       <button className="link" disabled={busy} onClick={onRecover}>

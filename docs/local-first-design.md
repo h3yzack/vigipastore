@@ -6,7 +6,7 @@ See the [v0.1.0 desktop vault design](v0.1-desktop-vault.md) for the initial off
 
 ## Goals and scope
 
-- A free, open-source personal password vault for macOS and Windows, followed by Android. iPhone support is a possible later addition, outside the initial release scope.
+- A free, open-source personal password vault for macOS first, then Android and local-network synchronization, with Windows distribution deferred until those workflows are stable. iPhone support is a possible later addition, outside the initial release scope.
 - Create, view, edit, delete, search and organize records on each device, including offline. A phone is a full editor, not just a viewer.
 - Unlock the same vault locally on each paired device with the user's master password. The master password is never transmitted between devices.
 - Synchronize in both directions on a local network, without a cloud account, hosted service or always-on server. Sync automatically when paired apps are open and reachable, and provide a manual **Sync now** action. Background sync is future work. Devices must be running, reachable and authorized to sync. Discovery may use mDNS; offer a fallback if discovery is unavailable.
