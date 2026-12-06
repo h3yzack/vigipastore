@@ -95,7 +95,9 @@ jobs:
       - name: Collect dependency license metadata and supplied texts
         run: |
           cargo metadata --locked --format-version 1 --manifest-path desktop/src-tauri/Cargo.toml > desktop/cargo-metadata.json
-          python scripts/release/notices.py --metadata desktop/cargo-metadata.json --output desktop/release-resources
+          cargo metadata --locked --format-version 1 --manifest-path desktop/src-tauri/Cargo.toml --filter-platform '${{ matrix.target }}' > desktop/cargo-target-metadata.json
+          npm ls --omit=dev --all --json --prefix desktop > desktop/npm-runtime-tree.json
+          python scripts/release/notices.py --metadata desktop/cargo-metadata.json --target-metadata desktop/cargo-target-metadata.json --target '${{ matrix.target }}' --npm-tree desktop/npm-runtime-tree.json --output desktop/release-resources
       - name: Build unsigned dry-run packages
         if: needs.validate.outputs.dry_run == 'true'
         env:
