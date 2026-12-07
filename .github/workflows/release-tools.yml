@@ -2,18 +2,37 @@ name: Release tooling checks
 on:
   pull_request:
     branches: [main]
-    paths: ['core/creation-profile.json', '.gitattributes', 'scripts/release/**', 'desktop/release/**', 'desktop/notices/**', '.github/workflows/release*.yml']
   push:
     branches: [main]
-    paths: ['core/creation-profile.json', '.gitattributes', 'scripts/release/**', 'desktop/release/**', 'desktop/notices/**', '.github/workflows/release*.yml']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      selected: ${{ steps.changes.outputs.tooling }}
+      matrix: ${{ steps.changes.outputs.tooling_matrix }}
+      mode: ${{ steps.changes.outputs.mode }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test CI selection and result checks
+        run: python3 -m unittest discover -s scripts/ci/tests -v
+      - name: Select affected validation
+        id: changes
+        run: python3 scripts/ci/checks.py plan
   tooling:
+    needs: plan
+    if: needs.plan.outputs.selected == 'true'
     strategy:
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -23,3 +42,18 @@ jobs:
         run: python -m unittest discover -s scripts/release/tests -v
       - name: Validate current version set without producing a release
         run: python scripts/release/release.py check --ref main --dry-run
+  result:
+    name: Release tooling result
+    if: always()
+    needs: [plan, tooling]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Enforce selected validation
+        env:
+          PLANNER: ${{ needs.plan.result }}
+          SELECTED: ${{ needs.plan.outputs.selected }}
+          RESULT: ${{ needs.tooling.result }}
+        run: python3 scripts/ci/checks.py gate --planner "$PLANNER" --selected "$SELECTED" --result "$RESULT"

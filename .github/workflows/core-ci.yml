@@ -1,54 +1,98 @@
 name: Core checks
-
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'core/**'
-      - 'scripts/benchmarks/**'
-      - 'desktop/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'docs/vectors/v1-test-vector.json'
-      - '.github/workflows/core-ci.yml'
   push:
     branches: [main]
-    paths:
-      - 'core/**'
-      - 'scripts/benchmarks/**'
-      - 'desktop/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'docs/vectors/v1-test-vector.json'
-      - '.github/workflows/core-ci.yml'
   workflow_dispatch:
-
 permissions:
   contents: read
-
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      selected: ${{ steps.changes.outputs.core }}
+      matrix: ${{ steps.changes.outputs.core_matrix }}
+      mode: ${{ steps.changes.outputs.mode }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test CI selection and result checks
+        run: python3 -m unittest discover -s scripts/ci/tests -v
+      - name: Select affected validation
+        id: changes
+        run: python3 scripts/ci/checks.py plan
   format-and-crypto:
+    needs: plan
+    if: needs.plan.outputs.selected == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/core-ci
     steps:
-      - name: Check out source
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
       - name: Install the tested Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Compute Rust cache identity
+        id: cache-key
+        working-directory: ${{ github.workspace }}
+        run: python3 scripts/ci/cache_key.py --component core --mode '${{ needs.plan.outputs.mode }}' --toolchain 1.100.1
+      - name: Restore Rust dependencies and compilation outputs
+        id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target/core-ci
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.cache-key.outputs.mode-prefix }}
+            ${{ steps.cache-key.outputs.lock-prefix }}
       - name: Check formatting
+        if: needs.plan.outputs.mode == 'full'
         run: cargo +1.100.1 fmt --all -- --check
       - name: Check lint
+        if: needs.plan.outputs.mode == 'full'
         run: cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test format vectors and failure handling
         run: cargo +1.100.1 test --locked --workspace --all-features
       - name: Test benchmark evidence validation
         run: python3 -m unittest discover -s scripts/benchmarks/tests -v
+      - name: Save trusted main Rust cache
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target/core-ci
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  result:
+    name: Core result
+    if: always()
+    needs: [plan, format-and-crypto]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Enforce selected validation
+        env:
+          PLANNER: ${{ needs.plan.result }}
+          SELECTED: ${{ needs.plan.outputs.selected }}
+          RESULT: ${{ needs.format-and-crypto.result }}
+        run: python3 scripts/ci/checks.py gate --planner "$PLANNER" --selected "$SELECTED" --result "$RESULT"
