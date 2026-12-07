@@ -13,7 +13,7 @@ are outside the current desktop release scope.
 | Session transitions | Native session epochs, cooperative cancellation and serialized completion; late-response and delayed-save regressions. | Operations already committing may finish; real platform lifecycle behavior needs release-artifact checks. |
 | Clipboard | Conditional cleanup and replacement preservation, timer ownership in Rust. | Cross-process check/clear is not atomic; OS history and external clipboard tools can retain copies. |
 | Release identity | Version consistency, exact tagged main commit, checksum manifests and matching Git source archive. | Remote CI and manual signature checks still required; hashes alone do not authenticate the host. |
-| Signing | Separate signing/draft environments; dry-run mode uses no signing credentials. | Environment protection and actual signing/notarization require maintainer configuration and verification. |
+| Signing | Separate signing/draft environments; dry-run mode uses no signing credentials. | Experimental artifacts use ad-hoc signing without notarization. Protected environments and future Developer ID/notarization require configuration and real-artifact verification. |
 | Dependencies | Pinned npm/Cargo lockfiles, inventory and supplied license-text collection. | Missing notices and platform redistributions require review; no compatibility approval is implied. |
 | Reporting | SECURITY.md defines a path without public secret disclosure. | GitHub private reporting availability must be verified before release. |
 
@@ -25,7 +25,8 @@ are outside the current desktop release scope.
   committed release build against the recorded policy. Existing vaults retain
   their authenticated parameters. Windows release creation remains disabled.
 - Build unsigned/ad-hoc dry-run packages only as unpublished test artifacts.
-  Tagged draft preparation requires signing; no workflow publishes a release.
+  Tagged experimental drafts use ad-hoc signing without notarization; future signed mode
+  requires verified Developer ID signing and notarization. No workflow publishes a release.
 - Require source commit and asset hashes in manual verification evidence. Earlier
   app-bundle checks without an embedded source revision do not certify the final
   signed artifact.

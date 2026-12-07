@@ -2,8 +2,12 @@
 """Validate release identity and assemble traceable, unpublished desktop assets."""
 import argparse
 import hashlib
+import gzip
 import json
 import os
+import plistlib
+import sys
+from pathlib import PurePosixPath
 from pathlib import Path
 import re
 import shutil
@@ -13,6 +17,44 @@ import tomllib
 
 SEMVER = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z')
 PLATFORMS = {'macos-arm64', 'windows-x64'}
+MODES = {'experimental', 'signed'}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import macos
+
+
+
+def load_release_policy(root):
+    data = json.loads((root / 'desktop/release/policy.json').read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or set(data) != {'schema', 'distribution_mode', 'platforms'} or type(data['schema']) is not int or data['schema'] != 1:
+        raise ValueError('Unsupported release policy')
+    if not isinstance(data['distribution_mode'], str) or data['distribution_mode'] not in MODES or data['platforms'] != ['macos-arm64']:
+        raise ValueError('Release policy must select experimental/signed mode and macOS ARM64 only')
+    return data
+
+
+def resolve_mode(distribution_mode, dry_run):
+    if not isinstance(distribution_mode, str) or distribution_mode not in MODES or type(dry_run) is not bool:
+        raise ValueError('Invalid distribution mode or dry-run flag')
+    return 'experimental' if dry_run else distribution_mode
+
+
+def validate_signing(distribution_mode, dry_run, signed, notarized, source_dirty=False):
+    mode = resolve_mode(distribution_mode, dry_run)
+    if any(type(value) is not bool for value in (signed, notarized, source_dirty)):
+        raise ValueError('Signing/source flags must be booleans')
+    if not dry_run and source_dirty:
+        raise ValueError('Tagged preparation requires clean source')
+    if mode == 'signed' and not (signed and notarized):
+        raise ValueError('Signed distribution requires verified Developer ID and notarization')
+    if mode == 'experimental' and (signed or notarized):
+        raise ValueError('Experimental distribution cannot claim Developer ID or notarization')
+    return mode
+
+
+def installer_name(version, platform, dry_run, distribution_mode):
+    mode = resolve_mode(distribution_mode, dry_run)
+    suffix = '-ad-hoc-dry-run' if dry_run else '-ad-hoc-experimental' if mode == 'experimental' else ''
+    return f'VigiPastore-{version}-{platform}{suffix}.dmg'
 
 
 def validate_versions(version, versions, ref, dry_run):
@@ -38,8 +80,8 @@ def git(root, *args):
 def validate_source(root, ref, dry_run):
     commit = git(root, 'rev-parse', 'HEAD')
     if not dry_run:
-        if git(root, 'status', '--porcelain', '--untracked-files=no'):
-            raise ValueError('Tagged release source has tracked working-tree changes')
+        if git(root, 'status', '--porcelain', '--untracked-files=all'):
+            raise ValueError('Tagged release source has uncommitted changes')
         try:
             tagged = git(root, 'rev-parse', '--verify', 'refs/tags/' + ref + '^{commit}')
             subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', commit, 'origin/main'], check=True, capture_output=True)
@@ -96,84 +138,162 @@ def load_creation_profile(root, platform):
     return profile if platform in targets else None
 
 
-def write_manifest(root, version, commit, platform, dry_run, files, signed=False, creation_profile=None):
+def write_manifest(root, version, commit, platform, dry_run, files, signed=False, creation_profile=None,
+                   distribution_mode='experimental', notarized=False, source_dirty=False):
     if platform not in PLATFORMS or not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('Unknown platform or invalid commit')
-    if not files or (not dry_run and not signed):
-        raise ValueError('Packages and verified signing evidence are required')
+    mode = validate_signing(distribution_mode, dry_run, signed, notarized, source_dirty)
+    if not files:
+        raise ValueError('Packages are required')
     if creation_profile is not None:
         validate_creation_profile(creation_profile)
-    data = {'version': version, 'commit': commit, 'platform': platform, 'dry_run': dry_run,
-            'signed': signed, 'vault_creation': 'enabled' if creation_profile else 'disabled',
+    data = {'schema': 2, 'version': version, 'commit': commit, 'platform': platform, 'dry_run': dry_run,
+            'source_dirty': source_dirty, 'distribution_mode': mode,
+            'signing_mode': 'developer-id' if mode == 'signed' else 'ad-hoc',
+            'signed': signed, 'notarized': notarized,
+            'vault_creation': 'enabled' if creation_profile else 'disabled',
             'creation_profile': creation_profile, 'files': []}
+    if len(set(files)) != len(files):
+        raise ValueError('Duplicate artifact name')
     for name in sorted(files):
         path = root / name
-        if Path(name).name != name or not path.is_file() or path.is_symlink():
+        if not isinstance(name, str) or not name or '/' in name or '\\' in name or Path(name).name != name or not path.is_file() or path.is_symlink():
             raise ValueError('Assets must be regular files with flat names')
         data['files'].append({'name': name, 'size': path.stat().st_size, 'sha256': digest(path)})
     (root / f'manifest-{platform}.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
     return data
 
 
-def verify_manifest(path, commit, version, expected_profile=None):
+def verify_manifest(path, commit, version, expected_profile=None, distribution_mode='experimental'):
     data = json.loads(path.read_text(encoding='utf-8'))
-    if data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS or path.name != f"manifest-{data['platform']}.json":
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 2 or data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS or path.name != f"manifest-{data['platform']}.json":
         raise ValueError('Artifact identity mismatch')
+    mode = validate_signing(distribution_mode, data['dry_run'], data['signed'], data['notarized'], data['source_dirty'])
+    if data.get('distribution_mode') != mode or data.get('signing_mode') != ('developer-id' if mode == 'signed' else 'ad-hoc'):
+        raise ValueError('Artifact distribution/signing mode mismatch')
     if expected_profile is not None:
         validate_creation_profile(expected_profile)
     if data.get('creation_profile') is not None:
         validate_creation_profile(data['creation_profile'])
-    expected_state = 'enabled' if expected_profile else 'disabled'
-    if not data['files'] or data.get('vault_creation') != expected_state or data.get('creation_profile') != expected_profile:
+    if not data['files'] or data.get('vault_creation') != ('enabled' if expected_profile else 'disabled') or data.get('creation_profile') != expected_profile:
         raise ValueError('Missing assets or creation profile differs from source policy')
     names = set()
     for entry in data['files']:
-        name = entry['name']
-        target = path.parent / name
-        if Path(name).name != name or name in names or target.is_symlink() or not target.is_file():
+        name = entry['name']; target = path.parent / name
+        if not isinstance(name, str) or not name or '/' in name or '\\' in name or Path(name).name != name or name in names or target.is_symlink() or not target.is_file():
             raise ValueError('Unsafe, duplicate or missing asset')
         names.add(name)
-        if target.stat().st_size != entry['size'] or digest(target) != entry['sha256']:
+        if type(entry['size']) is not int or entry['size'] < 0 or not isinstance(entry['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', entry['sha256']) or target.stat().st_size != entry['size'] or digest(target) != entry['sha256']:
             raise ValueError('Artifact checksum mismatch')
     return data
 
 
-def stage(root, output, target_dir, version, commit, platform, dry_run, signed):
+def release_identity(root, version, commit, platform, dry_run):
+    policy = load_release_policy(root)
+    if platform not in policy['platforms']:
+        raise ValueError('Platform not selected for release')
+    return {'version': version, 'commit': commit, 'platform': platform,
+            'source_dirty': bool(git(root, 'status', '--porcelain', '--untracked-files=all')),
+            'distribution_mode': resolve_mode(policy['distribution_mode'], dry_run),
+            'creation_profile': load_creation_profile(root, platform) or {}}
+
+
+def prepare(root, output, version, commit, platform, dry_run):
+    identity = release_identity(root, version, commit, platform, dry_run)
+    if output.exists():
+        raise ValueError('Choose an unused identity output directory')
+    output.mkdir(parents=True)
+    info = output.resolve() / 'Info.plist'
+    info.write_bytes(plistlib.dumps({'VigiPastoreReleaseIdentity': identity}))
+    config = {'bundle': {'macOS': {'infoPlist': str(info)}}}
+    if identity['distribution_mode'] == 'experimental':
+        config['bundle']['macOS']['signingIdentity'] = '-'
+    (output / 'config.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+    return identity
+
+
+NOTICE_FILES = {'licenses/VigiPastore-LICENSE', 'licenses/README.txt', 'licenses/SOURCE-NOTICES.txt', 'licenses/dependency-inventory.json'}
+
+
+def verify_notices(path, license_bytes):
+    try:
+        with tarfile.open(path, 'r:gz') as archive:
+            names = set(); size = 0
+            for member in archive:
+                parts = PurePosixPath(member.name).parts
+                if not parts or parts[0] != 'licenses' or '..' in parts or member.name.startswith('/') or '\\' in member.name or member.name in names or not (member.isdir() or member.isfile()):
+                    raise ValueError('Unsafe or duplicate license archive entry')
+                names.add(member.name); size += member.size
+                if size > 64 * 1024 * 1024:
+                    raise ValueError('License archive exceeds verification limit')
+            if not NOTICE_FILES <= names or any(not archive.getmember(name).isfile() for name in NOTICE_FILES):
+                raise ValueError('Missing bundled license inventory or source notices')
+            if archive.extractfile('licenses/VigiPastore-LICENSE').read() != license_bytes:
+                raise ValueError('Project license differs from source')
+            inventory = json.load(archive.extractfile('licenses/dependency-inventory.json'))
+            if not isinstance(inventory, dict) or not isinstance(inventory.get('packages'), list) or not isinstance(inventory.get('needs_review'), list):
+                raise ValueError('Invalid dependency inventory')
+    except (tarfile.TarError, OSError, KeyError, json.JSONDecodeError) as error:
+        raise ValueError('Invalid license archive') from error
+
+
+def stage(root, output, target_dir, version, commit, platform, dry_run, signed=None):
+    policy = load_release_policy(root)
+    if platform not in policy['platforms']:
+        raise ValueError('Platform not selected for release')
+    if signed is not None:
+        raise ValueError('Signing evidence must come from the packaged app')
     if output.exists():
         raise ValueError('Choose an unused staging directory')
-    output.mkdir(parents=True)
-    suffix = '.dmg' if platform == 'macos-arm64' else '.exe'
-    packages = list((target_dir / 'release/bundle').rglob('*' + suffix))
+    packages = list((target_dir / 'release/bundle/dmg').glob('*.dmg'))
     if len(packages) != 1:
-        raise ValueError('Expected exactly one platform installer')
-    qualifier = '-unsigned-dry-run' if dry_run else ''
-    name = f'VigiPastore-{version}-{platform}{qualifier}{suffix}'
+        raise ValueError('Expected exactly one macOS DMG')
+    config = json.loads((root / 'desktop/src-tauri/tauri.conf.json').read_text(encoding='utf-8'))
+    identity = release_identity(root, version, commit, platform, dry_run)
+    receipt = macos.verify_dmg(packages[0], identity, config['productName'], config['identifier'], root / 'desktop/release-resources')
+    output.mkdir(parents=True)
+    name = installer_name(version, platform, dry_run, policy['distribution_mode'])
     shutil.copy2(packages[0], output / name)
-    notices = root / 'desktop/release-resources'
     archive_name = f'licenses-{platform}.tar.gz'
     with tarfile.open(output / archive_name, 'w:gz') as archive:
-        archive.add(notices, arcname='licenses')
-    write_manifest(output, version, commit, platform, dry_run, [name, archive_name], signed, load_creation_profile(root, platform))
+        archive.add(root / 'desktop/release-resources', arcname='licenses')
+    verify_notices(output / archive_name, (root / 'LICENSE').read_bytes())
+    write_manifest(output, version, commit, platform, dry_run, [name, archive_name],
+                   creation_profile=load_creation_profile(root, platform), distribution_mode=policy['distribution_mode'],
+                   source_dirty=identity['source_dirty'], **receipt)
 
 
 def assemble(root, inputs, output, version, commit, dry_run):
     if output.exists():
         raise ValueError('Choose an unused output directory')
+    policy = load_release_policy(root)
     manifests = sorted(inputs.rglob('manifest-*.json'))
-    data = []
+    if len(manifests) != len(policy['platforms']):
+        raise ValueError('Expected exactly the selected platform manifests')
+    data = []; allowed = set()
     for path in manifests:
         platform = path.stem.removeprefix('manifest-')
-        data.append(verify_manifest(path, commit, version, load_creation_profile(root, platform)))
-    if len(data) != 2 or {item['platform'] for item in data} != PLATFORMS:
-        raise ValueError('Both platform artifacts are required exactly once')
-    if any(item['dry_run'] != dry_run or (not dry_run and not item['signed']) for item in data):
-        raise ValueError('Signed and dry-run artifacts cannot be mixed')
+        if platform not in policy['platforms']:
+            raise ValueError('Unexpected artifact platform')
+        item = verify_manifest(path, commit, version, load_creation_profile(root, platform), policy['distribution_mode'])
+        if item['dry_run'] != dry_run:
+            raise ValueError('Dry-run and tagged artifacts cannot be mixed')
+        expected = {installer_name(version, platform, dry_run, policy['distribution_mode']), f'licenses-{platform}.tar.gz'}
+        if {entry['name'] for entry in item['files']} != expected:
+            raise ValueError('Expected installer and license archive exactly once')
+        verify_notices(path.parent / f'licenses-{platform}.tar.gz', (root / 'LICENSE').read_bytes())
+        allowed.update([path, *[path.parent / name for name in expected]])
+        data.append(item)
+    if {item['platform'] for item in data} != set(policy['platforms']):
+        raise ValueError('Duplicate or missing artifact platform')
+    for path in inputs.rglob('*'):
+        if path.is_symlink() or (not path.is_dir() and path not in allowed):
+            raise ValueError('Unexpected or unsafe release input')
     output.mkdir(parents=True)
-    for path, item in zip(manifests, data):
-        for name in [entry['name'] for entry in item['files']] + [path.name]:
-            if (output / name).exists():
-                raise ValueError('Duplicate artifact name')
-            shutil.copy2(path.parent / name, output / name)
+    for path in sorted(allowed):
+        if (output / path.name).exists():
+            raise ValueError('Duplicate artifact name')
+        shutil.copy2(path, output / path.name)
     subprocess.run(['git', '-C', str(root), 'archive', '--format=tar.gz', '--prefix=vigipastore-' + version + '/',
                     '-o', str(output.resolve() / f'vigipastore-{version}-source.tar.gz'), commit], check=True)
     shutil.copy2(root / 'LICENSE', output / 'LICENSE')
@@ -181,9 +301,55 @@ def assemble(root, inputs, output, version, commit, dry_run):
     (output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {path.name}\n' for path in paths), encoding='utf-8', newline='\n')
 
 
+def verify_output(root, folder, version, commit, dry_run):
+    policy = load_release_policy(root)
+    if policy['platforms'] != ['macos-arm64']:
+        raise ValueError('Unsupported release platform set')
+    platform = 'macos-arm64'
+    manifest_name = 'manifest-macos-arm64.json'
+    manifest = verify_manifest(folder / manifest_name, commit, version, load_creation_profile(root, platform), policy['distribution_mode'])
+    if manifest['dry_run'] != dry_run:
+        raise ValueError('Output dry-run identity mismatch')
+    names = {installer_name(version, platform, dry_run, policy['distribution_mode']), 'licenses-macos-arm64.tar.gz', manifest_name, f'vigipastore-{version}-source.tar.gz', 'LICENSE'}
+    actual = list(folder.iterdir())
+    if any(path.is_symlink() or not path.is_file() for path in actual) or {path.name for path in actual} != names | {'SHA256SUMS'}:
+        raise ValueError('Unexpected or missing assembled asset')
+    sums = {}
+    for line in (folder / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64})  ([^/\\]+)', line)
+        if not match or match[2] in sums or match[2] not in names:
+            raise ValueError('Invalid checksum list')
+        sums[match[2]] = match[1]
+    if set(sums) != names or any(digest(folder / name) != value for name, value in sums.items()):
+        raise ValueError('Assembled asset checksum mismatch')
+    expected = subprocess.check_output(['git', '-C', str(root), 'archive', '--format=tar', '--prefix=vigipastore-' + version + '/', commit])
+    try:
+        with gzip.open(folder / f'vigipastore-{version}-source.tar.gz', 'rb') as source:
+            if source.read(len(expected) + 1) != expected:
+                raise ValueError('Source archive differs from exact Git commit')
+    except OSError as error:
+        raise ValueError('Invalid source archive') from error
+    license_bytes = subprocess.check_output(['git', '-C', str(root), 'show', commit + ':LICENSE'])
+    if (folder / 'LICENSE').read_bytes() != license_bytes:
+        raise ValueError('Release license differs from source commit')
+    verify_notices(folder / 'licenses-macos-arm64.tar.gz', license_bytes)
+    return manifest
+
+
+def notes(root, folder, output, version, commit):
+    manifest = verify_output(root, folder, version, commit, False)
+    if output.exists():
+        raise ValueError('Choose an unused notes path')
+    header = ('Experimental macOS build: ad-hoc signed and not notarized by Apple. macOS may display security warnings. Use dummy credentials only.'
+              if manifest['distribution_mode'] == 'experimental' else
+              'Experimental macOS build: Developer ID signature and Apple notarization verified. Use dummy credentials only; this is not a security-audit claim.')
+    template = (root / 'docs/release-notes-template.md').read_text(encoding='utf-8')
+    output.write_text(header + '\n\n' + template, encoding='utf-8', newline='\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['check', 'stage', 'assemble'])
+    parser.add_argument('command', choices=['check', 'prepare', 'credentials', 'stage', 'assemble', 'verify', 'notes'])
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--ref', required=True)
     parser.add_argument('--dry-run', action='store_true')
@@ -191,18 +357,47 @@ def main():
     parser.add_argument('--target-dir', type=Path)
     parser.add_argument('--input', type=Path)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--signed', action='store_true')
     args = parser.parse_args()
-    version, commit = check(args.root, args.ref, args.dry_run)
-    if args.command == 'check':
-        print(json.dumps({'version': version, 'commit': commit, 'dry_run': args.dry_run}))
-        if os.environ.get('GITHUB_OUTPUT'):
-            with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as stream:
-                stream.write(f'version={version}\ncommit={commit}\n')
-    elif args.command == 'stage':
-        stage(args.root, args.output, args.target_dir, version, commit, args.platform, args.dry_run, args.signed)
-    else:
-        assemble(args.root, args.input, args.output, version, commit, args.dry_run)
+    try:
+        version, commit = check(args.root, args.ref, args.dry_run)
+        policy = load_release_policy(args.root)
+        mode = resolve_mode(policy['distribution_mode'], args.dry_run)
+        if args.command == 'check':
+            fields = {'version': version, 'commit': commit, 'dry_run': args.dry_run,
+                      'distribution_mode': mode, 'signing_mode': 'developer-id' if mode == 'signed' else 'ad-hoc',
+                      'matrix': {'include': [{'os': 'macos-latest', 'platform': 'macos-arm64', 'target': 'aarch64-apple-darwin', 'config': 'macos'}]}}
+            print(json.dumps(fields))
+            if os.environ.get('GITHUB_OUTPUT'):
+                with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as stream:
+                    for key, value in fields.items():
+                        stream.write(f'{key}={json.dumps(value) if isinstance(value, (dict, bool)) else value}\n')
+        elif args.command == 'prepare':
+            if args.output is None or args.platform is None:
+                parser.error('prepare requires --output and --platform')
+            prepare(args.root, args.output, version, commit, args.platform, args.dry_run)
+        elif args.command == 'credentials':
+            if mode != 'signed':
+                raise ValueError('Experimental mode does not use signing credentials')
+            macos.require_credentials(os.environ)
+        elif args.command == 'stage':
+            if args.output is None or args.target_dir is None or args.platform is None:
+                parser.error('stage requires --output, --target-dir and --platform')
+            stage(args.root, args.output, args.target_dir, version, commit, args.platform, args.dry_run)
+        elif args.command == 'assemble':
+            if args.input is None or args.output is None:
+                parser.error('assemble requires --input and --output')
+            assemble(args.root, args.input, args.output, version, commit, args.dry_run)
+            verify_output(args.root, args.output, version, commit, args.dry_run)
+        elif args.command == 'verify':
+            if args.input is None:
+                parser.error('verify requires --input')
+            verify_output(args.root, args.input, version, commit, args.dry_run)
+        else:
+            if args.input is None or args.output is None:
+                parser.error('notes requires --input and --output')
+            notes(args.root, args.input, args.output, version, commit)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, str(error) + '\n')
 
 
 if __name__ == '__main__':

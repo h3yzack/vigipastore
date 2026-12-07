@@ -3,3 +3,10 @@
 
 .venv*
 /target/
+
+/release-work/
+/release-target/
+/release-input/
+/release-output/
+/generated-notes.md
+/release-notes.md

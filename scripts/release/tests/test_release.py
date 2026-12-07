@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from fixtures import policy, inputs as package_inputs
 
 SPEC = importlib.util.spec_from_file_location('release', Path(__file__).parents[1] / 'release.py')
 release = importlib.util.module_from_spec(SPEC)
@@ -78,37 +79,22 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.validate_source(root, 'v0.1.0', False)
 
-    def test_real_package_manifest_requires_signing_evidence(self):
+    def test_signed_package_manifest_requires_signing_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'app.exe').write_bytes(b'package')
             with self.assertRaises(ValueError):
-                release.write_manifest(root, '0.1.0', 'a' * 40, 'windows-x64', False, ['app.exe'])
+                release.write_manifest(root, '0.1.0', 'a' * 40, 'windows-x64', False, ['app.exe'], distribution_mode='signed')
 
 class AssemblyTests(unittest.TestCase):
-    def test_assembly_requires_both_platforms_and_matching_profiles(self):
+    def test_assembly_rejects_windows_distribution(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'core').mkdir(exist_ok=True)
-            (root / 'core/creation-profile.json').write_text(json.dumps({
-                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
-                'status': 'disabled', 'enabled_targets': [],
-                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
-            }), encoding='utf-8')
-            inputs = root / 'inputs'
-            inputs.mkdir()
-            platform = inputs / 'windows'
-            platform.mkdir()
-            (platform / 'app.exe').write_bytes(b'package')
-            release.write_manifest(platform, '0.1.0', 'a' * 40, 'windows-x64', True, ['app.exe'])
+            root = Path(directory); policy(root)
+            folder = root / 'inputs/windows'; folder.mkdir(parents=True)
+            (folder / 'app.exe').write_bytes(b'package')
+            release.write_manifest(folder, '0.1.0', 'a' * 40, 'windows-x64', True, ['app.exe'])
             with self.assertRaises(ValueError):
-                release.assemble(root, inputs, root / 'out', '0.1.0', 'a' * 40, True)
-            mac = inputs / 'mac'
-            mac.mkdir()
-            (mac / 'app.dmg').write_bytes(b'package')
-            release.write_manifest(mac, '0.1.0', 'a' * 40, 'macos-arm64', False, ['app.dmg'], True)
-            with self.assertRaises(ValueError):
-                release.assemble(root, inputs, root / 'out', '0.1.0', 'a' * 40, True)
+                release.assemble(root, root / 'inputs', root / 'out', '0.1.0', 'a' * 40, True)
 
     def test_notice_collection_preserves_supplied_text_and_flags_missing(self):
         spec = importlib.util.spec_from_file_location('notices', Path(__file__).parents[1] / 'notices.py')
@@ -140,30 +126,20 @@ class AssemblyTests(unittest.TestCase):
             git('init', '-q')
             git('config', 'user.name', 'Release tests')
             git('config', 'user.email', 'release@example.test')
-            (root / 'LICENSE').write_text('GPL fixture')
+            policy(root)
             (root / 'tracked').write_text('tagged source')
-            git('add', 'LICENSE', 'tracked')
+            git('add', '.')
             git('commit', '-qm', 'fixture')
             commit = git('rev-parse', 'HEAD')
             (root / 'tracked').write_text('uncommitted change')
-            (root / 'core').mkdir(exist_ok=True)
-            (root / 'core/creation-profile.json').write_text(json.dumps({
-                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
-                'status': 'disabled', 'enabled_targets': [],
-                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
-            }), encoding='utf-8')
+            package_inputs(root, commit)
             inputs = root / 'inputs'
-            for platform, name in [('windows-x64', 'app.exe'), ('macos-arm64', 'app.dmg')]:
-                folder = inputs / platform
-                folder.mkdir(parents=True)
-                (folder / name).write_bytes(b'package fixture')
-                release.write_manifest(folder, '0.1.0', commit, platform, True, [name])
             output = root / 'out'
             release.assemble(root, inputs, output, '0.1.0', commit, True)
             with tarfile.open(output / 'vigipastore-0.1.0-source.tar.gz') as archive:
                 self.assertEqual(archive.extractfile('vigipastore-0.1.0/tracked').read(), b'tagged source')
             hashes = (output / 'SHA256SUMS').read_text().splitlines()
-            self.assertEqual(len(hashes), 6)
+            self.assertEqual(len(hashes), 5)
             for line in hashes:
                 expected, name = line.split('  ')
                 self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), expected)

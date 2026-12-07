@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from fixtures import policy, inputs as package_inputs
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -57,7 +58,9 @@ class Utf8Tests(unittest.TestCase):
 
     def test_version_validation_and_checksum_assembly_preserve_unicode_under_cp1252(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / 'release-Ё'
+            root.mkdir()
+            policy(root)
             desktop = root / 'desktop'
             native = desktop / 'src-tauri'
             native.mkdir(parents=True)
@@ -69,7 +72,7 @@ class Utf8Tests(unittest.TestCase):
             (native / 'Cargo.toml').write_text('[package]\nname="vigipastore-desktop"\nversion="0.1.0"\n# Ё\n', encoding='utf-8')
             (native / 'Cargo.lock').write_text('[[package]]\nname="vigipastore-desktop"\nversion="0.1.0"\n# Ё\n', encoding='utf-8')
             (native / 'tauri.conf.json').write_text(json.dumps({'version': '0.1.0', 'note': 'Ё'}, ensure_ascii=False), encoding='utf-8')
-            (root / 'LICENSE').write_text('GPL fixture', encoding='utf-8')
+            (root / 'LICENSE').write_text('GPL fixture 家 Ё', encoding='utf-8')
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(root), *args], text=True, encoding='utf-8').strip()
             git('init', '-q')
@@ -77,23 +80,13 @@ class Utf8Tests(unittest.TestCase):
             git('config', 'user.email', 'release@example.test')
             git('add', '.')
             git('commit', '-qm', 'fixture')
-            (root / 'core').mkdir(exist_ok=True)
-            (root / 'core/creation-profile.json').write_text(json.dumps({
-                'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3',
-                'status': 'disabled', 'enabled_targets': [],
-                'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1},
-            }), encoding='utf-8')
-            inputs = root / 'inputs'
             with cp1252_default():
                 version, commit = release.check(root, 'main', True)
-                for platform, name in [('windows-x64', 'app-Ё.exe'), ('macos-arm64', 'app-家.dmg')]:
-                    folder = inputs / platform
-                    folder.mkdir(parents=True)
-                    (folder / name).write_bytes(b'fixture package')
-                    data = release.write_manifest(folder, version, commit, platform, True, [name])
-                    # External metadata may contain unescaped UTF-8 characters.
-                    (folder / f'manifest-{platform}.json').write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-                release.assemble(root, inputs, root / 'out', version, commit, True)
+                package_inputs(root, commit)
+                path = root / 'inputs/macos/manifest-macos-arm64.json'
+                data = json.loads(path.read_text(encoding='utf-8')); data['note'] = '家 Ё'
+                path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+                release.assemble(root, root / 'inputs', root / 'out', version, commit, True)
             checksums = (root / 'out/SHA256SUMS').read_text(encoding='utf-8')
-            self.assertIn('app-Ё.exe', checksums)
-            self.assertIn('app-家.dmg', checksums)
+            self.assertIn('macos-arm64', checksums)
+            self.assertEqual((root / 'out/LICENSE').read_bytes(), 'GPL fixture 家 Ё'.encode('utf-8'))

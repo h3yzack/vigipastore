@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "distribution_mode": "experimental",
+  "platforms": ["macos-arm64"]
+}

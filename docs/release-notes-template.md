@@ -1,14 +1,15 @@
 Experimental desktop prerelease — use dummy credentials only.
 
-macOS ARM64 builds support local vault creation with the measured experimental Argon2id profile (256 MiB, five iterations, one lane). Other release targets keep creation disabled. Existing compatible vaults and encrypted backups retain their stored parameters. Restoring a backup requires its master password; it does not reset a forgotten password.
+macOS ARM64 builds support local vault creation with the measured experimental Argon2id profile (256 MiB, five iterations, one lane). This release contains no Windows or mobile downloads. Existing compatible vaults and encrypted backups retain their stored parameters. Restoring a backup requires its master password; it does not reset a forgotten password.
 
 Before publishing, replace this draft checklist with verified release-specific results:
 
 - Supported OS versions and architectures, with clean-install results.
-- Signing/notarization verification and SHA256SUMS instructions.
+- Distribution mode, actual signing/notarization status and SHA256SUMS instructions.
+- Gatekeeper limitations for ad-hoc packages; no verified publisher identity.
 - Vault format/schema and backup compatibility; upgrade and rollback limitations.
 - Security changes and unresolved findings, recovery and clipboard limitations.
-- Windows manual-verification status (#14). Omit Windows downloads from publication until verified.
+- macOS-only scope; Windows distribution remains deferred (#14).
 - Matching source archive, GPL license, dependency notices and reviewed license inventory.
 - Production creation-profile status. Do not describe a creation-gated build as a usable new-vault release.
 
