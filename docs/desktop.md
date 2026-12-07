@@ -31,10 +31,51 @@ npm run tauri -- build --no-bundle
 
 The native crate has its own Cargo workspace and lockfile. The root workspace
 continues to test the portable core without desktop system dependencies. The
-`Desktop checks` workflow runs interface checks, native tests and release builds
-on macOS and Windows; it also verifies that the development feature cannot weaken the approved release
-profile, enable an unapproved target, or redirect release application data. No installers are
-published by this workflow.
+`Desktop checks` runs full validation on macOS and Windows for relevant pull
+requests and manual runs. It includes interface checks, native tests, release
+builds and both optimized development-isolation regressions. Those regressions
+verify that the development feature cannot weaken the approved release profile,
+enable an unapproved target or redirect release application data. Relevant pushes
+to `main` run interface tests/build and native tests on macOS, without repeating
+the full platform matrix or optimized release builds. This workflow publishes no
+installers.
+
+The CI selection script is `scripts/ci/checks.py`. UI-only changes select desktop
+validation; shared core changes select core and desktop validation. Native Rust
+and Rust dependency changes also select both. Release inputs select release-tool
+validation as applicable. Deleted paths and both sides of renames are considered. The independent legacy
+`frontend/`, `backend/` and `deployments/` trees do not select these matrices.
+An unavailable Git range selects full validation; manual runs always select every
+component with full matrices. Documentation-only changes can skip the heavy jobs.
+
+The stable result checks are `Core result`, `Desktop result` and
+`Release tooling result`. Use these if configuring required checks. Each fails
+when selection fails or selected validation fails, is cancelled or is unexpectedly
+skipped. An explicitly unneeded validation reports a successful result without
+claiming that tests ran. The workflows start for every PR targeting `main` and
+every push to `main`, so path filtering cannot suppress these result checks.
+Repository protection settings are managed separately.
+
+Rust caches contain the Cargo registry, Git dependency database and separate core
+or desktop compilation directories. Keys distinguish OS, architecture, toolchain,
+workspace, lockfiles, validation mode and tracked source/configuration inputs.
+`scripts/ci/cache_key.py` includes compiled test vectors and the complete desktop
+source/configuration tree in the relevant fingerprint; generated untracked files
+are excluded. Restore and save use identical paths. Only planning jobs fetch full
+Git history; matrix and result jobs use shallow checkouts. PRs restore
+caches; only successful `main` push or manual runs save them. A cache miss builds
+normally. A manual full run on `main` can populate optimized build caches; ordinary
+main integration runs populate integration caches. PR runs cancel older revisions
+of the same PR within each workflow; other PRs and release preparation remain
+independent. Release preparation retains its full tests and artifact verification.
+
+Run the selection/result regressions locally with:
+
+```sh
+python3 -m unittest discover -s scripts/ci/tests -v
+```
+
+Hosted timing and cache observations are tracked in issue #26.
 
 Standard macOS ARM64 builds enable local vault creation using the versioned
 experimental policy in `core/creation-profile.json`: Argon2id v1.3, 256 MiB,

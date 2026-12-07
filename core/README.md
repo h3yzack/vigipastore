@@ -60,7 +60,11 @@ passwords, header/envelope/record/inventory tampering, malformed input, Unicode,
 canonical JSON, size limits, entropy failure and fresh randomness. Fixed entropy
 is available only through private helpers in unit tests, not the public API.
 
-The `Core checks` workflow runs these commands on macOS, Windows and Linux.
+The `Core checks` workflow runs full validation on macOS, Windows and Linux for
+relevant pull requests and manual runs. Relevant pushes to `main` run core tests
+and benchmark-evidence tests on macOS. UI-only changes skip the standalone core
+matrix; the stable `Core result` check still reports a result. See
+[CI selection and caching](../docs/desktop.md#development-and-verification).
 Local storage verification covers macOS ARM64; the storage suite must also pass
 on the workflow runners before merge. The Android ARM64 benchmark harness cross-builds and runs on Android 16.
 The measured experimental creation policy is stored in `core/creation-profile.json`:
