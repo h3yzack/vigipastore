@@ -4,6 +4,7 @@ export default function Backup({
   unlocked,
   exists,
   onActivate,
+  onBack,
   busy,
   run,
   perform,
@@ -13,6 +14,7 @@ export default function Backup({
   unlocked: boolean;
   exists: boolean;
   onActivate: () => Promise<void>;
+  onBack?: () => void;
   onRefresh: () => Promise<void>;
 }) {
   const [password, setPassword] = useState(""),
@@ -20,7 +22,12 @@ export default function Backup({
     [ids, setIds] = useState<string[]>([]),
     [replace, setReplace] = useState(false);
   return (
-    <section className="panel">
+    <section className={unlocked ? "panel" : "panel locked-restore"}>
+      {!unlocked && onBack && (
+        <button className="restore-back" disabled={busy} onClick={onBack}>
+          ← Back
+        </button>
+      )}
       <h1>{unlocked ? "Backup & restore" : "Restore vault from backup"}</h1>
       <p>
         Backups are encrypted and require the master password used when they

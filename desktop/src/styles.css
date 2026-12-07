@@ -516,3 +516,50 @@ dialog::backdrop {
   width: 48px;
   height: 55px;
 }
+
+.locked-restore-content {
+  min-width: 0;
+  padding: 32px;
+}
+.restore-back {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  padding: 6px 0;
+  margin: 0 0 18px;
+}
+.restore-back:hover {
+  background: transparent;
+  color: #195922;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.locked-restore > p {
+  margin: 0;
+}
+.locked-restore > .card {
+  margin-top: 24px;
+  padding: 24px;
+}
+.locked-restore .card label:first-child {
+  margin-top: 0;
+}
+@media (max-width: 1050px) {
+  .locked-restore-content {
+    padding: 24px;
+  }
+  .locked-restore > .card {
+    padding: 20px;
+  }
+}
+.locked-restore-content > .feedback {
+  max-width: 800px;
+  margin: 0 auto 20px;
+}
+.locked-restore .card {
+  overflow-wrap: anywhere;
+}
+.locked-restore fieldset {
+  min-width: 0;
+}

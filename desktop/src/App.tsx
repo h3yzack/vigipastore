@@ -212,14 +212,11 @@ export default function App() {
         className={
           page === "records" && !status.locked
             ? "vault-content"
-            : "page-content"
+            : status.locked && page === "backup"
+              ? "page-content locked-restore-content"
+              : "page-content"
         }
       >
-        {status.locked && page === "backup" && (
-          <button disabled={busy} onClick={() => navigate("records")}>
-            ← Back
-          </button>
-        )}
         {error && (
           <div className="feedback error" role="alert">
             {error}
@@ -390,6 +387,7 @@ export default function App() {
             key={revision.current}
             unlocked={!status.locked}
             exists={status.exists}
+            onBack={status.locked ? () => navigate("records") : undefined}
             onActivate={async () => {
               await run({ kind: "recovery_activate" });
               await refreshStatus();
