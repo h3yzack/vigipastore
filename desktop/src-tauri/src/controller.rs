@@ -388,18 +388,14 @@ impl Controller {
                 Ok(json!(value))
             }
             Operation::Export { replace } => {
-                data.vault
-                    .as_ref()
-                    .ok_or("Locked")?
-                    .export_backup(
-                        path.ok_or("Cancelled")?,
-                        if replace {
-                            BackupWriteMode::ReplaceExisting
-                        } else {
-                            BackupWriteMode::CreateNew
-                        },
-                    )
-                    .map_err(error)?;
+                let vault = data.vault.as_ref().ok_or("Locked")?;
+                let destination = path.ok_or("Cancelled")?;
+                match vault.export_backup(&destination, BackupWriteMode::CreateNew) {
+                    Err(vigipastore_core::Error::AlreadyExists) if replace => vault
+                        .export_backup(&destination, BackupWriteMode::ReplaceExisting)
+                        .map_err(error)?,
+                    result => result.map_err(error)?,
+                }
                 Ok(Value::Null)
             }
             Operation::Recover { password } => {
@@ -719,6 +715,158 @@ mod workflow_tests {
         let before = std::fs::read(&path).unwrap();
         assert_eq!(c.apply(0, op(json!({"kind":"create","password":"synthetic password","confirmation":"synthetic password"})), None).unwrap_err(), "AlreadyExists");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    fn export_fixture() -> (Fixture, Controller) {
+        let f = Fixture::new();
+        let mut source = f.source();
+        source.create_record(&record()).unwrap();
+        drop(source);
+        let c = Controller::new(f.path("source"));
+        c.apply(
+            0,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        (f, c)
+    }
+
+    #[test]
+    fn export_new_destinations_succeeds_with_either_replacement_permission() {
+        let (f, c) = export_fixture();
+        for replace in [false, true] {
+            let destination = f.path(if replace {
+                "new-allowed"
+            } else {
+                "new-protected"
+            });
+            c.apply(0, Operation::Export { replace }, Some(destination.clone()))
+                .unwrap();
+            let recovered = RecoveredVault::open(destination, b"test password").unwrap();
+            let rows = recovered.records().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].record.canonical_bytes().unwrap().as_slice(),
+                record().canonical_bytes().unwrap().as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn export_existing_backup_requires_permission_and_replacement_contains_current_records() {
+        let (f, c) = export_fixture();
+        let destination = f.path("backup");
+        c.apply(
+            0,
+            Operation::Export { replace: false },
+            Some(destination.clone()),
+        )
+        .unwrap();
+        let before = std::fs::read(&destination).unwrap();
+        let mut added = record();
+        added.title = "Added after first backup".into();
+        c.data
+            .lock()
+            .unwrap()
+            .vault
+            .as_mut()
+            .unwrap()
+            .create_record(&added)
+            .unwrap();
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::Export { replace: false },
+                Some(destination.clone())
+            )
+            .unwrap_err(),
+            "AlreadyExists"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), before);
+        c.apply(
+            0,
+            Operation::Export { replace: true },
+            Some(destination.clone()),
+        )
+        .unwrap();
+        let recovered = RecoveredVault::open(destination, b"test password").unwrap();
+        let rows = recovered.records().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.record.canonical_bytes().unwrap().as_slice()
+                == record().canonical_bytes().unwrap().as_slice()));
+        assert!(rows
+            .iter()
+            .any(|row| row.record.canonical_bytes().unwrap().as_slice()
+                == added.canonical_bytes().unwrap().as_slice()));
+    }
+
+    #[test]
+    fn export_replacement_refuses_databases_unrelated_files_and_directories() {
+        let (f, c) = export_fixture();
+        let unrelated = f.path("unrelated");
+        std::fs::write(&unrelated, b"preserve this unrelated file").unwrap();
+        let directory = f.path("directory");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("keep"), b"preserve directory contents").unwrap();
+        for destination in [f.path("source"), unrelated] {
+            let before = std::fs::read(&destination).unwrap();
+            assert!(c
+                .apply(
+                    0,
+                    Operation::Export { replace: true },
+                    Some(destination.clone())
+                )
+                .is_err());
+            assert_eq!(std::fs::read(&destination).unwrap(), before);
+        }
+        assert!(c
+            .apply(
+                0,
+                Operation::Export { replace: true },
+                Some(directory.clone())
+            )
+            .is_err());
+        assert_eq!(
+            std::fs::read(directory.join("keep")).unwrap(),
+            b"preserve directory contents"
+        );
+        assert_eq!(
+            c.apply(0, Operation::List { query: None }, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_replacement_refuses_symlink_even_when_it_targets_a_backup() {
+        let (f, c) = export_fixture();
+        let destination = f.path("backup");
+        let link = f.path("link");
+        c.apply(
+            0,
+            Operation::Export { replace: false },
+            Some(destination.clone()),
+        )
+        .unwrap();
+        let before = std::fs::read(&destination).unwrap();
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        assert!(c
+            .apply(0, Operation::Export { replace: true }, Some(link.clone()))
+            .is_err());
+        assert!(std::fs::symlink_metadata(link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(destination).unwrap(), before);
     }
 
     #[test]

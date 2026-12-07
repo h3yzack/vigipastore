@@ -397,3 +397,37 @@ test("a pending save prevents navigation and additional edits until its result a
     screen.getByRole("button", { name: "Password generator" }),
   ).toBeEnabled();
 });
+
+test("backup replacement is optional permission and exports report success", async () => {
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "list") return [];
+    return null;
+  });
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Backup & restore" }),
+  );
+  const permission = screen.getByRole("checkbox", {
+    name: "Allow replacing an existing encrypted backup",
+  });
+  expect(permission).not.toBeChecked();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Choose backup destination" }),
+  );
+  expect(call).toHaveBeenCalledWith({ kind: "export", replace: false });
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Encrypted backup exported.",
+  );
+  await userEvent.click(permission);
+  expect(permission).toBeChecked();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Choose backup destination" }),
+  );
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith({ kind: "export", replace: true }),
+  );
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Encrypted backup exported.",
+  );
+});

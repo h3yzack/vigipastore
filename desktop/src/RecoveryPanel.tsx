@@ -35,7 +35,7 @@ export default function Backup({
               checked={replace}
               onChange={(e) => setReplace(e.target.checked)}
             />
-            Explicitly replace an existing backup at the selected destination
+            Allow replacing an existing encrypted backup
           </label>
           <button
             disabled={busy}
