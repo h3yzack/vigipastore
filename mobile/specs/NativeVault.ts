@@ -6,6 +6,11 @@ export interface Spec extends TurboModule {
   create(password: string, confirmation: string): Promise<string>;
   unlock(password: string): Promise<string>;
   lock(): Promise<string>;
+  listRecords(query: string): Promise<string>;
+  readRecord(id: string): Promise<string>;
+  saveRecord(id: string, fields: string): Promise<string>;
+  deleteRecord(id: string): Promise<string>;
+  copyCredential(id: string, password: boolean): Promise<string>;
 }
 
 export default TurboModuleRegistry.getEnforcing<Spec>('NativeVault');

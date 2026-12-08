@@ -1,26 +1,34 @@
 package com.vigipastore
 
 import com.facebook.react.bridge.LifecycleEventListener
+import com.facebook.react.bridge.WindowFocusChangeListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.common.LifecycleState
 import java.util.concurrent.Executors
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.vigipastore_mobile.RecordInput
+import uniffi.vigipastore_mobile.RecordFailure
 import uniffi.vigipastore_mobile.MobileVault
 import uniffi.vigipastore_mobile.Outcome
 
 class VaultModule(context: ReactApplicationContext) :
-    NativeVaultSpec(context), LifecycleEventListener {
+    NativeVaultSpec(context), LifecycleEventListener, WindowFocusChangeListener {
+    private val clipboard = VaultClipboard(context)
     private val vault = MobileVault(context.noBackupFilesDir.absolutePath)
     private val worker = Executors.newSingleThreadExecutor()
     private val lifecycle = Any()
     private var foreground = false
     private var pending = false
+    private var recordRequests = 0
     private var epoch = 0L
 
     init {
         UiThreadUtil.runOnUiThread {
             context.addLifecycleEventListener(this)
+            context.addWindowFocusChangeListener(this)
             onHostResume()
         }
     }
@@ -41,12 +49,104 @@ class VaultModule(context: ReactApplicationContext) :
     override fun unlock(password: String, promise: Promise) =
         submit(promise) { vault.unlock(password) }
 
+    override fun listRecords(query: String, promise: Promise) = recordRequest(promise) {
+        JSONArray().apply {
+            vault.listRecords(query).forEach {
+                put(JSONObject().put("id", it.id).put("title", it.title).put("login", it.login))
+            }
+        }.toString()
+    }
+
+    override fun readRecord(id: String, promise: Promise) = recordRequest(promise) {
+        val record = vault.readRecord(id)
+        with(record.fields) {
+            JSONObject().put("id", record.id).put("title", title).put("login", login)
+                .put("password", password).put("website", website).put("notes", notes)
+                .put("tags", JSONArray(tags)).put("createdAt", record.createdAt)
+                .put("modifiedAt", record.modifiedAt).toString()
+        }
+    }
+
+    override fun saveRecord(id: String, fields: String, promise: Promise) = recordRequest(promise) {
+        val input = JSONObject(fields)
+        val tags = input.getJSONArray("tags")
+        vault.saveRecord(id.ifEmpty { null }, RecordInput(
+            input.getString("title"), input.getString("login"), input.getString("password"),
+            input.getString("website"), input.getString("notes"),
+            List(tags.length()) { tags.getString(it) }
+        ))
+    }
+
+    override fun deleteRecord(id: String, promise: Promise) = recordRequest(promise) {
+        vault.deleteRecord(id)
+        ""
+    }
+
+    override fun copyCredential(id: String, password: Boolean, promise: Promise) =
+        recordRequest(promise, publish = {
+            clipboard.copy(it, password)
+            ""
+        }) { vault.credential(id, password) }
+
+    private fun recordRequest(
+        promise: Promise,
+        publish: (String) -> String = { it },
+        action: () -> String
+    ) {
+        synchronized(lifecycle) {
+            if (!foreground || pending || recordRequests >= 8) {
+                promise.reject(if (foreground) "BUSY" else "LOCKED", "Vault unavailable.")
+                return
+            }
+            recordRequests++
+            val admitted = epoch
+            worker.execute {
+                val result = runCatching {
+                    if (!synchronized(lifecycle) { foreground && admitted == epoch }) {
+                        throw RecordFailure.Interrupted()
+                    }
+                    action()
+                }
+                UiThreadUtil.runOnUiThread {
+                    synchronized(lifecycle) {
+                        recordRequests--
+                        if (!foreground || admitted != epoch) {
+                            promise.reject("INTERRUPTED", "Vault session ended.")
+                        } else {
+                            result.fold(
+                                onSuccess = {
+                                    try {
+                                        promise.resolve(publish(it))
+                                    } catch (_: Exception) {
+                                        promise.reject("CLIPBOARD_UNAVAILABLE", "Clipboard unavailable.")
+                                    }
+                                },
+                                onFailure = {
+                                    val code = when (it) {
+                                        is RecordFailure.Locked -> "LOCKED"
+                                        is RecordFailure.NotFound -> "NOT_FOUND"
+                                        is RecordFailure.InvalidInput, is org.json.JSONException -> "INVALID_INPUT"
+                                        is RecordFailure.LimitExceeded -> "LIMIT_EXCEEDED"
+                                        is RecordFailure.Busy -> "BUSY"
+                                        is RecordFailure.Interrupted -> "INTERRUPTED"
+                                        else -> "UNAVAILABLE"
+                                    }
+                                    promise.reject(code, "Record operation failed.")
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Admission and native publication are separate. If a lifecycle change
     // races the native call, the worker discards the session before replying.
     private fun submit(promise: Promise, action: () -> Outcome) {
         synchronized(lifecycle) {
-            if (!foreground || pending) {
-                promise.resolve(if (pending) "BUSY" else "INTERRUPTED")
+            if (!foreground || pending || recordRequests > 0) {
+                promise.resolve(if (foreground) "BUSY" else "INTERRUPTED")
                 return
             }
             pending = true
@@ -76,6 +176,7 @@ class VaultModule(context: ReactApplicationContext) :
         synchronized(lifecycle) {
             epoch++
             vault.lock()
+            UiThreadUtil.runOnUiThread { clipboard.clear() }
             promise.resolve(vault.status().name)
         }
     }
@@ -91,7 +192,12 @@ class VaultModule(context: ReactApplicationContext) :
             foreground = false
             epoch++
             vault.lock()
+            UiThreadUtil.runOnUiThread { clipboard.clear() }
         }
+    }
+
+    override fun onWindowFocusChange(hasFocus: Boolean) {
+        if (hasFocus) clipboard.onWindowFocus()
     }
 
     override fun onHostDestroy() = onHostPause()
@@ -99,6 +205,7 @@ class VaultModule(context: ReactApplicationContext) :
     override fun invalidate() {
         onHostPause()
         reactApplicationContext.removeLifecycleEventListener(this)
+        reactApplicationContext.removeWindowFocusChangeListener(this)
         worker.shutdown()
         super.invalidate()
     }

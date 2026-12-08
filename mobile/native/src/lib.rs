@@ -1,5 +1,8 @@
 use std::{io::ErrorKind, path::PathBuf, sync::Mutex};
-use vigipastore_core::{creation_profile, Error, Vault};
+use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
+
+mod records;
+pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
 use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
@@ -24,6 +27,7 @@ struct Session {
     generation: u64,
     working: bool,
     vault: Option<Vault>,
+    cancellation: Option<CancellationToken>,
 }
 
 #[derive(uniffi::Object)]
@@ -57,6 +61,9 @@ impl MobileVault {
         let mut session = self.session.lock().unwrap();
         session.generation = session.generation.wrapping_add(1);
         session.vault = None;
+        if let Some(token) = &session.cancellation {
+            token.cancel();
+        }
     }
 
     pub fn create(&self, password: String, confirmation: String) -> Outcome {
@@ -119,6 +126,69 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mobile = MobileVault::new(dir.path().to_str().unwrap().into());
         (dir, mobile)
+    }
+
+    #[test]
+    fn record_operations_require_unlock_and_preserve_dates_on_unchanged_save() {
+        let (_dir, mobile) = fixture();
+        assert!(matches!(
+            mobile.list_records(String::new()),
+            Err(RecordFailure::Locked)
+        ));
+        assert!(matches!(
+            mobile.run(|| Vault::create(
+                &mobile.path,
+                b"test-only master password",
+                vigipastore_core::KdfParams {
+                    memory_kib: 65536,
+                    iterations: 2,
+                    parallelism: 1
+                }
+            )),
+            Outcome::Unlocked
+        ));
+        let input = || RecordInput {
+            title: "Example".into(),
+            login: "dummy".into(),
+            password: "test-secret".into(),
+            website: "".into(),
+            notes: "".into(),
+            tags: vec!["a,b".into()],
+        };
+        let id = mobile.save_record(None, input()).unwrap();
+        assert_eq!(mobile.list_records("example".into()).unwrap()[0].id, id);
+        assert!(mobile
+            .list_records("test-secret".into())
+            .unwrap()
+            .is_empty());
+        let original = mobile.read_record(id.clone()).unwrap();
+        mobile.save_record(Some(id.clone()), input()).unwrap();
+        let saved = mobile.read_record(id.clone()).unwrap();
+        assert_eq!(original.created_at, saved.created_at);
+        assert_eq!(original.modified_at, saved.modified_at);
+        let interrupted = mobile.with_records(|vault| {
+            mobile.lock();
+            assert!(matches!(
+                vault.delete_record([0; 16]),
+                Err(Error::Cancelled)
+            ));
+            Ok(())
+        });
+        assert!(matches!(interrupted, Err(RecordFailure::Interrupted)));
+        assert!(matches!(
+            mobile.read_record(id.clone()),
+            Err(RecordFailure::Locked)
+        ));
+        assert!(matches!(
+            mobile.unlock("test-only master password".into()),
+            Outcome::Unlocked
+        ));
+        assert_eq!(mobile.read_record(id.clone()).unwrap().fields.tags, ["a,b"]);
+        mobile.delete_record(id.clone()).unwrap();
+        assert!(matches!(
+            mobile.read_record(id),
+            Err(RecordFailure::NotFound)
+        ));
     }
 
     #[test]

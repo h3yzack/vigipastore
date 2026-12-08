@@ -1,7 +1,7 @@
-# Android vault foundation
+# Android vault
 
 The Android test app uses React Native and the shared Rust vault core. The
-foundation supports creating, locking and unlocking a local vault offline.
+app supports creating, locking and unlocking a local vault and managing records offline.
 It uses vault format v2 and stores the vault under Android's private
 no-backup directory. Use test credentials only.
 
@@ -38,3 +38,18 @@ required. Install it on an ARM64 Android device using:
 
 There is no password recovery or manual backup in this test app. Clearing app
 data or uninstalling the app removes its local vault.
+
+## Manage records offline
+
+After unlocking, search the vault or choose **New record** to add a login.
+Open a record to view its details, reveal its password, copy its username or
+password, edit the fields, or delete the record after confirming. Dates use the
+device's local time. **Last modified** changes after a successful content edit.
+
+Android treats copied passwords as sensitive and suppresses the clipboard
+preview. VigiPastore attempts to clear its password entry after 30 seconds or when
+the vault locks. Android may restrict clipboard access in the background. When
+that happens, the app retries when its window regains focus. Newer clipboard
+entries are left in place. Locking closes record details and discards unsaved
+edits. Android blocks screenshots and recent-app previews of the vault. Saved
+records remain in the vault across app restarts.

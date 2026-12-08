@@ -23,7 +23,8 @@ test('offers creation when the native vault is missing', async () => {
     });
     expect(vault.status).toHaveBeenCalled();
     expect(
-      renderer?.root.findAllByProps({ title: 'Create vault' }).length,
+      renderer?.root.findAllByProps({ accessibilityLabel: 'Create vault' })
+        .length,
     ).toBeGreaterThan(0);
   } finally {
     await act(async () => renderer?.unmount());
