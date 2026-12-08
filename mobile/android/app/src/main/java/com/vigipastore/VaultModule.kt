@@ -9,6 +9,7 @@ import com.facebook.react.common.LifecycleState
 import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.vigipastore_mobile.BackupFailure
 import uniffi.vigipastore_mobile.RecordInput
 import uniffi.vigipastore_mobile.RecordFailure
 import uniffi.vigipastore_mobile.MobileVault
@@ -19,14 +20,17 @@ class VaultModule(context: ReactApplicationContext) :
     private val clipboard = VaultClipboard(context)
     private val vault = MobileVault(context.noBackupFilesDir.absolutePath)
     private val worker = Executors.newSingleThreadExecutor()
+    private val documents = BackupDocuments(context, worker)
     private val lifecycle = Any()
     private var foreground = false
     private var pending = false
     private var recordRequests = 0
     private var epoch = 0L
+    private var restoreInput: BackupDocuments.Import? = null
 
     init {
         UiThreadUtil.runOnUiThread {
+            context.addActivityEventListener(documents)
             context.addLifecycleEventListener(this)
             context.addWindowFocusChangeListener(this)
             onHostResume()
@@ -38,7 +42,7 @@ class VaultModule(context: ReactApplicationContext) :
     override fun status(promise: Promise) {
         UiThreadUtil.runOnUiThread {
             synchronized(lifecycle) {
-                promise.resolve(if (foreground && !pending) vault.status().name else "LOCKED")
+                promise.resolve(if (foreground) vault.status().name else "LOCKED")
             }
         }
     }
@@ -48,6 +52,116 @@ class VaultModule(context: ReactApplicationContext) :
 
     override fun unlock(password: String, promise: Promise) =
         submit(promise) { vault.unlock(password) }
+
+    override fun exportBackup(promise: Promise) {
+        synchronized(lifecycle) {
+            if (!foreground || pending || recordRequests > 0) {
+                promise.reject(if (foreground) "BUSY" else "LOCKED", "Vault unavailable.")
+                return
+            }
+            recordRequests++
+            val admitted = epoch
+            worker.execute {
+                val file = documents.temporaryFile()
+                val result = runCatching {
+                    if (!synchronized(lifecycle) { foreground && admitted == epoch }) {
+                        throw BackupFailure.Interrupted()
+                    }
+                    vault.exportBackup(file.absolutePath)
+                }
+                UiThreadUtil.runOnUiThread {
+                    synchronized(lifecycle) {
+                        recordRequests--
+                        if (!foreground || admitted != epoch) {
+                            file.delete()
+                            rejectBackup(promise, BackupFailure.Interrupted())
+                        } else if (result.isSuccess) {
+                            // Only the already encrypted file crosses the picker pause.
+                            documents.save(file, promise)
+                        } else {
+                            file.delete()
+                            rejectBackup(promise, result.exceptionOrNull())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun chooseBackup(promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            synchronized(lifecycle) {
+                when {
+                    !foreground || pending || recordRequests > 0 ->
+                        promise.reject("BUSY", "Vault unavailable.")
+                    vault.status() != Outcome.MISSING ->
+                        rejectBackup(promise, BackupFailure.AlreadyExists())
+                    else -> documents.choose(promise)
+                }
+            }
+        }
+    }
+
+    override fun clearBackupSelection() {
+        UiThreadUtil.runOnUiThread { documents.clearSource() }
+    }
+
+    override fun restoreBackup(password: String, promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            synchronized(lifecycle) {
+                val source = documents.source
+                if (!foreground || pending || recordRequests > 0 || source == null) {
+                    promise.reject(if (source == null) "NO_SOURCE" else "BUSY", "Restore unavailable.")
+                    return@synchronized
+                }
+                val generation = vault.backupGeneration()
+                val input = BackupDocuments.Import()
+                restoreInput = input
+                val admitted = epoch
+                pending = true
+                worker.execute {
+                    val file = documents.temporaryFile()
+                    val result = runCatching {
+                        documents.stageImport(source, file, input) {
+                            if (!synchronized(lifecycle) { foreground && admitted == epoch }) {
+                                throw BackupFailure.Interrupted()
+                            }
+                        }
+                        vault.restoreBackup(file.absolutePath, password, generation)
+                    }
+                    file.delete()
+                    UiThreadUtil.runOnUiThread {
+                        synchronized(lifecycle) {
+                            pending = false
+                            restoreInput = null
+                            if (result.isSuccess) {
+                                documents.clearSource()
+                                promise.resolve("LOCKED")
+                            } else {
+                                rejectBackup(promise, if (admitted != epoch) BackupFailure.Interrupted()
+                                    else result.exceptionOrNull())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun rejectBackup(promise: Promise, failure: Throwable?) {
+        val code = when (failure) {
+            is BackupFailure.Locked -> "LOCKED"
+            is BackupFailure.Busy -> "BUSY"
+            is BackupFailure.Interrupted -> "INTERRUPTED"
+            is BackupFailure.AlreadyExists -> "ALREADY_EXISTS"
+            is BackupFailure.UnlockFailed -> "UNLOCK_FAILED"
+            is BackupFailure.InvalidBackup -> "INVALID_BACKUP"
+            is BackupFailure.UnsupportedFormat -> "UNSUPPORTED_FORMAT"
+            is BackupFailure.LimitExceeded -> "LIMIT_EXCEEDED"
+            else -> "UNAVAILABLE"
+        }
+        promise.reject(code, "Backup operation failed.")
+    }
 
     override fun listRecords(query: String, promise: Promise) = recordRequest(promise) {
         JSONArray().apply {
@@ -188,12 +302,14 @@ class VaultModule(context: ReactApplicationContext) :
     }
 
     override fun onHostPause() {
-        synchronized(lifecycle) {
+        val input = synchronized(lifecycle) {
             foreground = false
             epoch++
             vault.lock()
             UiThreadUtil.runOnUiThread { clipboard.clear() }
+            restoreInput
         }
+        input?.cancel()
     }
 
     override fun onWindowFocusChange(hasFocus: Boolean) {
@@ -204,6 +320,10 @@ class VaultModule(context: ReactApplicationContext) :
 
     override fun invalidate() {
         onHostPause()
+        UiThreadUtil.runOnUiThread {
+            reactApplicationContext.removeActivityEventListener(documents)
+            documents.dispose()
+        }
         reactApplicationContext.removeLifecycleEventListener(this)
         reactApplicationContext.removeWindowFocusChangeListener(this)
         worker.shutdown()

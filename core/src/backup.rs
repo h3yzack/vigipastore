@@ -80,6 +80,15 @@ impl RecoveredVault {
     /// Publish a separate, locked SQLite vault at an unused destination.
     /// The original backup and any existing vault are never modified.
     pub fn create_vault(&self, path: impl AsRef<Path>) -> Result<Vault> {
+        let stage = self.prepare_restore(path)?;
+        let destination = stage.stage.destination.clone();
+        stage.publish()?;
+        Vault::open(destination)
+    }
+
+    /// Prepare an authenticated, encrypted database for later publication.
+    /// Dropping the result discards the staged files without touching the destination.
+    pub fn prepare_restore(&self, path: impl AsRef<Path>) -> Result<PreparedRestore> {
         self.session
             .open_records(&self.snapshot.inventory, &self.snapshot.rows)?;
         let stage = Stage::new(path.as_ref())?;
@@ -92,9 +101,19 @@ impl RecoveredVault {
             .map_err(|_| Error::Io)?
             .sync_all()
             .map_err(|_| Error::Io)?;
-        destination_unused(&stage.destination)?;
-        stage.publish(BackupWriteMode::CreateNew)?;
-        Vault::open(&stage.destination)
+        Ok(PreparedRestore { stage })
+    }
+}
+
+/// Staged recovery database. Publication never replaces an existing vault.
+pub struct PreparedRestore {
+    stage: Stage,
+}
+
+impl PreparedRestore {
+    pub fn publish(self) -> Result<()> {
+        destination_unused(&self.stage.destination)?;
+        self.stage.publish(BackupWriteMode::CreateNew)
     }
 }
 
@@ -300,13 +319,7 @@ impl Stage {
     pub(crate) fn publish(&self, mode: BackupWriteMode) -> Result<()> {
         match mode {
             BackupWriteMode::CreateNew => {
-                fs::hard_link(&self.file, &self.destination).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        Error::AlreadyExists
-                    } else {
-                        Error::Io
-                    }
-                })?
+                publish_new_file(&self.file, &self.destination)?;
             }
             BackupWriteMode::ReplaceExisting => {
                 // An explicit replacement still cannot target a database, directory,
@@ -343,6 +356,31 @@ impl Stage {
         Ok(())
     }
 }
+fn publish_new_file(source: &Path, destination: &Path) -> Result<()> {
+    // Android's app sandbox denies hard links even inside private storage.
+    // RENAME_NOREPLACE publishes atomically and preserves an existing target.
+    #[cfg(target_os = "android")]
+    let result = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        source,
+        rustix::fs::CWD,
+        destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from);
+
+    #[cfg(not(target_os = "android"))]
+    let result = fs::hard_link(source, destination);
+
+    result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::AlreadyExists
+        } else {
+            Error::Io
+        }
+    })
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.directory);

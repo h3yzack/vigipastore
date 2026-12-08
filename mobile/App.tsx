@@ -11,6 +11,7 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import vault from './specs/NativeVault';
 import RecordsScreen from './RecordsScreen';
+import BackupScreen, { backupError } from './BackupScreen';
 import { VaultShield } from './RecordIcon';
 
 const errors: Record<string, string> = {
@@ -29,6 +30,9 @@ function VaultScreen() {
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [message, setMessage] = useState('');
+  const [page, setPage] = useState<'records' | 'backup' | 'restore'>('records');
+  const [exporting, setExporting] = useState(false);
+  const [backupNotice, setBackupNotice] = useState('');
   const creating = status === 'MISSING';
   const epoch = useRef(0);
 
@@ -60,6 +64,7 @@ function VaultScreen() {
         setConfirmation('');
         setMessage('');
         setStatus('LOADING');
+        setPage(current => (current === 'restore' ? current : 'records'));
       }
     });
     return () => {
@@ -105,22 +110,70 @@ function VaultScreen() {
     );
   }
 
-  if (status === 'UNLOCKED') {
+  async function exportBackup() {
+    setExporting(true);
+    setBackupNotice('');
+    try {
+      const file = await vault.exportBackup();
+      if (file) setBackupNotice(`Encrypted backup saved as ${file}.`);
+    } catch (error) {
+      setBackupNotice(backupError(error));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const banner = (
+    <Text style={styles.banner}>
+      Experimental build. Use test credentials only.
+    </Text>
+  );
+  const feedback = !!backupNotice && (
+    <Text accessibilityLiveRegion="polite" style={styles.backupNotice}>
+      {backupNotice}
+    </Text>
+  );
+
+  if (status === 'UNLOCKED' || page === 'restore') {
     return (
       <SafeAreaView style={styles.safe}>
-        <Text style={styles.banner}>
-          Experimental build. Use test credentials only.
-        </Text>
-        <RecordsScreen lock={lock} />
+        {banner}
+        {feedback}
+        {page === 'records' ? (
+          <RecordsScreen
+            lock={lock}
+            openBackup={() => {
+              setBackupNotice('');
+              setPage('backup');
+            }}
+          />
+        ) : (
+          <BackupScreen
+            restore={page === 'restore'}
+            exporting={exporting}
+            exportBackup={exportBackup}
+            back={() => {
+              if (page === 'restore') vault.clearBackupSelection();
+              setBackupNotice('');
+              setPage('records');
+            }}
+            restored={() => {
+              setStatus('LOCKED');
+              setPage('records');
+              setBackupNotice(
+                'Vault restored. Unlock it using the backup’s master password.',
+              );
+            }}
+          />
+        )}
       </SafeAreaView>
     );
   }
 
   return (
     <SafeAreaView style={styles.safe}>
-      <Text style={styles.banner}>
-        Experimental build. Use test credentials only.
-      </Text>
+      {banner}
+      {feedback}
       <View style={styles.header}>
         <VaultShield />
         <Text style={styles.brand}>VigiPastore</Text>
@@ -203,6 +256,24 @@ function VaultScreen() {
                     : 'Unlock vault'}
                 </Text>
               </Pressable>
+              {creating && (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  style={styles.restoreLink}
+                  onPress={() => {
+                    setPassword('');
+                    setConfirmation('');
+                    setMessage('');
+                    setBackupNotice('');
+                    setPage('restore');
+                  }}
+                >
+                  <Text style={styles.restoreLabel}>
+                    Restore vault from backup
+                  </Text>
+                </Pressable>
+              )}
             </>
           ) : (
             <Text accessibilityLiveRegion="polite" style={styles.description}>
@@ -274,4 +345,7 @@ const styles = StyleSheet.create({
   submitLabel: { color: '#fff', fontWeight: '700' },
   disabled: { opacity: 0.55 },
   error: { color: '#922a24' },
+  backupNotice: { padding: 12, color: '#24562e', backgroundColor: '#e8eee4' },
+  restoreLink: { minHeight: 44, justifyContent: 'center' },
+  restoreLabel: { color: '#24562e', fontWeight: '600' },
 });

@@ -4384,6 +4384,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "zeroize",
