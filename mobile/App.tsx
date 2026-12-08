@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AppState,
-  Button,
+  Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -9,6 +10,8 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import vault from './specs/NativeVault';
+import RecordsScreen from './RecordsScreen';
+import { VaultShield } from './RecordIcon';
 
 const errors: Record<string, string> = {
   ALREADY_EXISTS: 'A vault already exists on this device.',
@@ -27,16 +30,23 @@ function VaultScreen() {
   const [confirmation, setConfirmation] = useState('');
   const [message, setMessage] = useState('');
   const creating = status === 'MISSING';
+  const epoch = useRef(0);
 
   useEffect(() => {
     let mounted = true;
     const refresh = () => {
+      const generation = epoch.current;
       vault.status().then(
         result => {
-          if (mounted && AppState.currentState === 'active') setStatus(result);
+          if (
+            mounted &&
+            generation === epoch.current &&
+            AppState.currentState === 'active'
+          )
+            setStatus(result);
         },
         () => {
-          if (mounted) setStatus('UNAVAILABLE');
+          if (mounted && generation === epoch.current) setStatus('UNAVAILABLE');
         },
       );
     };
@@ -45,8 +55,10 @@ function VaultScreen() {
       if (next === 'active') {
         refresh();
       } else {
+        epoch.current++;
         setPassword('');
         setConfirmation('');
+        setMessage('');
         setStatus('LOADING');
       }
     });
@@ -57,6 +69,7 @@ function VaultScreen() {
   }, []);
 
   async function submit() {
+    const generation = epoch.current;
     setBusy(true);
     setMessage('');
     try {
@@ -66,8 +79,10 @@ function VaultScreen() {
       setPassword('');
       setConfirmation('');
       const result = await operation;
-      if (AppState.currentState !== 'active') return;
-      setStatus(await vault.status());
+      const resultStatus = await vault.status();
+      if (AppState.currentState !== 'active' || generation !== epoch.current)
+        return;
+      setStatus(resultStatus);
       if (errors[result]) setMessage(errors[result]);
     } catch {
       setMessage(errors.UNAVAILABLE);
@@ -76,75 +91,128 @@ function VaultScreen() {
     }
   }
 
+  function lock() {
+    const generation = ++epoch.current;
+    setStatus('LOADING');
+    setMessage('');
+    vault.lock().then(
+      result => {
+        if (generation === epoch.current) setStatus(result);
+      },
+      () => {
+        if (generation === epoch.current) setStatus('UNAVAILABLE');
+      },
+    );
+  }
+
+  if (status === 'UNLOCKED') {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <Text style={styles.banner}>
+          Experimental build. Use test credentials only.
+        </Text>
+        <RecordsScreen lock={lock} />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.card}>
+      <Text style={styles.banner}>
+        Experimental build. Use test credentials only.
+      </Text>
+      <View style={styles.header}>
+        <VaultShield />
         <Text style={styles.brand}>VigiPastore</Text>
-        <Text>Experimental build. Use test credentials only.</Text>
-        {status === 'UNLOCKED' ? (
-          <>
-            <Text accessibilityRole="header" style={styles.title}>
-              Vault unlocked
-            </Text>
-            <Button
-              title="Lock vault"
-              onPress={() => {
-                vault.lock().then(setStatus, () => setStatus('UNAVAILABLE'));
-              }}
-            />
-          </>
-        ) : status === 'LOCKED' || creating ? (
-          <>
-            <Text accessibilityRole="header" style={styles.title}>
-              {creating ? 'Create your vault' : 'Unlock your vault'}
-            </Text>
-            <TextInput
-              accessibilityLabel="Master password"
-              placeholder="Master password"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-              autoCorrect={false}
-              autoCapitalize="none"
-              autoComplete="off"
-              editable={!busy}
-              style={styles.input}
-            />
-            {creating && (
-              <TextInput
-                accessibilityLabel="Confirm master password"
-                placeholder="Confirm master password"
-                value={confirmation}
-                onChangeText={setConfirmation}
-                secureTextEntry
-                autoCorrect={false}
-                autoCapitalize="none"
-                autoComplete="off"
-                editable={!busy}
-                style={styles.input}
-              />
-            )}
-            <Button
-              title={
-                busy ? 'Working…' : creating ? 'Create vault' : 'Unlock vault'
-              }
-              disabled={busy || !password || (creating && !confirmation)}
-              onPress={() => void submit()}
-            />
-          </>
-        ) : (
-          <Text>
-            {status === 'LOADING'
-              ? 'Checking local vault…'
-              : errors.UNAVAILABLE}
-          </Text>
-        )}
-        {!!message && (
-          <Text accessibilityLiveRegion="polite" style={styles.error}>
-            {message}
-          </Text>
-        )}
       </View>
+      <ScrollView
+        contentContainerStyle={styles.lockedContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.card}>
+          <View style={styles.lockBadge}>
+            <VaultShield size={48} />
+          </View>
+          {status === 'LOCKED' || creating ? (
+            <>
+              <Text accessibilityRole="header" style={styles.title}>
+                {creating ? 'Create your vault' : 'Unlock your vault'}
+              </Text>
+              <Text style={styles.description}>
+                {creating
+                  ? 'Choose a master password for this device’s vault.'
+                  : 'Enter your master password to unlock your local vault.'}
+              </Text>
+              <View style={styles.field}>
+                <Text style={styles.label}>Master password</Text>
+                <TextInput
+                  accessibilityLabel="Master password"
+                  value={password}
+                  onChangeText={setPassword}
+                  secureTextEntry
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  editable={!busy}
+                  style={styles.input}
+                />
+              </View>
+              {creating && (
+                <View style={styles.field}>
+                  <Text style={styles.label}>Confirm master password</Text>
+                  <TextInput
+                    accessibilityLabel="Confirm master password"
+                    value={confirmation}
+                    onChangeText={setConfirmation}
+                    secureTextEntry
+                    autoCorrect={false}
+                    autoCapitalize="none"
+                    autoComplete="off"
+                    editable={!busy}
+                    style={styles.input}
+                  />
+                </View>
+              )}
+              {!!message && (
+                <Text accessibilityLiveRegion="polite" style={styles.error}>
+                  {message}
+                </Text>
+              )}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={creating ? 'Create vault' : 'Unlock vault'}
+                accessibilityState={{
+                  disabled: busy || !password || (creating && !confirmation),
+                  busy,
+                }}
+                disabled={busy || !password || (creating && !confirmation)}
+                style={[
+                  styles.submit,
+                  (busy || !password || (creating && !confirmation)) &&
+                    styles.disabled,
+                ]}
+                onPress={submit}
+              >
+                <Text style={styles.submitLabel}>
+                  {busy
+                    ? creating
+                      ? 'Creating vault…'
+                      : 'Unlocking…'
+                    : creating
+                    ? 'Create vault'
+                    : 'Unlock vault'}
+                </Text>
+              </Pressable>
+            </>
+          ) : (
+            <Text accessibilityLiveRegion="polite" style={styles.description}>
+              {status === 'LOADING'
+                ? 'Checking local vault…'
+                : errors.UNAVAILABLE}
+            </Text>
+          )}
+        </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -158,23 +226,52 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#f5f7f2' },
-  card: {
-    width: '100%',
-    maxWidth: 480,
-    alignSelf: 'center',
-    padding: 24,
-    gap: 16,
+  safe: { flex: 1, backgroundColor: '#f8f9f6' },
+  header: {
+    minHeight: 64,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    gap: 12,
+    alignItems: 'center',
   },
-  brand: { fontSize: 20, fontWeight: '700', color: '#245033' },
-  title: { fontSize: 26, fontWeight: '600', color: '#17241a' },
+  lockedContent: {
+    flexGrow: 1,
+    paddingHorizontal: 24,
+    paddingTop: 46,
+    paddingBottom: 30,
+  },
+  card: { width: '100%', maxWidth: 420, alignSelf: 'center', gap: 14 },
+  banner: {
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+    backgroundColor: '#f4ebcf',
+    color: '#51421d',
+  },
+  brand: { fontSize: 22, fontWeight: '700', color: '#203628' },
+  lockBadge: { alignSelf: 'flex-start' },
+  title: { fontSize: 26, fontWeight: '700', color: '#17241a' },
+  description: { fontSize: 15, color: '#394239' },
+  field: { gap: 5 },
+  label: { fontSize: 13, color: '#394239' },
   input: {
+    minHeight: 48,
     backgroundColor: '#fff',
-    borderColor: '#a9b5aa',
+    borderColor: '#aab7a9',
     borderWidth: 1,
-    borderRadius: 8,
-    padding: 12,
+    borderRadius: 7,
+    paddingHorizontal: 12,
     color: '#17241a',
   },
+  submit: {
+    minHeight: 48,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: '#246b2d',
+    borderRadius: 7,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  submitLabel: { color: '#fff', fontWeight: '700' },
+  disabled: { opacity: 0.55 },
   error: { color: '#922a24' },
 });
