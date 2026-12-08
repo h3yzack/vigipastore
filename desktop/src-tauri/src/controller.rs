@@ -190,6 +190,8 @@ pub(crate) struct RecordInput {
 impl From<RecordInput> for Record {
     fn from(r: RecordInput) -> Self {
         Self {
+            created_at: 0,
+            modified_at: 0,
             title: r.title,
             login: r.login,
             password: r.password,
@@ -339,7 +341,7 @@ impl Controller {
                     .record(id(&record_id)?)
                     .map_err(error)?;
                 Ok(
-                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags}),
+                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags,"createdAt":r.record.created_at,"modifiedAt":r.record.modified_at}),
                 )
             }
             Operation::Save {
@@ -676,6 +678,8 @@ mod workflow_tests {
     }
     fn record() -> Record {
         Record {
+            created_at: 1700000000000,
+            modified_at: 1700000000123,
             title: "Test 家".into(),
             login: "test@example.test".into(),
             password: "password sentinel".into(),
@@ -737,6 +741,19 @@ mod workflow_tests {
     #[test]
     fn export_new_destinations_succeeds_with_either_replacement_permission() {
         let (f, c) = export_fixture();
+        let expected = c
+            .data
+            .lock()
+            .unwrap()
+            .vault
+            .as_ref()
+            .unwrap()
+            .records()
+            .unwrap()
+            .remove(0)
+            .record
+            .canonical_bytes()
+            .unwrap();
         for replace in [false, true] {
             let destination = f.path(if replace {
                 "new-allowed"
@@ -750,7 +767,7 @@ mod workflow_tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(
                 rows[0].record.canonical_bytes().unwrap().as_slice(),
-                record().canonical_bytes().unwrap().as_slice()
+                expected.as_slice()
             );
         }
     }
@@ -776,6 +793,18 @@ mod workflow_tests {
             .unwrap()
             .create_record(&added)
             .unwrap();
+        let expected: Vec<_> = c
+            .data
+            .lock()
+            .unwrap()
+            .vault
+            .as_ref()
+            .unwrap()
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.canonical_bytes().unwrap())
+            .collect();
         assert_eq!(
             c.apply(
                 0,
@@ -795,14 +824,11 @@ mod workflow_tests {
         let recovered = RecoveredVault::open(destination, b"test password").unwrap();
         let rows = recovered.records().unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows
-            .iter()
-            .any(|row| row.record.canonical_bytes().unwrap().as_slice()
-                == record().canonical_bytes().unwrap().as_slice()));
-        assert!(rows
-            .iter()
-            .any(|row| row.record.canonical_bytes().unwrap().as_slice()
-                == added.canonical_bytes().unwrap().as_slice()));
+        for value in expected {
+            assert!(rows
+                .iter()
+                .any(|row| row.record.canonical_bytes().unwrap().as_slice() == value.as_slice()));
+        }
     }
 
     #[test]
@@ -867,6 +893,33 @@ mod workflow_tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read(destination).unwrap(), before);
+    }
+
+    #[test]
+    fn record_dates_are_read_only_in_ipc_and_survive_edits() {
+        let (_f, c) = export_fixture();
+        let row = c.apply(0, Operation::List { query: None }, None).unwrap();
+        let record_id = row[0]["id"].as_str().unwrap().to_owned();
+        let before = c
+            .apply(
+                0,
+                Operation::Read {
+                    id: record_id.clone(),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(before["createdAt"].as_u64().is_some());
+        assert_eq!(before["createdAt"], before["modifiedAt"]);
+        for field in ["createdAt", "modifiedAt", "created_at", "modified_at"] {
+            let mut payload = json!({"kind":"save","id":record_id,"record":{"title":"forged","login":"","password":"","website":"","notes":"","tags":[]}});
+            payload["record"][field] = json!(1);
+            assert!(serde_json::from_value::<Operation>(payload).is_err());
+        }
+        c.apply(0,op(json!({"kind":"save","id":record_id,"record":{"title":"edited","login":"","password":"","website":"","notes":"","tags":[]}})),None).unwrap();
+        let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
+        assert_eq!(after["createdAt"], before["createdAt"]);
+        assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
     }
 
     #[test]

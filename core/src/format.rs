@@ -6,6 +6,7 @@ pub(crate) const MAX_PLAINTEXT: usize = 1_048_576;
 pub(crate) const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 16;
 pub(crate) const MAX_RECORDS: usize = 100_000;
 pub(crate) const MAX_BACKUP: usize = 268_435_456;
+pub(crate) const MAX_TIMESTAMP_MS: u64 = 253_402_300_799_999;
 const MAX_MANIFEST: usize = 28 + 48 * MAX_RECORDS;
 
 /// Explicit parameters are mandatory. There is no unmeasured creation default.
@@ -36,10 +37,20 @@ pub struct Header([u8; 96]);
 impl Header {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let bytes: [u8; 96] = bytes.try_into().map_err(|_| Error::InvalidFormat)?;
-        if &bytes[..8] != b"VPGVLT01" || bytes[84..] != [0; 12] {
+        if &bytes[..8] != b"VPGVLT02" {
+            return Err(if &bytes[..6] == b"VPGVLT" {
+                Error::UnsupportedFormat
+            } else {
+                Error::InvalidFormat
+            });
+        }
+        if bytes[84..] != [0; 12] {
             return Err(Error::InvalidFormat);
         }
-        for offset in [8, 10, 12, 14] {
+        if bytes[8..10] != [0, 2] {
+            return Err(Error::UnsupportedFormat);
+        }
+        for offset in [10, 12, 14] {
             if bytes[offset..offset + 2] != [0, 1] {
                 return Err(Error::UnsupportedFormat);
             }
@@ -109,7 +120,10 @@ pub(crate) fn validate_ciphertext(len: usize) -> Result<()> {
 
 /// Plaintext owned by the caller. Drop wipes owned strings on a best-effort
 /// basis; external copies, allocator/OS copies and crash dumps are not covered.
+#[derive(Clone)]
 pub struct Record {
+    pub created_at: u64,
+    pub modified_at: u64,
     pub login: String,
     pub notes: String,
     pub password: String,
@@ -126,6 +140,8 @@ impl std::fmt::Debug for Record {
 
 impl Drop for Record {
     fn drop(&mut self) {
+        self.created_at.zeroize();
+        self.modified_at.zeroize();
         self.login.zeroize();
         self.notes.zeroize();
         self.password.zeroize();
@@ -157,6 +173,15 @@ impl Drop for JsonInput {
 }
 
 impl Record {
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.login == other.login
+            && self.password == other.password
+            && self.website == other.website
+            && self.notes == other.notes
+            && self.tags == other.tags
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_PLAINTEXT {
             return Err(Error::ResourceLimit);
@@ -191,10 +216,18 @@ impl Record {
         }
         let mut input = JsonInput(serde_json::from_slice(bytes).map_err(|_| Error::InvalidFormat)?);
         let obj = input.0.as_object_mut().ok_or(Error::InvalidFormat)?;
-        if obj.len() != 6 {
+        if obj.len() != 8 {
             return Err(Error::InvalidFormat);
         }
         let mut output = Self {
+            created_at: obj
+                .get("created_at")
+                .and_then(|v| v.as_u64())
+                .ok_or(Error::InvalidFormat)?,
+            modified_at: obj
+                .get("modified_at")
+                .and_then(|v| v.as_u64())
+                .ok_or(Error::InvalidFormat)?,
             login: String::new(),
             notes: String::new(),
             password: String::new(),
@@ -247,14 +280,17 @@ impl Record {
     }
 
     pub fn canonical_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.created_at > MAX_TIMESTAMP_MS || self.modified_at > MAX_TIMESTAMP_MS {
+            return Err(Error::InvalidFormat);
+        }
         if self.title.is_empty() {
             return Err(Error::InvalidFormat);
         }
         if self.tags.len() > 128 {
             return Err(Error::ResourceLimit);
         }
-        // Only fixed ASCII field names and string values are supported. JCS's
-        // number formatting and arbitrary UTF-16 property sorting are not needed.
+        // Fixed ASCII keys and bounded exact integer milliseconds use JCS-compatible
+        // decimal encoding; arbitrary float formatting and key sorting are not needed.
         let mut length = 0usize;
         let mut measure = |bytes: &[u8]| -> Result<()> {
             length = length
@@ -278,8 +314,12 @@ impl Record {
     }
 
     fn write_canonical(&self, write: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        write(b"{\"login\":")?;
+        write(b"{\"created_at\":")?;
+        write(self.created_at.to_string().as_bytes())?;
+        write(b",\"login\":")?;
         write_string(&self.login, write)?;
+        write(b",\"modified_at\":")?;
+        write(self.modified_at.to_string().as_bytes())?;
         write(b",\"notes\":")?;
         write_string(&self.notes, write)?;
         write(b",\"password\":")?;
@@ -347,7 +387,7 @@ impl Inventory {
         if manifest.len() > MAX_MANIFEST {
             return Err(Error::ResourceLimit);
         }
-        if manifest.len() < 28 || &manifest[..8] != b"VPGMAN01" {
+        if manifest.len() < 28 || &manifest[..8] != b"VPGMAN02" {
             return Err(Error::InvalidFormat);
         }
         let count = read_u32(&manifest[24..28]) as usize;
@@ -412,7 +452,7 @@ pub(crate) fn manifest_checked(
     output
         .try_reserve_exact(28 + 48 * records.len())
         .map_err(|_| Error::ResourceLimit)?;
-    output.extend_from_slice(b"VPGMAN01");
+    output.extend_from_slice(b"VPGMAN02");
     output.extend_from_slice(vault_id);
     output.extend_from_slice(&(records.len() as u32).to_be_bytes());
     for row in records {

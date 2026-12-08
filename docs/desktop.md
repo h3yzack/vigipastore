@@ -91,7 +91,7 @@ default and permits the `VIGIPASTORE_DEV_DATA_DIR` override. Release builds igno
 select the development profile, even when the feature is supplied. Existing
 vaults and backups continue to use their authenticated stored parameters;
 creation policy changes do not retune them. General-use release readiness remains
-subject to issue #7 and [the vault specification](vault-format-v1.md).
+subject to issue #7 and [the vault specification](vault-format-v2.md).
 
 While locked, the main navigation is hidden. The unlock/create screen provides
 “Restore vault from backup”. The restore screen explains that the backup's master
@@ -261,3 +261,16 @@ and desktop macOS/Windows CI passed. Earlier remaining-check statements above
 describe the local test session; the maintainer report is separate evidence.
 Clean signed-installer, upgrade and distribution checks remain in issue #7. See
 [release preparation](releases.md) for the current release gates.
+
+## Record dates and development format
+
+Record details show read-only Created and Last modified values in local date/time
+with the timezone. The Rust core assigns these values; viewing, copying, cancelled
+edits and unchanged saves do not change them. Backup, restore and selected-record
+import preserve the dates. They reflect the device clock, including clock
+adjustments, and are not a sync-ordering mechanism.
+
+The current vault and backup format is version 2. Earlier development files are
+unsupported and require a fresh vault; the app does not migrate or overwrite
+them. Unsupported files produce a format message. Editable IPC inputs reject
+creation/modification timestamps.

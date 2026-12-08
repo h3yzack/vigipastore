@@ -1,6 +1,6 @@
 Experimental desktop prerelease — use dummy credentials only.
 
-macOS ARM64 builds support local vault creation with the measured experimental Argon2id profile (256 MiB, five iterations, one lane). This release contains no Windows or mobile downloads. Existing compatible vaults and encrypted backups retain their stored parameters. Restoring a backup requires its master password; it does not reset a forgotten password.
+macOS ARM64 builds support local vault creation with the measured experimental Argon2id profile (256 MiB, five iterations, one lane). This release contains no Windows or mobile downloads. Vault and backup format 2 includes encrypted record dates. Earlier development files require a fresh vault; migration is not provided. Compatible format 2 vaults and backups retain their stored KDF parameters. Restoring a backup requires its master password; it does not reset a forgotten password.
 
 Before publishing, replace this draft checklist with verified release-specific results:
 

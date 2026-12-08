@@ -1,7 +1,7 @@
 # Vault cryptography core
 
 This crate implements the header, key envelope, canonical login-record encoding
-and authenticated inventory in [vault format v1](../docs/vault-format-v1.md).
+and authenticated inventory in [vault format v2](../docs/vault-format-v2.md).
 The `Vault` API adds transactional SQLite persistence, locking, record CRUD and
 local search, authenticated encrypted backups and separate recovery copies.
 The experimental desktop interface uses this crate; synchronization remains planned.
@@ -18,7 +18,7 @@ The experimental desktop interface uses this crate; synchronization remains plan
   record, inventory and backup keys. Incorrect passwords and damaged envelopes return
   the same `UnlockFailed` error. No password, fast verifier or unwrapped vault
   key is retained in the session.
-- `Record::parse` accepts only the exact canonical six-field record shape.
+- `Record::parse` accepts only the exact canonical eight-field record shape, including bounded UTC millisecond timestamps.
   `Record::canonical_bytes` validates fields and returns an owned wiping buffer.
 - `encrypt_record` generates a record ID and fresh nonce; `encrypt_record_with_id`
   retains an existing ID and generates a fresh nonce for an edit. Storage must
@@ -75,7 +75,7 @@ Committed-build and distribution validation remain separate gates.
 ## Local SQLite storage
 
 `Vault::create(path, password, params)` reserves a new file without overwriting
-an existing one, creates schema version 1 and commits the header and authenticated
+an existing one, creates schema version 2 and commits the header and authenticated
 empty inventory together. `Vault::open(path)` validates an existing database and
 returns a locked handle. `unlock` checks the complete authenticated record set;
 failed unlock attempts leave the handle locked. `lock` discards the derived keys.
@@ -100,9 +100,9 @@ are enforced before commit. Failures roll back; missing or invalid authenticatio
 never causes the core to regenerate an inventory.
 
 The parser rejects extra application schema objects and incorrect column/blob
-shapes. The accepted v1 table definitions match the documented DDL, allowing
+shapes. The accepted v2 table definitions match the documented DDL, allowing
 ASCII whitespace and letter-case differences. The core has no schema migration
-or repair operation. Main-file versions newer than 1 are rejected before opening
+or repair operation. Main-file versions other than 2 are rejected before opening
 SQLite; WAL-visible versions are checked in a transaction. Checkpoint-on-close
 is disabled so rejecting an unrecognized WAL-backed database does not checkpoint
 its contents into the main file. Ordinary write commits retain SQLite's automatic
@@ -212,13 +212,13 @@ system's random source.
 
 `Vault::export_backup(path, BackupWriteMode::CreateNew)` requires an unlocked
 vault. It reads one SQLite transaction, verifies the complete inventory and every
-record, and exports the exact v1 logical snapshot: header, wrapped key, inventory
+record, and exports the exact v2 logical snapshot: header, wrapped key, inventory
 and encrypted rows. It does not copy SQLite pages, journals or deleted data.
 An independent HKDF backup key encrypts the snapshot with a fresh random 24-byte
 nonce and authenticates the entire outer prefix. Locking drops all derived keys.
 
 `CreateNew` refuses any existing destination. `ReplaceExisting` is an explicit
-option restricted to existing regular files bearing the v1 backup signature;
+option restricted to existing regular files bearing the v2 backup signature;
 it refuses databases, symlinks, directories and unrelated files. The signature
 check identifies a replacement destination; it does not authenticate the old
 backup. Keep separate dated copies when previous generations matter.
@@ -298,3 +298,19 @@ using the production unlock path. See [measurement commands and evidence
 requirements](../scripts/benchmarks/README.md). Issue #18 tracks macOS and
 representative Android measurements and initial profile selection. Windows
 measurements are deferred. The tool does not automatically approve profiles. The separately recorded experimental policy enables standard macOS ARM64 creation; Windows release creation remains disabled.
+
+## Record dates
+
+`Record` contains UTC millisecond `created_at` and `modified_at` values alongside
+its six content fields. `Vault::create_record` assigns both dates using the device
+clock; `update_record` preserves creation and updates modification only when
+content changes. Supplied dates do not override high-level write metadata.
+Unchanged saves avoid clock access and row/inventory writes. Backup, recovery and
+selected-record import preserve dates. Invalid/unavailable clocks fail without
+publishing a record change. Device clock adjustments can move modification dates
+backwards; these values are for display, not sync ordering.
+
+Only development format/schema 2 is accepted. Older development vaults/backups
+are rejected without migration; create a fresh vault. Existing files are never
+automatically deleted or overwritten. See the current format specification for
+exact bounds and compatibility behavior.

@@ -131,7 +131,7 @@ impl Storage {
             // or touch shared-memory files. WAL-visible versions are checked in
             // the read transaction as well.
             let version = u32::from_be_bytes(bytes[60..64].try_into().expect("fixed field"));
-            if version > 1 {
+            if version != 2 {
                 return Err(Error::UnsupportedFormat);
             }
         }
@@ -284,7 +284,7 @@ pub(crate) fn validate_schema(db: &Connection, op: &Operation) -> Result<()> {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| op.sql_error(e))?;
-    if version != 1 {
+    if version != 2 {
         return Err(Error::UnsupportedFormat);
     }
     let mut stmt = db

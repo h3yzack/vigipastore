@@ -41,7 +41,7 @@ impl Vault {
         for sql in TABLES {
             tx.execute_batch(sql).map_err(|e| op.sql_error(e))?;
         }
-        tx.pragma_update(None, "user_version", 1)
+        tx.pragma_update(None, "user_version", 2)
             .map_err(|e| op.sql_error(e))?;
         tx.execute(
             "INSERT INTO vault_header(singleton,header,wrapped_key) VALUES(1,?1,?2)",
@@ -286,7 +286,7 @@ impl Vault {
         for sql in TABLES {
             tx.execute_batch(sql).map_err(|e| op.sql_error(e))?;
         }
-        tx.pragma_update(None, "user_version", 1)
+        tx.pragma_update(None, "user_version", 2)
             .map_err(|e| op.sql_error(e))?;
         tx.execute(
             "INSERT INTO vault_header(singleton,header,wrapped_key) VALUES(1,?1,?2)",
@@ -323,6 +323,20 @@ impl Vault {
     }
 
     fn change(&mut self, change: Change<'_>) -> Result<Option<[u8; 16]>> {
+        self.change_with_clock(change, || {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::ClockUnavailable)?
+                .as_millis();
+            u64::try_from(millis).map_err(|_| Error::ClockUnavailable)
+        })
+    }
+
+    fn change_with_clock(
+        &mut self,
+        change: Change<'_>,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<Option<[u8; 16]>> {
         let session = self.session.as_ref().ok_or(Error::Locked)?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, true)?;
@@ -330,13 +344,22 @@ impl Vault {
         self.check_snapshot(&snapshot)?;
         // Verify all old records before signing a replacement inventory. Never
         // bless an externally tampered row or regenerate a missing inventory.
-        session.open_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        let existing =
+            session
+                .open_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
         let id = match change {
             Change::Create(record) => {
+                let mut record = record.clone();
+                let now = clock()?;
+                if now > crate::format::MAX_TIMESTAMP_MS {
+                    return Err(Error::ClockUnavailable);
+                }
+                record.created_at = now;
+                record.modified_at = now;
                 let mut created = None;
                 for _ in 0..8 {
                     op.check()?;
-                    let row = session.encrypt_record(record)?;
+                    let row = session.encrypt_record(&record)?;
                     if let Err(position) = snapshot.rows.binary_search_by_key(&row.id, |r| r.id) {
                         created = Some((position, row));
                         break;
@@ -356,7 +379,18 @@ impl Vault {
                     .rows
                     .binary_search_by_key(&id, |r| r.id)
                     .map_err(|_| Error::NotFound)?;
-                snapshot.rows[position] = session.encrypt_record_with_id(id, record)?;
+                if existing[position].same_content(record) {
+                    op.check()?;
+                    return Ok(Some(id));
+                }
+                let mut record = record.clone();
+                let now = clock()?;
+                if now > crate::format::MAX_TIMESTAMP_MS {
+                    return Err(Error::ClockUnavailable);
+                }
+                record.created_at = existing[position].created_at;
+                record.modified_at = now;
+                snapshot.rows[position] = session.encrypt_record_with_id(id, &record)?;
                 id
             }
             Change::Delete(id) => {
@@ -466,6 +500,8 @@ mod tests {
     }
     fn record(title: &str) -> Record {
         Record {
+            created_at: 1700000000000,
+            modified_at: 1700000000123,
             login: String::new(),
             notes: String::new(),
             password: String::new(),
@@ -473,6 +509,94 @@ mod tests {
             title: title.into(),
             website: String::new(),
         }
+    }
+
+    #[test]
+    fn dates_are_assigned_by_core_and_only_changed_content_updates_modified() {
+        let f = Fixture::new();
+        let mut v = f.vault();
+        let mut input = record("original");
+        input.created_at = 1;
+        input.modified_at = 2;
+        let id = v
+            .change_with_clock(Change::Create(&input), || Ok(1700000000000))
+            .unwrap()
+            .unwrap();
+        let stored = v.record(id).unwrap().record;
+        assert_eq!(
+            (stored.created_at, stored.modified_at),
+            (1700000000000, 1700000000000)
+        );
+        let before = std::fs::read(f.0.join("vault.sqlite")).unwrap();
+        // Neither metadata supplied by a caller nor a no-op save can forge dates.
+        input.created_at = u64::MAX;
+        input.modified_at = u64::MAX;
+        v.storage.db.commit_hook(Some(|| true)).unwrap();
+        v.change_with_clock(Change::Update(id, &input), || {
+            panic!("no-op requested the clock")
+        })
+        .unwrap();
+        v.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(std::fs::read(f.0.join("vault.sqlite")).unwrap(), before);
+        input.title = "changed".into();
+        v.change_with_clock(Change::Update(id, &input), || Ok(1700000000123))
+            .unwrap();
+        let stored = v.record(id).unwrap().record;
+        assert_eq!(
+            (stored.created_at, stored.modified_at),
+            (1700000000000, 1700000000123)
+        );
+        v.lock();
+        v.unlock(b"test password").unwrap();
+        assert_eq!(v.record(id).unwrap().record.modified_at, 1700000000123);
+    }
+
+    #[test]
+    fn failed_edits_and_unavailable_clock_preserve_record_and_dates() {
+        let f = Fixture::new();
+        let mut v = f.vault();
+        let id = v
+            .change_with_clock(Change::Create(&record("original")), || Ok(1700000000000))
+            .unwrap()
+            .unwrap();
+        let before = std::fs::read(f.0.join("vault.sqlite")).unwrap();
+        v.storage.db.commit_hook(Some(|| true)).unwrap();
+        assert!(v
+            .change_with_clock(Change::Update(id, &record("failed")), || Ok(1700000001000))
+            .is_err());
+        v.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(std::fs::read(f.0.join("vault.sqlite")).unwrap(), before);
+        assert!(matches!(
+            v.change_with_clock(Change::Update(id, &record("failed")), || Err(
+                Error::ClockUnavailable
+            )),
+            Err(Error::ClockUnavailable)
+        ));
+        assert!(matches!(
+            v.change_with_clock(Change::Create(&record("failed")), || Ok(253402300800000)),
+            Err(Error::ClockUnavailable)
+        ));
+        assert_eq!(std::fs::read(f.0.join("vault.sqlite")).unwrap(), before);
+        assert_eq!(v.record(id).unwrap().record.modified_at, 1700000000000);
+    }
+
+    #[test]
+    fn dates_reflect_device_clock_adjustments_without_becoming_sync_revisions() {
+        let f = Fixture::new();
+        let mut v = f.vault();
+        let id = v
+            .change_with_clock(Change::Create(&record("original")), || Ok(1700000001000))
+            .unwrap()
+            .unwrap();
+        v.change_with_clock(Change::Update(id, &record("clock moved backwards")), || {
+            Ok(1700000000000)
+        })
+        .unwrap();
+        let stored = v.record(id).unwrap().record;
+        assert_eq!(
+            (stored.created_at, stored.modified_at),
+            (1700000001000, 1700000000000)
+        );
     }
 
     #[test]

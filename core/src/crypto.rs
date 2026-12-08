@@ -43,8 +43,9 @@ impl LockedVault {
         validate_password(password)?;
         params.validate()?;
         let mut bytes = [0u8; 96];
-        bytes[..8].copy_from_slice(b"VPGVLT01");
-        for offset in [8, 10, 12, 14] {
+        bytes[..8].copy_from_slice(b"VPGVLT02");
+        bytes[9] = 2;
+        for offset in [10, 12, 14] {
             bytes[offset + 1] = 1;
         }
         random(&mut bytes[16..32])?;
@@ -169,9 +170,9 @@ impl std::fmt::Debug for UnlockedVault {
 
 impl UnlockedVault {
     fn from_key(vault_id: [u8; 16], key: Zeroizing<[u8; 32]>) -> Result<Self> {
-        let record_key = expand_key(&vault_id, &key, b"vigipastore/v1/records")?;
-        let inventory_key = expand_key(&vault_id, &key, b"vigipastore/v1/inventory")?;
-        let backup_key = expand_key(&vault_id, &key, b"vigipastore/v1/backup")?;
+        let record_key = expand_key(&vault_id, &key, b"vigipastore/v2/records")?;
+        let inventory_key = expand_key(&vault_id, &key, b"vigipastore/v2/inventory")?;
+        let backup_key = expand_key(&vault_id, &key, b"vigipastore/v2/backup")?;
         // Discard the vault key; retain only independent derived domains.
         Ok(Self {
             vault_id,
@@ -311,10 +312,10 @@ impl UnlockedVault {
 
     fn record_aad(&self, id: &[u8; 16]) -> [u8; 42] {
         let mut bytes = [0u8; 42];
-        bytes[..8].copy_from_slice(b"VPGREC01");
+        bytes[..8].copy_from_slice(b"VPGREC02");
         bytes[8..24].copy_from_slice(&self.vault_id);
         bytes[24..40].copy_from_slice(id);
-        bytes[40..42].copy_from_slice(&1u16.to_be_bytes());
+        bytes[40..42].copy_from_slice(&2u16.to_be_bytes());
         bytes
     }
 }
@@ -332,7 +333,7 @@ mod tests {
     use super::*;
 
     fn vector() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../docs/vectors/v1-test-vector.json")).unwrap()
+        serde_json::from_str(include_str!("../../docs/vectors/v2-test-vector.json")).unwrap()
     }
     fn hex(v: &serde_json::Value, name: &str) -> Vec<u8> {
         let s = v[name].as_str().unwrap();

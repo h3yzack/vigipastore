@@ -115,6 +115,8 @@ test("manual lock clears displayed record and secret-bearing form state", async 
       ];
     if (op.kind === "read")
       return {
+        createdAt: 1700000000000,
+        modifiedAt: 1700000000123,
         id: "11".repeat(16),
         title: "GitHub",
         login: "alex@example.test",
@@ -216,6 +218,8 @@ test("CRUD requires an explicit deletion confirmation and reveals passwords only
       return deleted ? [] : [{ id, title: "Example", login: "test" }];
     if (op.kind === "read")
       return {
+        createdAt: 1700000000000,
+        modifiedAt: 1700000000123,
         id,
         title: "Example",
         login: "test",
@@ -322,6 +326,8 @@ test("record form sends title, optional fields and tags without losing Unicode",
     if (op.kind === "save") return "44".repeat(16);
     if (op.kind === "read")
       return {
+        createdAt: 1700000000000,
+        modifiedAt: 1700000000123,
         id: "44".repeat(16),
         title: "家",
         login: "",
@@ -369,6 +375,8 @@ test("a pending save prevents navigation and additional edits until its result a
       });
     if (op.kind === "read")
       return {
+        createdAt: 1700000000000,
+        modifiedAt: 1700000000123,
         id: "55".repeat(16),
         title: "Saved",
         login: "",
@@ -429,5 +437,21 @@ test("backup replacement is optional permission and exports report success", asy
   );
   expect(screen.getByRole("status")).toHaveTextContent(
     "Encrypted backup exported.",
+  );
+});
+
+test("unsupported development files produce a clear format message", async () => {
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return status;
+    throw "UnsupportedFormat";
+  });
+  render(<App />);
+  await userEvent.type(
+    await screen.findByLabelText("Master password"),
+    "dummy password",
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Unlock vault" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /unsupported format/i,
   );
 });

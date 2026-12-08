@@ -1,7 +1,7 @@
 use vigipastore_core::{EncryptedRecord, Error, Header, Inventory, KdfParams, LockedVault, Record};
 
 fn vector() -> serde_json::Value {
-    serde_json::from_str(include_str!("../../docs/vectors/v1-test-vector.json")).unwrap()
+    serde_json::from_str(include_str!("../../docs/vectors/v2-test-vector.json")).unwrap()
 }
 
 fn hex(v: &serde_json::Value, name: &str) -> Vec<u8> {
@@ -23,6 +23,8 @@ fn params() -> KdfParams {
 
 fn record() -> Record {
     Record {
+        created_at: 1700000000000,
+        modified_at: 1700000000123,
         login: "person@example.test".into(),
         notes: "private note".into(),
         password: "secret credential".into(),
@@ -150,7 +152,7 @@ fn malformed_headers_and_excessive_kdf_requests_are_rejected_before_unlock() {
     assert!(LockedVault::parse(&header, &extra).is_err());
     for offset in [8, 10, 12, 14] {
         let mut bad = header.clone();
-        bad[offset + 1] = 2;
+        bad[offset + 1] = 3;
         assert!(matches!(Header::parse(&bad), Err(Error::UnsupportedFormat)));
     }
     for offset in [0, 84, 95] {
@@ -308,7 +310,7 @@ fn inventory_and_row_parsers_bound_lengths_counts_and_ordering() {
 
 #[test]
 fn canonical_json_preserves_unicode_controls_and_tag_order() {
-    let input=b"{\"login\":\"\",\"notes\":\"\\u0000\\b\\t\\n\\f\\r\\\"\\\\/\",\"password\":\"\",\"tags\":[\"z\",\"a\"],\"title\":\"Example\",\"website\":\"\"}";
+    let input=b"{\"created_at\":1700000000000,\"login\":\"\",\"modified_at\":1700000000123,\"notes\":\"\\u0000\\b\\t\\n\\f\\r\\\"\\\\/\",\"password\":\"\",\"tags\":[\"z\",\"a\"],\"title\":\"Example\",\"website\":\"\"}";
     assert_eq!(
         Record::parse(input)
             .unwrap()
@@ -317,7 +319,7 @@ fn canonical_json_preserves_unicode_controls_and_tag_order() {
             .as_slice(),
         input
     );
-    let input="{\"login\":\"\",\"notes\":\"e\u{301} é 雪 😀\u{2028}\",\"password\":\"\",\"tags\":[],\"title\":\"é\",\"website\":\"\"}";
+    let input="{\"created_at\":1700000000000,\"login\":\"\",\"modified_at\":1700000000123,\"notes\":\"e\u{301} é 雪 😀\u{2028}\",\"password\":\"\",\"tags\":[],\"title\":\"é\",\"website\":\"\"}";
     assert_eq!(
         Record::parse(input.as_bytes())
             .unwrap()

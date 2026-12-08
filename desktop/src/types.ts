@@ -11,11 +11,15 @@ export interface Summary {
   login: string;
 }
 export interface VaultRecord extends Summary {
+  createdAt: number;
+  modifiedAt: number;
   password: string;
   website: string;
   notes: string;
   tags: string[];
 }
+export type RecordInput = Omit<VaultRecord, "id" | "createdAt" | "modifiedAt">;
+
 export interface Operation {
   kind: string;
   [key: string]: unknown;

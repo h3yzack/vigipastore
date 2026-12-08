@@ -36,6 +36,8 @@ fn params() -> KdfParams {
 }
 fn record(title: &str) -> Record {
     Record {
+        created_at: 1700000000000,
+        modified_at: 1700000000123,
         title: title.into(),
         login: "SENTINEL-login-61c187".into(),
         password: "SENTINEL-password-8ad3b2".into(),
@@ -124,7 +126,7 @@ fn newer_schemas_are_rejected_without_modifying_database() {
     let path = dir.path();
     drop(Vault::create(&path, b"test master", params()).unwrap());
     let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
+    db.pragma_update(None, "user_version", 3).unwrap();
     drop(db);
     let before = fs::read(&path).unwrap();
     assert!(matches!(Vault::open(&path), Err(Error::UnsupportedFormat)));
@@ -345,7 +347,7 @@ fn crash_writer_child() {
     };
     let db = Connection::open(Path::new(&path)).unwrap();
     if std::env::var_os("VIGIPASTORE_NEWER_WAL").is_some() {
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=2;")
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=3;")
             .unwrap();
         fs::write(
             std::env::var_os("VIGIPASTORE_CRASH_READY").unwrap(),
