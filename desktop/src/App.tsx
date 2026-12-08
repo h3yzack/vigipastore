@@ -10,6 +10,10 @@ import { request, onLocked, activity } from "./api";
 import type { Operation, Status, Summary, VaultRecord } from "./types";
 import RecordForm, { emptyRecord } from "./RecordForm";
 const messages: Record<string, string> = {
+  UnsupportedFormat:
+    "This vault or backup uses an unsupported format. Use a file created with this version.",
+  ClockUnavailable:
+    "Your device clock is unavailable or outside the supported range. Check its date and time, then try again.",
   UnlockFailed: "Unable to unlock. Check the master password and vault file.",
   IntegrityFailed: "Integrity verification failed. The file may be damaged.",
   Locked: "The vault is locked. Please unlock it again.",

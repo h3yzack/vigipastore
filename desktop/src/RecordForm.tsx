@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { VaultRecord } from "./types";
+import type { RecordInput } from "./types";
 export const emptyRecord = {
   id: "",
   title: "",
@@ -15,8 +15,8 @@ export default function RecordForm({
   onCancel,
   busy,
 }: {
-  initial: VaultRecord;
-  onSave: (record: Omit<VaultRecord, "id">) => void;
+  initial: RecordInput & { id: string };
+  onSave: (record: RecordInput) => void;
   onCancel: () => void;
   busy: boolean;
 }) {
@@ -27,13 +27,19 @@ export default function RecordForm({
       className="editor"
       onSubmit={(e) => {
         e.preventDefault();
-        const { id: _, ...fields } = record;
         onSave({
-          ...fields,
-          tags: tags
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean),
+          title: record.title,
+          login: record.login,
+          password: record.password,
+          website: record.website,
+          notes: record.notes,
+          tags:
+            tags === initial.tags.join(", ")
+              ? initial.tags
+              : tags
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
         });
       }}
     >

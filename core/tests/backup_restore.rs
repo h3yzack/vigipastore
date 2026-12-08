@@ -32,6 +32,8 @@ impl Drop for Fixture {
 }
 fn record(title: &str) -> Record {
     Record {
+        created_at: 1700000000000,
+        modified_at: 1700000000123,
         title: title.into(),
         login: "üser@example.test".into(),
         password: "backup-SECRET-sentinel-秘密".into(),
@@ -126,7 +128,7 @@ fn empty_backup_locked_operations_and_cancelled_export() {
 }
 fn fixture_bytes(name: &str) -> Vec<u8> {
     let v: serde_json::Value =
-        serde_json::from_str(include_str!("../../docs/vectors/v1-test-vector.json")).unwrap();
+        serde_json::from_str(include_str!("../../docs/vectors/v2-test-vector.json")).unwrap();
     let s = v[name].as_str().unwrap();
     (0..s.len())
         .step_by(2)

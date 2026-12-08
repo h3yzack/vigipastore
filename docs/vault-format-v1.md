@@ -1,5 +1,8 @@
 # Vault format version 1
 
+This is the archived version 1 development format. The current implementation uses
+[vault format v2](vault-format-v2.md); older development files require a fresh vault.
+
 **Status: version 1 implementation specification for issue #1.** This document defines the format and initial dependency selection. Reference checks validate the supplied fixture; they do not establish production readiness. The initial measured experimental KDF creation profile is recorded below; distribution and final target verification remain separate release gates.
 
 ## Scope and conventions

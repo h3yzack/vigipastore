@@ -1,4 +1,4 @@
-//! Version 1 vault cryptography and transactional local SQLite storage.
+//! Version 2 vault cryptography and transactional local SQLite storage.
 #![forbid(unsafe_code)]
 
 mod backup;
@@ -26,6 +26,7 @@ pub enum Error {
     UnlockFailed,
     IntegrityFailed,
     EntropyFailed,
+    ClockUnavailable,
     Busy,
     Io,
     Cancelled,
@@ -44,6 +45,7 @@ impl std::fmt::Display for Error {
             Self::UnlockFailed => "unable to unlock vault",
             Self::IntegrityFailed => "vault integrity check failed",
             Self::EntropyFailed => "operating system randomness unavailable",
+            Self::ClockUnavailable => "device clock unavailable or outside the supported range",
             Self::Busy => "vault operation is busy",
             Self::Io => "vault storage operation failed",
             Self::Cancelled => "vault operation cancelled",

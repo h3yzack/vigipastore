@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub enum BackupWriteMode {
     #[default]
     CreateNew,
-    /// Replace only an existing regular file with a v1 backup signature.
+    /// Replace only an existing regular file with a v2 backup signature.
     /// Never use this option to replace a vault database.
     ReplaceExisting,
 }
@@ -99,7 +99,7 @@ impl RecoveredVault {
 }
 
 fn parse_prefix(prefix: &[u8; 192]) -> Result<(LockedVault, usize)> {
-    if &prefix[..8] != b"VPGBKP01" {
+    if &prefix[..8] != b"VPGBKP02" {
         return Err(Error::UnsupportedFormat);
     }
     if prefix[8..12] != 96u32.to_be_bytes() || prefix[108..112] != 48u32.to_be_bytes() {
@@ -133,7 +133,7 @@ impl<'a> Reader<'a> {
 }
 fn parse_snapshot(envelope: LockedVault, bytes: &[u8]) -> Result<Snapshot> {
     let mut r = Reader(bytes);
-    if r.take(8)? != b"VPGSNP01" {
+    if r.take(8)? != b"VPGSNP02" {
         return Err(Error::UnsupportedFormat);
     }
     let n = r.u32()?;
@@ -215,7 +215,7 @@ fn encode_with_nonce(
     bytes
         .try_reserve_exact(total - 192)
         .map_err(|_| Error::ResourceLimit)?;
-    bytes.extend_from_slice(b"VPGSNP01");
+    bytes.extend_from_slice(b"VPGSNP02");
     bytes.extend_from_slice(&(snapshot.inventory.manifest().len() as u32).to_be_bytes());
     bytes.extend_from_slice(snapshot.inventory.manifest());
     bytes.extend_from_slice(snapshot.inventory.tag());
@@ -228,7 +228,7 @@ fn encode_with_nonce(
         bytes.extend_from_slice(&row.ciphertext);
     }
     let mut prefix = [0; 192];
-    prefix[..8].copy_from_slice(b"VPGBKP01");
+    prefix[..8].copy_from_slice(b"VPGBKP02");
     prefix[8..12].copy_from_slice(&96u32.to_be_bytes());
     prefix[12..108].copy_from_slice(snapshot.envelope.header().as_bytes());
     prefix[108..112].copy_from_slice(&48u32.to_be_bytes());
@@ -320,8 +320,12 @@ impl Stage {
                     .map_err(|_| Error::Io)?
                     .read_exact(&mut signature)
                     .map_err(|_| Error::InvalidFormat)?;
-                if &signature != b"VPGBKP01" {
-                    return Err(Error::InvalidFormat);
+                if &signature != b"VPGBKP02" {
+                    return Err(if &signature[..6] == b"VPGBKP" {
+                        Error::UnsupportedFormat
+                    } else {
+                        Error::InvalidFormat
+                    });
                 }
                 fs::rename(&self.file, &self.destination).map_err(|_| Error::Io)?;
             }
@@ -362,7 +366,7 @@ mod tests {
     use super::*;
     fn hex(name: &str) -> Vec<u8> {
         let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../docs/vectors/v1-test-vector.json")).unwrap();
+            serde_json::from_str(include_str!("../../docs/vectors/v2-test-vector.json")).unwrap();
         let s = v[name].as_str().unwrap();
         (0..s.len())
             .step_by(2)
@@ -432,7 +436,7 @@ mod tests {
         let mut manifest = snapshot.inventory.manifest().to_vec();
         manifest[24..28].copy_from_slice(&2u32.to_be_bytes());
         manifest.extend_from_slice(&snapshot.inventory.manifest()[28..]);
-        let mut duplicate = b"VPGSNP01".to_vec();
+        let mut duplicate = b"VPGSNP02".to_vec();
         duplicate.extend_from_slice(&(manifest.len() as u32).to_be_bytes());
         duplicate.extend_from_slice(&manifest);
         duplicate.extend_from_slice(snapshot.inventory.tag());

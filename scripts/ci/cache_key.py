@@ -23,7 +23,7 @@ def keys(root, component, mode, system, arch, toolchain):
     if component not in ('core', 'desktop') or mode not in ('full', 'integration') or any(not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', value) for value in (system, arch, toolchain)):
         raise ValueError('Invalid cache identity')
     tracked = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode('utf-8').split('\0')
-    patterns = ['Cargo.toml', 'core/**', 'docs/vectors/v1-test-vector.json', '.cargo/**', 'rust-toolchain*', 'scripts/ci/cache_key.py']
+    patterns = ['Cargo.toml', 'core/**', 'docs/vectors/*-test-vector.json', '.cargo/**', 'rust-toolchain*', 'scripts/ci/cache_key.py']
     patterns.append('.github/workflows/' + ('core-ci.yml' if component == 'core' else 'desktop-ci.yml'))
     if component == 'desktop':
         patterns.append('desktop/**')

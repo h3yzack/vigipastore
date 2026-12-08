@@ -563,3 +563,20 @@ dialog::backdrop {
 .locked-restore fieldset {
   min-width: 0;
 }
+
+.record-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px 32px;
+  border-top: 1px solid #dde2db;
+  padding-top: 20px;
+  margin: 24px 0 0;
+}
+.record-dates dt {
+  color: #697268;
+  font-size: 12px;
+}
+.record-dates dd {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}

@@ -16,7 +16,7 @@ class CacheTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         subprocess.run(['git','init','-q',str(self.root)],check=True)
-        self.inputs = ['Cargo.lock','Cargo.toml','core/src/lib.rs','docs/vectors/v1-test-vector.json','desktop/src-tauri/Cargo.lock','desktop/src-tauri/Cargo.toml','desktop/index.html','desktop/vite.config.ts','desktop/tsconfig.json','desktop/package.json','desktop/package-lock.json']
+        self.inputs = ['Cargo.lock','Cargo.toml','core/src/lib.rs','docs/vectors/v1-test-vector.json','docs/vectors/v2-test-vector.json','desktop/src-tauri/Cargo.lock','desktop/src-tauri/Cargo.toml','desktop/index.html','desktop/vite.config.ts','desktop/tsconfig.json','desktop/package.json','desktop/package-lock.json']
         for name in self.inputs:
             path = self.root/name; path.parent.mkdir(parents=True,exist_ok=True); path.write_text('fixture input')
         subprocess.run(['git','-C',str(self.root),'add','.'],check=True)
@@ -26,7 +26,7 @@ class CacheTests(unittest.TestCase):
         return cache.keys(self.root,**options)
 
     def test_source_keys_include_core_vectors_and_frontend_build_inputs(self):
-        for component, names in [('core',['docs/vectors/v1-test-vector.json']),('desktop',self.inputs)]:
+        for component, names in [('core',['docs/vectors/v1-test-vector.json','docs/vectors/v2-test-vector.json']),('desktop',self.inputs)]:
             for name in names:
                 with self.subTest(component=component,name=name):
                     before=self.key(component)['key']; path=self.root/name
