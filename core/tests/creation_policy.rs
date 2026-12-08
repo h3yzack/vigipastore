@@ -20,7 +20,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn approved_macos_profile_is_explicit_and_other_platforms_are_not_enabled() {
+fn approved_arm64_profiles_match_and_other_platforms_are_not_enabled() {
     let profile = creation_profile("macos-arm64").unwrap().unwrap();
     assert_eq!(profile.id, "argon2id-v1-256m-t5-p1");
     assert_eq!(
@@ -31,7 +31,8 @@ fn approved_macos_profile_is_explicit_and_other_platforms_are_not_enabled() {
             parallelism: 1
         }
     );
-    for target in ["windows-x64", "android-arm64", "macos-x64", "unknown"] {
+    assert_eq!(creation_profile("android-arm64").unwrap(), Some(profile));
+    for target in ["windows-x64", "macos-x64", "unknown"] {
         assert!(creation_profile(target).unwrap().is_none());
     }
 }
