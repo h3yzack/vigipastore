@@ -3,7 +3,7 @@
   "id": "argon2id-v1-256m-t5-p1",
   "algorithm": "argon2id-v1.3",
   "status": "approved-experimental",
-  "enabled_targets": ["macos-arm64"],
+  "enabled_targets": ["macos-arm64", "android-arm64"],
   "params": {
     "memory_kib": 262144,
     "iterations": 5,

@@ -1,0 +1,41 @@
+name: Android checks
+
+on:
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'core/**'
+      - 'Cargo.toml'
+      - '.github/workflows/android-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
+      - run: rustup default 1.100.1
+      - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+      - run: npm ci
+        working-directory: mobile
+      - run: npm exec -- tsc --noEmit
+        working-directory: mobile
+      - run: npm test -- --runInBand
+        working-directory: mobile
+      - run: cargo test --locked --manifest-path mobile/native/Cargo.toml
+      - run: ./gradlew --no-daemon :app:assembleRelease
+        working-directory: mobile/android
