@@ -1,7 +1,9 @@
 use std::{io::ErrorKind, path::PathBuf, sync::Mutex};
 use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 
+mod backup;
 mod records;
+pub use backup::BackupFailure;
 pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
 use zeroize::Zeroizing;
 
@@ -126,6 +128,72 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mobile = MobileVault::new(dir.path().to_str().unwrap().into());
         (dir, mobile)
+    }
+
+    #[test]
+    fn backup_round_trip_is_locked_and_never_replaces_a_vault() {
+        use std::fs;
+        let (source_dir, source) = fixture();
+        let (_dest_dir, dest) = fixture();
+        let password = "test-only backup password";
+        let backup = source_dir.path().join("export.vpgbackup");
+        assert!(matches!(
+            source.run(|| Vault::create(
+                &source.path,
+                password.as_bytes(),
+                vigipastore_core::KdfParams {
+                    memory_kib: 65536,
+                    iterations: 2,
+                    parallelism: 1
+                }
+            )),
+            Outcome::Unlocked
+        ));
+        let id = source
+            .save_record(
+                None,
+                RecordInput {
+                    title: "Backup test".into(),
+                    login: "dummy".into(),
+                    password: "dummy".into(),
+                    website: "".into(),
+                    notes: "".into(),
+                    tags: vec!["sample".into()],
+                },
+            )
+            .unwrap();
+        let original = source.read_record(id.clone()).unwrap();
+        source
+            .export_backup(backup.to_str().unwrap().into())
+            .unwrap();
+        let bytes = fs::read(&backup).unwrap();
+        let generation = dest.backup_generation();
+        let restore = |value: &str, epoch| {
+            dest.restore_backup(backup.to_str().unwrap().into(), value.into(), epoch)
+        };
+        assert!(matches!(
+            restore("wrong", generation),
+            Err(BackupFailure::UnlockFailed)
+        ));
+        assert!(!dest.path.exists());
+        dest.lock();
+        assert!(matches!(
+            restore(password, generation),
+            Err(BackupFailure::Interrupted)
+        ));
+        assert!(!dest.path.exists());
+        restore(password, dest.backup_generation()).unwrap();
+        assert!(matches!(dest.status(), Outcome::Locked));
+        assert!(matches!(
+            restore(password, dest.backup_generation()),
+            Err(BackupFailure::AlreadyExists)
+        ));
+        assert!(matches!(dest.unlock(password.into()), Outcome::Unlocked));
+        let recovered = dest.read_record(id).unwrap();
+        assert_eq!(recovered.fields.title, original.fields.title);
+        assert_eq!(recovered.created_at, original.created_at);
+        assert_eq!(recovered.modified_at, original.modified_at);
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod password_generator;
 mod storage;
 mod vault;
 
-pub use backup::{BackupWriteMode, RecoveredVault};
+pub use backup::{BackupWriteMode, PreparedRestore, RecoveredVault};
 pub use creation_policy::{creation_profile, CreationProfile};
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
@@ -60,3 +60,6 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Maximum size in bytes of an encrypted backup accepted by the core.
+pub const MAX_BACKUP_BYTES: usize = format::MAX_BACKUP;

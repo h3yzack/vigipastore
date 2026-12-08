@@ -36,8 +36,8 @@ required. Install it on an ARM64 Android device using:
 6. Repeat by putting the app in the background while an unlock is in progress.
    Returning to the app must require a new unlock.
 
-There is no password recovery or manual backup in this test app. Clearing app
-data or uninstalling the app removes its local vault.
+There is no password reset. Clearing app data or uninstalling the app removes
+its local vault. Export an encrypted backup before removing an installation.
 
 ## Manage records offline
 
@@ -53,3 +53,17 @@ that happens, the app retries when its window regains focus. Newer clipboard
 entries are left in place. Locking closes record details and discards unsaved
 edits. Android blocks screenshots and recent-app previews of the vault. Saved
 records remain in the vault across app restarts.
+
+## Export and restore encrypted backups
+
+From **All records**, open the three-dot menu and select **Backup & restore**.
+Choose **Export encrypted backup** and save a `.vpgbackup` file using Android's
+file picker. The vault locks when the app leaves the foreground. The prepared
+encrypted file can still finish saving. If Android leaves an incomplete file
+after a failed export, remove it from the selected destination.
+
+On a device without a local vault, choose **Restore vault from backup** from
+**Create your vault**. Select a backup, enter the backup's master password and
+choose **Restore vault**. Unlock the restored vault with that same password.
+You can use an encrypted format v2 backup from either Android or macOS.
+A full Android restore requires an app installation with no local vault.

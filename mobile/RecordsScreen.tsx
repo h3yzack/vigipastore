@@ -326,7 +326,13 @@ function readableError(error: unknown) {
   }
 }
 
-export default function RecordsScreen({ lock }: { lock: () => void }) {
+export default function RecordsScreen({
+  lock,
+  openBackup,
+}: {
+  lock: () => void;
+  openBackup?: () => void;
+}) {
   const [rows, setRows] = useState<Summary[]>([]);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Details | null>(null);
@@ -342,6 +348,7 @@ export default function RecordsScreen({ lock }: { lock: () => void }) {
   const [menu, setMenu] = useState(false);
   const [headerHeight, setHeaderHeight] = useState(64);
   const onList = !selected && !editing;
+  const vaultMenu = !!openBackup && onList;
   const active = () => mounted.current && AppState.currentState === 'active';
 
   useEffect(() => {
@@ -522,23 +529,43 @@ export default function RecordsScreen({ lock }: { lock: () => void }) {
         {onList && (
           <Action label="Lock vault" icon="lock" iconOnly onPress={lock} />
         )}
+        {vaultMenu && (
+          <Action
+            label="Vault actions"
+            icon="more"
+            iconOnly
+            onPress={() => setMenu(value => !value)}
+          />
+        )}
       </View>
-      {menu && selected && !editing && (
+      {menu && (vaultMenu || (selected && !editing)) && (
         <View style={styles.menuOverlay} pointerEvents="box-none">
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Dismiss record actions"
+            accessibilityLabel={
+              vaultMenu ? 'Dismiss vault actions' : 'Dismiss record actions'
+            }
             onPress={() => setMenu(false)}
             style={StyleSheet.absoluteFill}
           />
           <View style={[styles.menu, { top: headerHeight }]}>
-            <Action
-              label="Delete record"
-              onPress={() => {
-                setMenu(false);
-                setConfirming(true);
-              }}
-            />
+            {vaultMenu ? (
+              <Action
+                label="Backup & restore"
+                onPress={() => {
+                  setMenu(false);
+                  openBackup?.();
+                }}
+              />
+            ) : (
+              <Action
+                label="Delete record"
+                onPress={() => {
+                  setMenu(false);
+                  setConfirming(true);
+                }}
+              />
+            )}
           </View>
         </View>
       )}
