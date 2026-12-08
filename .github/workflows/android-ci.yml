@@ -29,7 +29,14 @@ jobs:
           java-version: '17'
       - run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
       - run: rustup default 1.100.1
-      - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: >-
+            platforms;android-37.0
+            build-tools;37.0.0
+            build-tools;36.0.0
+            ndk;27.1.12297006
+            cmake;3.22.1
       - run: npm ci
         working-directory: mobile
       - run: npm exec -- tsc --noEmit
