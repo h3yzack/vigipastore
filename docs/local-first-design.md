@@ -66,12 +66,15 @@ Define vault format and SQLite schema versions, compatibility rules and crash-sa
 
 Require automated cross-platform encryption and format test vectors; wrong-password and tampering tests; pairing and authorization tests; sync convergence, conflict, deletion and interrupted-transfer tests; and backup, restore and schema migration tests. Exercise macOS, Windows and Android devices, including offline use, app restarts and network restrictions. Review dependencies, local permissions, auto-lock, clipboard behavior and sensitive logging. Document security review findings, address them and test fixes before a production recommendation. Invite community scrutiny; an external audit is not a mandatory release gate.
 
+The [LAN pairing and sync specification](lan-sync-v1.md) defines the wire
+protocol, enrollment state, membership, and merge behavior for v0.3.0.
+
 ## Detailed work still needed
 
 - Exact dependency versions and how much of the current React UI to reuse.
 - KDF parameters, canonical encoding, nonce rules, key separation, test vectors and key rotation/recovery model, including biometrics.
-- The exact pairing transcript, authenticated invitation mechanism, certificate validation, enrollment race handling and revocation propagation. Device removal cannot remotely erase an existing copy or prevent collusion by a remaining authorized peer.
-- Exact version-vector encoding, initial enrollment and protected-key distribution, conflict UI, rejoin and backup reconciliation, and behavior during master-password changes.
+- Implement and verify the pairing transcript, certificate validation, race handling and revocation propagation against the LAN protocol specification. Device removal cannot remotely erase an existing copy.
+- Implement and verify change tracking, initial vault transfer, conflict UI, rejoin and backup reconciliation. Master-password changes require a separate protocol.
 - Release signing, update mechanism, supported OS versions and security disclosure process.
 
 ## Review references

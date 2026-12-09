@@ -2,6 +2,9 @@
 
 **Status: internal design review, 4 December 2026.** This is a review of the proposed architecture, not a test of an implementation or an independent audit. Decisions below are the default direction for version 1; exact protocol and format details still need specification, implementation tests and documented security review before recommending real-password use.
 
+The [LAN pairing and sync specification](lan-sync-v1.md) records the v0.3.0
+protocol decisions and required implementation checks.
+
 ## Scope and trust assumptions
 
 An attacker may access copied vault files or backups, join the local network, impersonate a discoverable device, replay or modify traffic, or steal a pairing invitation. A paired device can be lost or compromised. Users can make conflicting edits while offline and restore old backups. An unlocked or compromised endpoint can expose its own plaintext and keys; offline copies cannot be remotely erased. There is no cloud witness for detecting every rollback. Availability against a malicious network or malicious authorized peer is not guaranteed.

@@ -1,6 +1,6 @@
 # Roadmap
 
-This roadmap records agreed product direction, not a release schedule. The existing web application is experimental; the local encrypted Rust core and experimental desktop interface are implemented; mobile and synchronization remain planned. The `baseline-pre-desktop` tag preserves the current web-app baseline. Security and synchronization protocols still require detailed design and review.
+This roadmap records agreed product direction, not a release schedule. The existing web application is experimental; the local encrypted Rust core and experimental macOS and Android apps are implemented; LAN synchronization remains planned. The `baseline-pre-desktop` tag preserves the current web-app baseline. The [LAN pairing and sync specification](lan-sync-v1.md) describes the planned v0.3.0 protocol.
 
 ## Product direction
 
