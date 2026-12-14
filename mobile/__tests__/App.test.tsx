@@ -18,6 +18,8 @@ jest.mock('../specs/NativeVault', () => ({
   pairingStatus: jest.fn().mockResolvedValue('{"stage":"idle"}'),
   cancelPairing: jest.fn(),
   scanPairingInvitation: jest.fn(),
+  downloadFirstVault: jest.fn(),
+  installFirstVault: jest.fn(),
 }));
 
 test('offers creation when the native vault is missing', async () => {
@@ -116,7 +118,9 @@ test('an unfinished scan without a saved pairing offers a new invitation', async
   let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = ReactTestRenderer.create(<PairingScreen back={jest.fn()} />);
+      renderer = ReactTestRenderer.create(
+        <PairingScreen back={jest.fn()} installed={jest.fn()} />,
+      );
     });
     const scan = renderer!.root.findAll(
       node =>
@@ -136,6 +140,75 @@ test('an unfinished scan without a saved pairing offers a new invitation', async
     ).toHaveLength(0);
   } finally {
     await act(async () => renderer?.unmount());
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  }
+});
+
+test('a paired phone downloads automatically before asking for the local password', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest
+    .mocked(vault.pairingStatus)
+    .mockResolvedValueOnce('{"stage":"paired"}')
+    .mockResolvedValueOnce('{"stage":"transferReady"}');
+  jest.mocked(vault.downloadFirstVault).mockResolvedValueOnce('READY');
+  jest.mocked(vault.installFirstVault).mockResolvedValueOnce('INSTALLED');
+  const installed = jest.fn();
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(
+        <PairingScreen back={jest.fn()} installed={installed} />,
+      );
+    });
+    expect(vault.downloadFirstVault).toHaveBeenCalledTimes(1);
+    expect(
+      renderer!.root.findAllByProps({ accessibilityLabel: 'Master password' }),
+    ).toHaveLength(0);
+    await act(async () => jest.advanceTimersByTime(400));
+    const password = renderer!.root.findByProps({
+      accessibilityLabel: 'Master password',
+    });
+    await act(async () => password.props.onChangeText('test-only'));
+    const importButton = renderer!.root.findAll(
+      node =>
+        node.props.accessibilityRole === 'button' &&
+        node.findAllByProps({ children: 'Import vault' }).length > 0,
+    )[0];
+    await act(async () => importButton.props.onPress());
+    expect(vault.installFirstVault).toHaveBeenCalledWith('test-only');
+    expect(installed).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  }
+});
+
+test('a paired phone checks again automatically while the Mac prepares its vault', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest.mocked(vault.downloadFirstVault).mockClear();
+  jest.mocked(vault.downloadFirstVault).mockResolvedValueOnce('READY');
+  jest
+    .mocked(vault.pairingStatus)
+    .mockResolvedValue('{"stage":"transferWaiting"}');
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(
+        <PairingScreen back={jest.fn()} installed={jest.fn()} />,
+      );
+    });
+    expect(vault.downloadFirstVault).not.toHaveBeenCalled();
+    await act(async () => jest.advanceTimersByTime(25_000));
+    expect(vault.downloadFirstVault).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.mocked(vault.pairingStatus).mockResolvedValue('{"stage":"idle"}');
     jest.useRealTimers();
     AppState.currentState = previous;
   }

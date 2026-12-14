@@ -91,6 +91,10 @@ pub struct EncryptedRecord {
 }
 
 impl EncryptedRecord {
+    pub(crate) fn as_row(&self) -> EncryptedRow<'_> {
+        (&self.id, &self.nonce, &self.ciphertext)
+    }
+
     pub fn parse(id: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Self> {
         let id = id.try_into().map_err(|_| Error::InvalidFormat)?;
         let nonce = nonce.try_into().map_err(|_| Error::InvalidFormat)?;
@@ -429,41 +433,49 @@ pub(crate) fn manifest_checked(
     records: &[EncryptedRecord],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    if records.len() > MAX_RECORDS {
+    manifest_rows_checked(vault_id, records.iter().map(EncryptedRecord::as_row), check)
+}
+
+pub(crate) type EncryptedRow<'a> = (&'a [u8; 16], &'a [u8; 24], &'a [u8]);
+
+pub(crate) fn manifest_rows_checked<'a>(
+    vault_id: &[u8; 16],
+    rows: impl ExactSizeIterator<Item = EncryptedRow<'a>>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let count = rows.len();
+    if count > MAX_RECORDS {
         return Err(Error::ResourceLimit);
     }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(28 + 48 * count)
+        .map_err(|_| Error::ResourceLimit)?;
+    output.extend_from_slice(b"VPGMAN02");
+    output.extend_from_slice(vault_id);
+    output.extend_from_slice(&(count as u32).to_be_bytes());
     let mut size = 284usize;
     let mut previous = None;
-    for row in records {
+    for (id, nonce, ciphertext) in rows {
         check()?;
-        validate_ciphertext(row.ciphertext.len())?;
+        validate_ciphertext(ciphertext.len())?;
         size = size
-            .checked_add(92 + row.ciphertext.len())
+            .checked_add(92 + ciphertext.len())
             .ok_or(Error::ResourceLimit)?;
         if size > MAX_BACKUP {
             return Err(Error::ResourceLimit);
         }
-        if previous.is_some_and(|id| id >= row.id) {
+        if previous.is_some_and(|previous| previous >= id) {
             return Err(Error::InvalidFormat);
         }
-        previous = Some(row.id);
-    }
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(28 + 48 * records.len())
-        .map_err(|_| Error::ResourceLimit)?;
-    output.extend_from_slice(b"VPGMAN02");
-    output.extend_from_slice(vault_id);
-    output.extend_from_slice(&(records.len() as u32).to_be_bytes());
-    for row in records {
-        check()?;
         let mut hash = Sha256::new();
-        hash.update(row.id);
-        hash.update(row.nonce);
-        hash.update((row.ciphertext.len() as u32).to_be_bytes());
-        hash.update(&row.ciphertext);
-        output.extend_from_slice(&row.id);
+        hash.update(id);
+        hash.update(nonce);
+        hash.update((ciphertext.len() as u32).to_be_bytes());
+        hash.update(ciphertext);
+        output.extend_from_slice(id);
         output.extend_from_slice(&hash.finalize());
+        previous = Some(id);
     }
     Ok(output)
 }

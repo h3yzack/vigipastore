@@ -32,7 +32,7 @@ impl Clipboard {
     }
 }
 struct Desktop {
-    controller: Controller,
+    controller: Arc<Controller>,
     #[cfg(target_os = "macos")]
     pairing: crate::pairing::Pairing,
     clipboard: Mutex<Option<Clipboard>>,
@@ -192,10 +192,10 @@ pub fn run() {
                 copied: None,
             });
             app.manage(Arc::new(Desktop {
-                controller: Controller::new(directory.join("vault.sqlite")),
+                controller: Arc::new(Controller::new(directory.join("vault.sqlite"))),
                 clipboard: Mutex::new(clipboard),
                 #[cfg(target_os = "macos")]
-                pairing: Default::default(),
+                pairing: crate::pairing::Pairing::new(app.handle().clone()),
             }));
             for event in ["system:lock", "system:suspend", "system:resume"] {
                 let handle = app.handle().clone();

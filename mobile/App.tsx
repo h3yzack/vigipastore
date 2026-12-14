@@ -143,18 +143,48 @@ function VaultScreen() {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
-        <PairingScreen back={() => setPage('records')} />
+        <PairingScreen
+          back={() => {
+            const generation = epoch.current;
+            setPage('records');
+            vault.status().then(
+              result => {
+                if (
+                  AppState.currentState === 'active' &&
+                  generation === epoch.current
+                )
+                  setStatus(result);
+              },
+              () => {
+                if (
+                  AppState.currentState === 'active' &&
+                  generation === epoch.current
+                )
+                  setStatus('UNAVAILABLE');
+              },
+            );
+          }}
+          installed={() => {
+            setStatus('LOCKED');
+            setPage('records');
+          }}
+        />
       </SafeAreaView>
     );
   }
 
-  if (status === 'UNLOCKED' || page === 'restore') {
+  if (
+    status === 'UNLOCKED' ||
+    status === 'UNLOCKED_READ_ONLY' ||
+    page === 'restore'
+  ) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
         {feedback}
         {page === 'records' ? (
           <RecordsScreen
+            readOnly={status === 'UNLOCKED_READ_ONLY'}
             lock={lock}
             openBackup={() => {
               setBackupNotice('');

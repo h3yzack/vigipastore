@@ -24,20 +24,24 @@ pub enum PairingStage {
     Paired,
     Connected,
     Failed,
+    Downloading { received: u64, total: u64 },
+    TransferReady,
+    TransferWaiting,
+    TransferFailed,
 }
 
 #[derive(Default)]
-struct Attempt {
-    generation: u64,
+pub(crate) struct Attempt {
+    pub(crate) generation: u64,
     busy: bool,
     approved: bool,
     socket: Option<TcpStream>,
-    stage: Option<PairingStage>,
+    pub(crate) stage: Option<PairingStage>,
 }
 
 #[derive(Default, uniffi::Object)]
 pub struct MobilePairing {
-    attempt: Mutex<Attempt>,
+    pub(crate) attempt: Mutex<Attempt>,
     wake: Condvar,
 }
 
@@ -170,19 +174,7 @@ impl MobilePairing {
         };
         let result = (|| {
             let mut state = PhoneState::decode(&bytes)?;
-            let mut channel = Channel::connect(
-                state.endpoint,
-                TlsMode::Reconnect,
-                state.keys.tls(),
-                state.group.administrator.tls_spki,
-            )?;
-            self.admit(generation, &channel)?;
-            let current = verify_membership(&mut channel, &state.group, &state.grant, state.tip)?;
-            if state.tip != Some(current.tip()) {
-                state.verified = true;
-                state.tip = Some(current.tip());
-                self.persist(generation, &*storage, state.encode()?)?;
-            }
+            self.authorized_channel(generation, &mut state, &*storage)?;
             Ok::<_, PairingError>(())
         })();
         self.finish(
@@ -200,7 +192,29 @@ impl MobilePairing {
 }
 
 impl MobilePairing {
-    fn begin(&self, generation: u64) -> bool {
+    pub(crate) fn authorized_channel(
+        &self,
+        generation: u64,
+        state: &mut PhoneState,
+        storage: &dyn ProtectedPairingStorage,
+    ) -> Result<Channel, PairingError> {
+        let mut channel = Channel::connect(
+            state.endpoint,
+            TlsMode::Reconnect,
+            state.keys.tls(),
+            state.group.administrator.tls_spki,
+        )?;
+        self.admit(generation, &channel)?;
+        let current = verify_membership(&mut channel, &state.group, &state.grant, state.tip)?;
+        if state.tip != Some(current.tip()) {
+            state.verified = true;
+            state.tip = Some(current.tip());
+            self.persist(generation, storage, state.encode()?)?;
+        }
+        Ok(channel)
+    }
+
+    pub(crate) fn begin(&self, generation: u64) -> bool {
         let mut attempt = self.attempt.lock().unwrap();
         if attempt.busy || attempt.generation != generation {
             return false;
@@ -210,7 +224,7 @@ impl MobilePairing {
         true
     }
 
-    fn admit(&self, generation: u64, channel: &Channel) -> Result<(), PairingError> {
+    pub(crate) fn admit(&self, generation: u64, channel: &Channel) -> Result<(), PairingError> {
         let mut attempt = self.attempt.lock().unwrap();
         if attempt.generation != generation {
             return Err(PairingError::Unauthorized);
@@ -240,7 +254,7 @@ impl MobilePairing {
         Err(PairingError::Unauthorized)
     }
 
-    fn persist(
+    pub(crate) fn persist(
         &self,
         generation: u64,
         storage: &dyn ProtectedPairingStorage,
@@ -256,7 +270,7 @@ impl MobilePairing {
         Ok(())
     }
 
-    fn finish(
+    pub(crate) fn finish(
         &self,
         generation: u64,
         success: bool,

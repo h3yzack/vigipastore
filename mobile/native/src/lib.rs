@@ -4,6 +4,7 @@ use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 mod backup;
 mod pairing;
 mod records;
+mod transfer;
 pub use backup::BackupFailure;
 pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
 use zeroize::Zeroizing;
@@ -58,6 +59,15 @@ impl MobileVault {
             Err(err) if err.kind() == ErrorKind::NotFound => Outcome::Missing,
             Err(_) => Outcome::Unavailable,
         }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap()
+            .vault
+            .as_ref()
+            .is_some_and(Vault::is_read_only)
     }
 
     pub fn lock(&self) {

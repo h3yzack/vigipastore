@@ -1,4 +1,5 @@
 export interface Status {
+  readOnly?: boolean;
   epoch: number;
   locked: boolean;
   exists: boolean;

@@ -1,22 +1,31 @@
+mod bootstrap;
 mod enrollment;
 mod exchange;
 mod invitation;
 mod membership;
+mod seed;
 mod socket;
 mod state;
 mod transcript;
+mod transfer;
 mod transport;
 mod wire;
 
+pub use bootstrap::{
+    bootstrap_hash, bootstrap_with_membership, decode_bootstrap, decode_bootstrap_checked,
+    encode_bootstrap, BootstrapPackage, MAX_BOOTSTRAP_BYTES,
+};
 pub use enrollment::Enrollment;
 pub use exchange::{enroll_on_mac, enroll_on_phone, serve_membership, verify_membership};
 pub use invitation::{Invitation, PairingError, PeerIdentity};
 pub use membership::{envelope_hash, Entry, Grant, Group, Membership, MAX_DEVICES};
+pub use seed::{SeedChain, SeedRow};
 pub use socket::Channel;
 pub use state::{AdministratorState, DeviceKeys, PhoneState};
 pub use transcript::Transcript;
+pub use transfer::{receive_first_transfer, send_first_transfer, send_requested_transfer};
 pub use transport::{TlsIdentity, TlsMode};
-pub use wire::{Message, PairHello, SyncHello};
+pub use wire::{Message, PairHello, SyncHello, TransferOffer};
 
 #[cfg(test)]
 mod tests {
@@ -94,5 +103,88 @@ mod tests {
         assert!(expired
             .consume(phone, now + Duration::from_secs(120))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    #[test]
+    fn seed_history_is_bound_to_the_group_and_chain() {
+        let admin = DeviceKeys::generate().unwrap();
+        let group = Group {
+            id: [1; 16],
+            vault: [2; 16],
+            administrator: admin.peer(),
+        };
+        let first = SeedRow {
+            id: [3; 16],
+            nonce: [4; 24],
+            ciphertext: &[5; 32],
+        };
+        let second = SeedRow {
+            id: [6; 16],
+            nonce: [7; 24],
+            ciphertext: &[8; 32],
+        };
+        let mut signer = SeedChain::new(&group);
+        let a = signer.sign(first, admin.signing()).unwrap();
+        let b = signer.sign(second, admin.signing()).unwrap();
+
+        let mut verifier = SeedChain::new(&group);
+        assert!(verifier.verify(second, &b).is_err());
+        verifier.verify(first, &a).unwrap();
+        assert!(verifier.verify(first, &a).is_err());
+        let mut altered = b.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        assert!(verifier.verify(second, &altered).is_err());
+        verifier.verify(second, &b).unwrap();
+        assert_eq!(verifier.tip(), signer.tip());
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_package_verifies_and_rejects_tampering() {
+        let admin = DeviceKeys::generate().unwrap();
+        let group = Group {
+            id: [1; 16],
+            vault: [2; 16],
+            administrator: admin.peer(),
+        };
+        let header = [3; 96];
+        let wrapped = [4; 48];
+        let membership = Membership::create(
+            group.clone(),
+            envelope_hash(&header, &wrapped),
+            admin.signing(),
+        )
+        .unwrap();
+        let row = SeedRow {
+            id: [5; 16],
+            nonce: [6; 24],
+            ciphertext: &[7; 32],
+        };
+        let entry = SeedChain::new(&group).sign(row, admin.signing()).unwrap();
+        let package = encode_bootstrap(&membership, &header, &wrapped, &[entry]).unwrap();
+        let mut raw = minicbor::Decoder::new(&package);
+        assert_eq!(raw.array().unwrap(), Some(6));
+        for _ in 0..6 {
+            raw.skip().unwrap();
+        }
+        assert_eq!(raw.position(), package.len());
+        let verified = decode_bootstrap(&package, &group).unwrap();
+        assert_eq!(verified.header, header);
+        assert_eq!(verified.rows[0].id, row.id);
+        assert_eq!(verified.rows[0].ciphertext, row.ciphertext);
+        let mut altered = package;
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        assert!(decode_bootstrap(&altered, &group).is_err());
     }
 }

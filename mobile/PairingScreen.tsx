@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AppState,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { VaultShield } from './RecordIcon';
@@ -19,16 +20,39 @@ type Status = {
     | 'pending'
     | 'paired'
     | 'connected'
-    | 'failed';
+    | 'failed'
+    | 'downloading'
+    | 'transferReady'
+    | 'transferWaiting'
+    | 'transferFailed';
   code?: string;
+  received?: number;
+  total?: number;
 };
 
-export default function PairingScreen({ back }: { back: () => void }) {
+export default function PairingScreen({
+  back,
+  installed,
+}: {
+  back: () => void;
+  installed: () => void;
+}) {
   const [status, setStatus] = useState<Status>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [password, setPassword] = useState('');
+  const autoStarted = useRef(false);
+  const active = useRef(true);
   useEffect(() => {
+    active.current = true;
     let mounted = true;
+    const listener = AppState.addEventListener('change', state => {
+      if (state !== 'active') {
+        autoStarted.current = false;
+        setPassword('');
+        setMessage('');
+      }
+    });
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       if (AppState.currentState === 'active') {
@@ -49,6 +73,8 @@ export default function PairingScreen({ back }: { back: () => void }) {
     poll();
     return () => {
       mounted = false;
+      active.current = false;
+      listener.remove();
       clearTimeout(timer);
       vault.cancelPairing();
     };
@@ -74,10 +100,70 @@ export default function PairingScreen({ back }: { back: () => void }) {
     }
   }
 
-  const paired = status?.stage === 'paired' || status?.stage === 'connected';
+  useEffect(() => {
+    const waitingForMac = status?.stage === 'transferWaiting';
+    const paired = status?.stage === 'paired' || status?.stage === 'connected';
+    if (busy || AppState.currentState !== 'active') return;
+    if (!waitingForMac && (!paired || autoStarted.current)) return;
+
+    const download = () => {
+      if (AppState.currentState !== 'active') return;
+      autoStarted.current = true;
+      setBusy(true);
+      setMessage('');
+      vault
+        .downloadFirstVault()
+        .catch(() => {
+          if (active.current && AppState.currentState === 'active')
+            setMessage('Could not start the download. Try again.');
+        })
+        .finally(() => {
+          if (active.current) setBusy(false);
+        });
+    };
+    if (!waitingForMac) {
+      download();
+      return;
+    }
+    // Retry slowly while the Mac is unlocked but waiting for preparation.
+    const timer = setTimeout(download, 25_000);
+    return () => clearTimeout(timer);
+  }, [status?.stage, busy]);
+
+  async function install() {
+    setBusy(true);
+    setMessage('');
+    const operation = vault.installFirstVault(password);
+    setPassword('');
+    try {
+      const result = await operation;
+      if (!active.current || AppState.currentState !== 'active') return;
+      if (result === 'INSTALLED') installed();
+      else if (result === 'WRONG_PASSWORD')
+        setMessage('That master password could not unlock the vault.');
+    } catch {
+      if (active.current && AppState.currentState === 'active')
+        setMessage('Could not import the vault. Try again.');
+    } finally {
+      if (active.current) setBusy(false);
+    }
+  }
+
+  const transferConnecting =
+    status?.stage === 'connecting' && autoStarted.current;
+  const paired =
+    status?.stage === 'paired' ||
+    status?.stage === 'connected' ||
+    transferConnecting;
+  const transferReady = status?.stage === 'transferReady';
+  const downloading = status?.stage === 'downloading';
+  const retry =
+    status?.stage === 'transferWaiting' || status?.stage === 'transferFailed';
   const pending = status?.stage === 'pending';
   const confirming = status?.stage === 'confirm';
-  const working = status?.stage === 'waiting' || status?.stage === 'connecting';
+  const working =
+    status?.stage === 'waiting' ||
+    (status?.stage === 'connecting' && !transferConnecting);
   const scan = status?.stage === 'idle' || status?.stage === 'failed';
 
   return (
@@ -97,7 +183,9 @@ export default function PairingScreen({ back }: { back: () => void }) {
           </Pressable>
           <VaultShield size={48} />
           <Text accessibilityRole="header" style={styles.title}>
-            {paired
+            {transferReady
+              ? 'Import your vault'
+              : paired || downloading || retry
               ? 'Device paired'
               : confirming
               ? 'Confirm pairing'
@@ -139,8 +227,48 @@ export default function PairingScreen({ back }: { back: () => void }) {
           )}
           {paired && (
             <Text style={styles.body}>
-              Your device is paired. Vault transfer is pending.
+              Connecting to download the encrypted vault…
             </Text>
+          )}
+          {downloading && (
+            <Text accessibilityLiveRegion="polite" style={styles.body}>
+              Downloading encrypted vault…{' '}
+              {Math.floor(((status.received ?? 0) / (status.total || 1)) * 100)}
+              %
+            </Text>
+          )}
+          {retry && (
+            <Text accessibilityLiveRegion="polite" style={styles.body}>
+              {status.stage === 'transferWaiting'
+                ? 'Waiting for your paired device to prepare the vault. Keep both apps open. If preparation failed, retry in Settings → Devices on your paired device.'
+                : 'Keep both apps open on the same network and unlock the vault on your paired device.'}
+            </Text>
+          )}
+          {transferReady && (
+            <>
+              <Text style={styles.body}>
+                Enter your existing master password to import the vault on this
+                device.
+              </Text>
+              <TextInput
+                accessibilityLabel="Master password"
+                placeholder="Master password"
+                placeholderTextColor="#687269"
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="off"
+                value={password}
+                onChangeText={setPassword}
+                editable={!busy}
+                style={styles.input}
+              />
+              <Action
+                label="Import vault"
+                disabled={busy || !password}
+                onPress={install}
+              />
+            </>
           )}
           {pending && (
             <Text style={styles.body}>
@@ -158,11 +286,6 @@ export default function PairingScreen({ back }: { back: () => void }) {
               scan a new invitation.
             </Text>
           )}
-          {status?.stage === 'connected' && (
-            <Text accessibilityLiveRegion="polite" style={styles.linkText}>
-              Connected to your paired device.
-            </Text>
-          )}
           {scan && (
             <Action
               label="Scan pairing QR"
@@ -175,7 +298,7 @@ export default function PairingScreen({ back }: { back: () => void }) {
               }
             />
           )}
-          {(paired || pending) && (
+          {pending && (
             <Action
               label="Check connection"
               disabled={busy}
@@ -186,6 +309,31 @@ export default function PairingScreen({ back }: { back: () => void }) {
                 )
               }
             />
+          )}
+          {(retry || (paired && !!message)) && (
+            <Action
+              label="Retry download"
+              disabled={busy}
+              onPress={() =>
+                run(
+                  () => vault.downloadFirstVault(),
+                  'Could not start the download. Try again.',
+                )
+              }
+            />
+          )}
+          {(paired || downloading || transferReady || retry) && (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.link}
+              onPress={() => {
+                setPassword('');
+                vault.cancelFirstTransfer().catch(() => {});
+                back();
+              }}
+            >
+              <Text style={styles.linkText}>Cancel transfer</Text>
+            </Pressable>
           )}
           {(confirming || working || pending) && (
             <Pressable
@@ -276,5 +424,13 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.55 },
   link: { minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start' },
   linkText: { color: '#24562e', fontWeight: '600' },
+  input: {
+    minHeight: 48,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#687269',
+    borderRadius: 7,
+    color: '#17241a',
+  },
   error: { color: '#922a24' },
 });

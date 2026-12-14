@@ -5,12 +5,15 @@ import LocalDateTime from "./LocalDateTime";
 export type PairingAction =
   | { kind: "status" | "cancel" }
   | { kind: "start"; interface: string }
-  | { kind: "approve"; code: string };
+  | { kind: "approve"; code: string }
+  | { kind: "prepare_transfer" | "reveal_recovery_backup" };
 
 export type PairingStatus = {
   devices: { name: string; pairedAt: number | null }[];
   interfaces: string[];
   ready?: boolean;
+  transferReady?: boolean;
+  transferPreparing?: boolean;
   error?: string;
   invitation?:
     | { phase: "qr"; qr: string; seconds: number }
@@ -27,12 +30,16 @@ const errors: Record<string, string> = {
   DeviceLimit: "This vault has reached its paired device limit.",
   SecureStorageUnavailable: "Unlock the macOS Keychain to pair a device.",
   NetworkUnavailable: "Connect both devices to the same local network.",
+  TransferPreparationFailed:
+    "Could not prepare the vault. Your device is still paired. Try again while the vault is unlocked.",
+  RecoveryBackupUnavailable: "Could not open the recovery backup folder.",
 };
 
 export default function DevicesPanel() {
   const [status, setStatus] = useState<PairingStatus>();
   const [network, setNetwork] = useState("");
   const [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -43,12 +50,12 @@ export default function DevicesPanel() {
         const next = await pairingRequest({ kind: "status" });
         if (active) {
           setStatus(next);
-          setError("");
+          setPollError("");
         }
       } catch (failure) {
         if (active) {
           setStatus(undefined);
-          setError(String(failure));
+          setPollError(String(failure));
         }
       }
       if (active) timer = setTimeout(poll, 500);
@@ -65,16 +72,17 @@ export default function DevicesPanel() {
     setBusy(true);
     setError("");
     try {
-      setStatus(await pairingRequest(request));
+      const next = await pairingRequest(request);
+      setStatus(next);
     } catch (failure) {
-      setError(String(failure));
+      if (failure !== "Cancelled") setError(String(failure));
     } finally {
       setBusy(false);
     }
   }
 
   const invitation = status?.invitation;
-  const message = error || status?.error;
+  const message = error || pollError || status?.error;
   const selected = status?.interfaces.includes(network)
     ? network
     : (status?.interfaces[0] ?? "");
@@ -109,6 +117,13 @@ export default function DevicesPanel() {
           <p>Check that this code matches the one on {invitation.phone}.</p>
           <output className="pairing-code">{invitation.code}</output>
           <p>Approve on both devices only if the codes match.</p>
+          {!status?.transferReady && (
+            <p>
+              VigiPastore will save an encrypted recovery backup on this Mac and
+              prepare your vault for transfer. The prepared vault will be
+              read-only for now.
+            </p>
+          )}
           <button
             disabled={busy}
             onClick={() =>
@@ -153,6 +168,45 @@ export default function DevicesPanel() {
           ) : (
             <p>Pair a device on the same local network.</p>
           )}
+          {status.transferPreparing && (
+            <p role="status">
+              Saving and verifying the encrypted recovery backup…
+            </p>
+          )}
+          {status.transferReady && (
+            <>
+              <p>
+                Keep this vault unlocked while your paired device downloads its
+                encrypted copy.
+              </p>
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => void action({ kind: "reveal_recovery_backup" })}
+              >
+                Show recovery backup
+              </button>
+            </>
+          )}
+          {!status.transferPreparing &&
+            !status.transferReady &&
+            status.devices.length > 0 && (
+              <>
+                <p>
+                  Preparing the vault saves an encrypted recovery backup on this
+                  Mac. The prepared vault will be read-only for now.
+                </p>
+                <button
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() => void action({ kind: "prepare_transfer" })}
+                >
+                  {status.error === "TransferPreparationFailed"
+                    ? "Retry preparation"
+                    : "Prepare vault for transfer"}
+                </button>
+              </>
+            )}
           {status.interfaces.length > 1 && (
             <label>
               Local network address
@@ -169,6 +223,7 @@ export default function DevicesPanel() {
           <button
             disabled={
               busy ||
+              status.transferPreparing ||
               status.devices.length >= 4 ||
               (!status.ready && status.interfaces.length === 0)
             }

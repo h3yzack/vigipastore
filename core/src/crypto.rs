@@ -249,7 +249,15 @@ impl UnlockedVault {
         records: &[EncryptedRecord],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Inventory> {
-        let manifest = crate::format::manifest_checked(&self.vault_id, records, check)?;
+        self.authenticate_rows_checked(records.iter().map(EncryptedRecord::as_row), check)
+    }
+
+    pub(crate) fn authenticate_rows_checked<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = crate::format::EncryptedRow<'a>>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Inventory> {
+        let manifest = crate::format::manifest_rows_checked(&self.vault_id, rows, check)?;
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
             .map_err(|_| Error::InvalidFormat)?;
         mac.update(&manifest);
@@ -257,6 +265,31 @@ impl UnlockedVault {
             manifest,
             tag: mac.finalize().into_bytes().into(),
         })
+    }
+
+    fn bootstrap_mac(&self, inventory: &Inventory, digest: &[u8; 32]) -> Hmac<Sha256> {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
+            .expect("fixed length HMAC key");
+        mac.update(b"VigiPastore bootstrap storage authentication v1");
+        mac.update(inventory.tag());
+        mac.update(digest);
+        mac
+    }
+
+    pub(crate) fn seal_bootstrap(&self, inventory: &Inventory, digest: &[u8; 32]) -> [u8; 32] {
+        self.bootstrap_mac(inventory, digest)
+            .finalize()
+            .into_bytes()
+            .into()
+    }
+
+    pub(crate) fn verify_bootstrap(&self, snapshot: &crate::storage::Snapshot) -> Result<()> {
+        if let Some((digest, tag)) = &snapshot.bootstrap {
+            self.bootstrap_mac(&snapshot.inventory, digest)
+                .verify_slice(tag)
+                .map_err(|_| Error::IntegrityFailed)?;
+        }
+        Ok(())
     }
 
     /// Verify the inventory and every record before returning any plaintext.
@@ -275,6 +308,38 @@ impl UnlockedVault {
         records: &[EncryptedRecord],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<Record>> {
+        self.verify_inventory(inventory, records, check)?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(records.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        for row in records {
+            check()?;
+            output.push(self.open_row(row.as_row())?);
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn verify_records_checked(
+        &self,
+        inventory: &Inventory,
+        records: &[EncryptedRecord],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.verify_inventory(inventory, records, check)?;
+        for row in records {
+            check()?;
+            self.open_row(row.as_row())?;
+        }
+        Ok(())
+    }
+
+    fn verify_inventory(
+        &self,
+        inventory: &Inventory,
+        records: &[EncryptedRecord],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         check()?;
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
             .map_err(|_| Error::InvalidFormat)?;
@@ -284,30 +349,29 @@ impl UnlockedVault {
         if crate::format::manifest_checked(&self.vault_id, records, check)? != inventory.manifest {
             return Err(Error::IntegrityFailed);
         }
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(records.len())
+        Ok(())
+    }
+
+    pub(crate) fn open_row(
+        &self,
+        (id, nonce, ciphertext): crate::format::EncryptedRow<'_>,
+    ) -> Result<Record> {
+        validate_ciphertext(ciphertext.len())?;
+        let mut plaintext = Zeroizing::new(Vec::new());
+        plaintext
+            .try_reserve_exact(ciphertext.len())
             .map_err(|_| Error::ResourceLimit)?;
-        for row in records {
-            check()?;
-            validate_ciphertext(row.ciphertext.len())?;
-            let mut plaintext = Zeroizing::new(Vec::new());
-            plaintext
-                .try_reserve_exact(row.ciphertext.len())
-                .map_err(|_| Error::ResourceLimit)?;
-            plaintext.extend_from_slice(&row.ciphertext);
-            let cipher = XChaCha20Poly1305::new_from_slice(self.record_key.as_ref())
-                .map_err(|_| Error::InvalidFormat)?;
-            cipher
-                .decrypt_in_place(
-                    XNonce::from_slice(&row.nonce),
-                    &self.record_aad(&row.id),
-                    &mut *plaintext,
-                )
-                .map_err(|_| Error::IntegrityFailed)?;
-            output.push(Record::parse(&plaintext)?);
-        }
-        Ok(output)
+        plaintext.extend_from_slice(ciphertext);
+        let cipher = XChaCha20Poly1305::new_from_slice(self.record_key.as_ref())
+            .map_err(|_| Error::InvalidFormat)?;
+        cipher
+            .decrypt_in_place(
+                XNonce::from_slice(nonce),
+                &self.record_aad(id),
+                &mut *plaintext,
+            )
+            .map_err(|_| Error::IntegrityFailed)?;
+        Record::parse(&plaintext)
     }
 
     fn record_aad(&self, id: &[u8; 16]) -> [u8; 42] {

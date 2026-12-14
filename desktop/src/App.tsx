@@ -6,7 +6,7 @@ import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
 import Unlock from "./UnlockForm";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { request, onLocked, activity } from "./api";
+import { request, onLocked, onVaultPrepared, activity } from "./api";
 import type { Operation, Status, Summary, VaultRecord } from "./types";
 import RecordForm, { emptyRecord } from "./RecordForm";
 const messages: Record<string, string> = {
@@ -93,22 +93,37 @@ export default function App() {
   };
   useEffect(() => {
     let mounted = true;
-    let stop: (() => void) | undefined;
-    void onLocked(() => {
-      if (mounted) {
-        reset();
-        void refreshStatus().catch(() => {});
-      }
-    }).then((unlisten) => {
-      if (mounted) stop = unlisten;
-      else unlisten();
-    });
+    const cleanup: (() => void)[] = [];
+    const subscribe = (listener: Promise<() => void>) =>
+      void listener
+        .then((unlisten) => {
+          if (mounted) cleanup.push(unlisten);
+          else unlisten();
+        })
+        .catch(() => {});
+    subscribe(
+      onLocked(() => {
+        if (mounted) {
+          reset();
+          void refreshStatus().catch(() => {});
+        }
+      }),
+    );
+    subscribe(
+      onVaultPrepared(() => {
+        if (mounted) {
+          setEditing(false);
+          setDeleting(false);
+          void refreshStatus().catch(report);
+        }
+      }),
+    );
     void refreshStatus().catch((e) => {
       if (mounted) report(e);
     });
     return () => {
       mounted = false;
-      stop?.();
+      for (const unlisten of cleanup) unlisten();
     };
   }, [refreshStatus, report, reset]);
   useEffect(() => {
@@ -253,18 +268,23 @@ export default function App() {
             <section className="record-list">
               <header>
                 <h1>All records</h1>
-                <button
-                  className="primary"
-                  disabled={busy}
-                  onClick={() => {
-                    selection.current = "";
-                    setSelected(null);
-                    setEditing(true);
-                  }}
-                >
-                  + New record
-                </button>
+                {!status.readOnly && (
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => {
+                      selection.current = "";
+                      setSelected(null);
+                      setEditing(true);
+                    }}
+                  >
+                    + New record
+                  </button>
+                )}
               </header>
+              {status.readOnly && (
+                <p className="muted">This prepared vault is read-only.</p>
+              )}
               <label className="search">
                 <span className="sr-only">Search records</span>
                 <input
@@ -298,7 +318,9 @@ export default function App() {
                   <p className="empty">
                     {query
                       ? "No matching records."
-                      : "Your vault is empty. Add your first record."}
+                      : status.readOnly
+                        ? "Your vault is empty."
+                        : "Your vault is empty. Add your first record."}
                   </p>
                 )}
               </div>
@@ -338,18 +360,23 @@ export default function App() {
                         <p className="muted">Login record</p>
                       </div>
                     </div>
-                    <div className="actions">
-                      <button disabled={busy} onClick={() => setEditing(true)}>
-                        Edit
-                      </button>
-                      <button
-                        className="danger"
-                        disabled={busy}
-                        onClick={() => setDeleting(true)}
-                      >
-                        Delete
-                      </button>
-                    </div>
+                    {!status.readOnly && (
+                      <div className="actions">
+                        <button
+                          disabled={busy}
+                          onClick={() => setEditing(true)}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          className="danger"
+                          disabled={busy}
+                          onClick={() => setDeleting(true)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    )}
                   </header>
                   <Details
                     key={selected.id}
@@ -388,6 +415,7 @@ export default function App() {
           />
         ) : page === "backup" ? (
           <Backup
+            readOnly={status.readOnly}
             key={revision.current}
             unlocked={!status.locked}
             exists={status.exists}
