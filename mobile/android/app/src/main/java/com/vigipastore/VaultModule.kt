@@ -1,5 +1,7 @@
 package com.vigipastore
 
+import android.os.Build
+
 import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.WindowFocusChangeListener
 import com.facebook.react.bridge.Promise
@@ -12,6 +14,8 @@ import org.json.JSONObject
 import uniffi.vigipastore_mobile.BackupFailure
 import uniffi.vigipastore_mobile.RecordInput
 import uniffi.vigipastore_mobile.RecordFailure
+import uniffi.vigipastore_mobile.MobilePairing
+import uniffi.vigipastore_mobile.PairingStage
 import uniffi.vigipastore_mobile.MobileVault
 import uniffi.vigipastore_mobile.Outcome
 
@@ -19,6 +23,16 @@ class VaultModule(context: ReactApplicationContext) :
     NativeVaultSpec(context), LifecycleEventListener, WindowFocusChangeListener {
     private val clipboard = VaultClipboard(context)
     private val vault = MobileVault(context.noBackupFilesDir.absolutePath)
+    private val pairing = MobilePairing()
+    private val pairingStorage = PairingStorage(context)
+    private val pairingWorker = Executors.newSingleThreadExecutor()
+    private var pairingBusy = false
+    private var deferredScan: Pair<String, Promise>? = null
+    private val scanner = PairingScan { qr, promise ->
+        synchronized(lifecycle) {
+            if (foreground) startPairingScan(qr, promise) else deferredScan = qr to promise
+        }
+    }
     private val worker = Executors.newSingleThreadExecutor()
     private val documents = BackupDocuments(context, worker)
     private val lifecycle = Any()
@@ -31,6 +45,7 @@ class VaultModule(context: ReactApplicationContext) :
     init {
         UiThreadUtil.runOnUiThread {
             context.addActivityEventListener(documents)
+            context.addActivityEventListener(scanner)
             context.addLifecycleEventListener(this)
             context.addWindowFocusChangeListener(this)
             onHostResume()
@@ -52,6 +67,110 @@ class VaultModule(context: ReactApplicationContext) :
 
     override fun unlock(password: String, promise: Promise) =
         submit(promise) { vault.unlock(password) }
+
+    private fun startPairingScan(qr: String, promise: Promise) = pairingTask(promise) { generation ->
+        check(!hasSavedPairing())
+        if (pairing.pair(generation, qr, Build.MODEL.orEmpty(), pairingStorage)) "PAIRED" else "INCOMPLETE"
+    }
+
+    override fun scanPairingInvitation(promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            synchronized(lifecycle) {
+                val activity = reactApplicationContext.getCurrentActivity()
+                if (!canPair() || pairingBusy || activity == null) {
+                    promise.reject("PAIRING_UNAVAILABLE", "Pairing is unavailable.")
+                } else {
+                    scanner.launch(activity, promise)
+                }
+            }
+        }
+    }
+
+    override fun pairingStatus(promise: Promise) {
+        synchronized(lifecycle) {
+            if (!canPair()) {
+                promise.reject("PAIRING_UNAVAILABLE", "Pairing is unavailable.")
+                return
+            }
+            worker.execute {
+                try {
+                    val running = pairing.stage(null)
+                    val stage = if (running == PairingStage.Idle || running == PairingStage.Failed) {
+                        withPairingState { bytes ->
+                            if (bytes == null) running else pairing.stage(bytes)
+                        }
+                    } else running
+                    val status = when (stage) {
+                        PairingStage.Idle -> "idle"
+                        PairingStage.Connecting -> "connecting"
+                        is PairingStage.Confirm -> "confirm"
+                        PairingStage.AwaitingMac -> "waiting"
+                        PairingStage.Pending -> "pending"
+                        PairingStage.Paired -> "paired"
+                        PairingStage.Connected -> "connected"
+                        PairingStage.Failed -> "failed"
+                    }
+                    val response = JSONObject().put("stage", status)
+                    if (stage is PairingStage.Confirm) response.put("code", stage.code)
+                    promise.resolve(response.toString())
+                } catch (_: Exception) {
+                    promise.reject("SECURE_STORAGE_UNAVAILABLE", "Pairing state is unavailable.")
+                }
+            }
+        }
+    }
+
+    override fun approvePairing(code: String, promise: Promise) {
+        synchronized(lifecycle) { promise.resolve(canPair() && pairing.approve(code)) }
+    }
+
+    override fun checkPairingConnection(promise: Promise) = pairingTask(promise) { generation ->
+        withPairingState { bytes -> bytes != null && pairing.reconnect(generation, bytes, pairingStorage) }
+    }
+
+    override fun cancelPairing() {
+        synchronized(lifecycle) { pairing.cancel() }
+    }
+
+    override fun discardPendingPairing(promise: Promise) = pairingTask(promise) {
+        pairing.cancel()
+        pairingStorage.clearPending(pairing::isVerified)
+    }
+
+    private fun canPair() = foreground && !pending && vault.status() == Outcome.MISSING
+
+    private fun hasSavedPairing() = withPairingState { it != null }
+
+    private fun <T> withPairingState(action: (ByteArray?) -> T): T {
+        val data = pairingStorage.read()
+        try { return action(data) } finally { data?.fill(0) }
+    }
+
+    private fun pairingTask(promise: Promise, action: (ULong) -> Any) {
+        synchronized(lifecycle) {
+            if (!canPair() || pairingBusy) {
+                promise.reject("PAIRING_UNAVAILABLE", "Pairing is unavailable.")
+                return
+            }
+            pairingBusy = true
+            val admitted = epoch
+            val generation = pairing.generation()
+            pairingWorker.execute {
+                val result = runCatching {
+                    check(synchronized(lifecycle) { canPair() && admitted == epoch })
+                    action(generation)
+                }
+                synchronized(lifecycle) {
+                    pairingBusy = false
+                    if (!canPair() || admitted != epoch) {
+                        promise.resolve(null)
+                    } else {
+                        result.fold({ promise.resolve(it) }, { promise.reject("PAIRING_UNAVAILABLE", "Pairing is unavailable.") })
+                    }
+                }
+            }
+        }
+    }
 
     override fun exportBackup(promise: Promise) {
         synchronized(lifecycle) {
@@ -289,6 +408,7 @@ class VaultModule(context: ReactApplicationContext) :
     override fun lock(promise: Promise) {
         synchronized(lifecycle) {
             epoch++
+            pairing.cancel()
             vault.lock()
             UiThreadUtil.runOnUiThread { clipboard.clear() }
             promise.resolve(vault.status().name)
@@ -298,6 +418,11 @@ class VaultModule(context: ReactApplicationContext) :
     override fun onHostResume() {
         synchronized(lifecycle) {
             foreground = reactApplicationContext.lifecycleState == LifecycleState.RESUMED
+            if (foreground) {
+                val scan = deferredScan
+                deferredScan = null
+                scan?.let { startPairingScan(it.first, it.second) }
+            }
         }
     }
 
@@ -305,6 +430,7 @@ class VaultModule(context: ReactApplicationContext) :
         val input = synchronized(lifecycle) {
             foreground = false
             epoch++
+            pairing.cancel()
             vault.lock()
             UiThreadUtil.runOnUiThread { clipboard.clear() }
             restoreInput
@@ -316,17 +442,27 @@ class VaultModule(context: ReactApplicationContext) :
         if (hasFocus) clipboard.onWindowFocus()
     }
 
-    override fun onHostDestroy() = onHostPause()
+    override fun onHostDestroy() {
+        onHostPause()
+        synchronized(lifecycle) {
+            deferredScan?.second?.resolve("CANCELLED")
+            deferredScan = null
+        }
+        scanner.dispose()
+    }
 
     override fun invalidate() {
-        onHostPause()
+        onHostDestroy()
         UiThreadUtil.runOnUiThread {
             reactApplicationContext.removeActivityEventListener(documents)
+            reactApplicationContext.removeActivityEventListener(scanner)
+            scanner.dispose()
             documents.dispose()
         }
         reactApplicationContext.removeLifecycleEventListener(this)
         reactApplicationContext.removeWindowFocusChangeListener(this)
         worker.shutdown()
+        pairingWorker.shutdown()
         super.invalidate()
     }
 

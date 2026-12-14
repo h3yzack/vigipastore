@@ -271,6 +271,21 @@ impl Controller {
             }
         }
     }
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn pairing_descriptor(&self, epoch: u64) -> Result<([u8; 16], [u8; 32])> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        let vault = data.vault.as_ref().ok_or("Locked")?;
+        let envelope = vault.authenticated_envelope().map_err(error)?;
+        let header = envelope.header();
+        Ok((
+            header.vault_id(),
+            vigipastore_pairing::envelope_hash(header.as_bytes(), envelope.wrapped_key()),
+        ))
+    }
+
     pub(crate) fn status(&self) -> Value {
         json!({"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
     }

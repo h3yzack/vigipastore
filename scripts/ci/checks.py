@@ -24,7 +24,7 @@ def select(paths):
             affected.update(COMPONENTS)
         elif path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci/', '.cargo/')) or path in ('.gitattributes', '.gitignore', 'Cargo.toml', 'Cargo.lock') or path.startswith('rust-toolchain'):
             affected.update(COMPONENTS)
-        elif path.startswith('core/'):
+        elif path.startswith(('core/', 'pairing/')):
             affected.update(('core', 'desktop'))
             if path == 'core/creation-profile.json':
                 affected.add('tooling')

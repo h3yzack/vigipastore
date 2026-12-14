@@ -17,6 +17,7 @@ class SelectionTests(unittest.TestCase):
             ('desktop/src/RecoveryPanel.tsx', (False, True, False)),
             ('desktop/index.html', (False, True, False)),
             ('core/src/vault.rs', (True, True, False)),
+            ('pairing/src/transport.rs', (True, True, False)),
             ('core/creation-profile.json', (True, True, True)),
             ('Cargo.lock', (True, True, True)),
             ('desktop/src-tauri/src/controller.rs', (True, True, False)),

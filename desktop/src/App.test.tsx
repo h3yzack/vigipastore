@@ -2,9 +2,10 @@ import { render, screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi, test, expect } from "vitest";
 import App from "./App";
-import { request, onLocked } from "./api";
+import { request, onLocked, pairingRequest } from "./api";
 vi.mock("./api", () => ({
   request: vi.fn(),
+  pairingRequest: vi.fn(),
   onLocked: vi.fn(() => Promise.resolve(() => {})),
 }));
 const call = vi.mocked(request);
@@ -27,6 +28,9 @@ test.each([
     render(<App />);
     await screen.findByRole("button", { name: action });
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Devices" }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/This cannot reset a forgotten password/),
     ).not.toBeInTheDocument();
@@ -454,4 +458,52 @@ test("unsupported development files produce a clear format message", async () =>
   expect(await screen.findByRole("alert")).toHaveTextContent(
     /unsupported format/i,
   );
+});
+
+test("unlocked Settings contains Devices alongside General", async () => {
+  call.mockImplementation(async (operation) => {
+    if (operation.kind === "status") return { ...status, locked: false };
+    if (operation.kind === "list") return [];
+    return null;
+  });
+  vi.mocked(pairingRequest).mockResolvedValue({
+    devices: [],
+    interfaces: ["192.168.1.15"],
+  });
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  expect(screen.getByRole("button", { name: "General" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Devices" }));
+  expect(
+    await screen.findByRole("button", { name: "Pair a Device" }),
+  ).toBeEnabled();
+});
+
+test("Devices shows the paired model, local pairing time, and missing legacy date", async () => {
+  call.mockImplementation(async (operation) =>
+    operation.kind === "status" ? { ...status, locked: false } : [],
+  );
+  vi.mocked(pairingRequest).mockResolvedValue({
+    devices: [
+      { name: "Example Phone", pairedAt: Date.parse("2026-12-14T03:00:00Z") },
+      { name: "Android phone", pairedAt: null },
+    ],
+    interfaces: [],
+    ready: true,
+  });
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Devices" }));
+  expect(await screen.findByText("Example Phone")).toBeVisible();
+  expect(
+    screen.getByText((_, element) => element?.tagName === "TIME"),
+  ).toHaveAttribute("datetime", "2026-12-14T03:00:00.000Z");
+  expect(screen.getByText("Pairing date unavailable")).toBeVisible();
 });

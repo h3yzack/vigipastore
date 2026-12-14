@@ -274,3 +274,20 @@ The current vault and backup format is version 2. Earlier development files are
 unsupported and require a fresh vault; the app does not migrate or overwrite
 them. Unsupported files produce a format message. Editable IPC inputs reject
 creation/modification timestamps.
+
+## Pair a Device
+
+Unlock the macOS vault and open **Settings → Devices**. Choose **Pair a
+Device** and keep the Mac window in the foreground. On Android, open **Pair with
+a Device** on the first-run screen and scan the displayed QR code within two
+minutes. Compare the eight-digit code and confirm on both devices. You can
+cancel an invitation at any time before a pairing is saved. Locking the Mac or
+leaving its window also ends the invitation.
+
+Devices shows each saved phone’s reported model and when it paired, in the Mac’s
+local time zone. Earlier pairings can show **Android phone** and **Pairing date
+unavailable**. The feature uses a private IPv4 address on the
+Mac's active local network, with no hosted service. Keep both devices on that
+network for **Check connection** on Android. An existing pairing can reconnect
+after restarting the apps while the saved Mac address remains reachable. The
+first vault transfer is a separate step.

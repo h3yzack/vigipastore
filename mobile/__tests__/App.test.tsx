@@ -2,6 +2,7 @@ import React from 'react';
 import { AppState } from 'react-native';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import App from '../App';
+import PairingScreen from '../PairingScreen';
 import vault from '../specs/NativeVault';
 
 jest.mock('react-native-safe-area-context', () => {
@@ -14,6 +15,9 @@ jest.mock('../specs/NativeVault', () => ({
   chooseBackup: jest.fn(),
   restoreBackup: jest.fn(),
   clearBackupSelection: jest.fn(),
+  pairingStatus: jest.fn().mockResolvedValue('{"stage":"idle"}'),
+  cancelPairing: jest.fn(),
+  scanPairingInvitation: jest.fn(),
 }));
 
 test('offers creation when the native vault is missing', async () => {
@@ -71,6 +75,68 @@ test('first-run backup restore shows the selected file and returns to unlock', a
     ).toBeGreaterThan(0);
   } finally {
     await act(async () => renderer?.unmount());
+    AppState.currentState = previous;
+  }
+});
+
+test('first-run pairing opens the Android invitation screen without a vault', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    const pair = renderer!.root.findAll(
+      node =>
+        node.props.accessibilityRole === 'button' &&
+        node.findAllByProps({ children: 'Pair with a Device' }).length > 0,
+    )[0];
+    expect(pair).toBeDefined();
+    await act(async () => pair.props.onPress());
+    expect(vault.pairingStatus).toHaveBeenCalled();
+    expect(
+      renderer!.root.findAllByProps({ children: 'Scan pairing QR' }).length,
+    ).toBeGreaterThan(0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    AppState.currentState = previous;
+  }
+});
+
+test('an unfinished scan without a saved pairing offers a new invitation', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest
+    .mocked(vault.pairingStatus)
+    .mockResolvedValueOnce('{"stage":"idle"}')
+    .mockResolvedValueOnce('{"stage":"failed"}');
+  jest.mocked(vault.scanPairingInvitation).mockResolvedValueOnce('INCOMPLETE');
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<PairingScreen back={jest.fn()} />);
+    });
+    const scan = renderer!.root.findAll(
+      node =>
+        node.props.accessibilityRole === 'button' &&
+        node.findAllByProps({ children: 'Scan pairing QR' }).length > 0,
+    )[0];
+    await act(async () => scan.props.onPress());
+    await act(async () => jest.advanceTimersByTime(400));
+    expect(
+      renderer!.root.findAllByProps({
+        children:
+          'Pairing could not be completed. Keep the other device unlocked and scan a new invitation.',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      renderer!.root.findAllByProps({ children: 'Check connection' }),
+    ).toHaveLength(0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.useRealTimers();
     AppState.currentState = previous;
   }
 });

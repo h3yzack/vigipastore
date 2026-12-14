@@ -104,6 +104,11 @@ impl Vault {
         Ok(())
     }
 
+    /// The authenticated encrypted envelope is available only while unlocked.
+    pub fn authenticated_envelope(&self) -> Result<&LockedVault> {
+        self.envelope.as_ref().ok_or(Error::Locked)
+    }
+
     pub fn lock(&mut self) {
         self.session = None;
         self.envelope = None;

@@ -103,6 +103,8 @@ android {
 }
 
 dependencies {
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.4")
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
 
@@ -130,7 +132,7 @@ abstract class BuildVaultNative extends DefaultTask {
 
 def vaultOutputs = layout.buildDirectory.dir("generated/vault")
 def buildVaultNative = tasks.register("buildVaultNative", BuildVaultNative) {
-    rustSources.from(fileTree("../../native") { exclude "target/**" }, fileTree("../../../core"))
+    rustSources.from(fileTree("../../native") { exclude "target/**" }, fileTree("../../../core"), fileTree("../../../pairing"))
     buildScript.set(layout.projectDirectory.file("../../build-native.sh"))
     kotlinSources.set(vaultOutputs.map { it.dir("kotlin") })
     nativeLibraries.set(vaultOutputs.map { it.dir("jniLibs") })

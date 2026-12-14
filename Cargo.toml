@@ -1,5 +1,5 @@
 [workspace]
-members = ["core"]
+members = ["core", "pairing"]
 exclude = ["docs/vectors/rust-check"]
 resolver = "2"
 

@@ -11,6 +11,7 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import vault from './specs/NativeVault';
 import RecordsScreen from './RecordsScreen';
+import PairingScreen from './PairingScreen';
 import BackupScreen, { backupError } from './BackupScreen';
 import { VaultShield } from './RecordIcon';
 
@@ -30,7 +31,9 @@ function VaultScreen() {
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [message, setMessage] = useState('');
-  const [page, setPage] = useState<'records' | 'backup' | 'restore'>('records');
+  const [page, setPage] = useState<
+    'records' | 'backup' | 'restore' | 'pairing'
+  >('records');
   const [exporting, setExporting] = useState(false);
   const [backupNotice, setBackupNotice] = useState('');
   const creating = status === 'MISSING';
@@ -64,7 +67,9 @@ function VaultScreen() {
         setConfirmation('');
         setMessage('');
         setStatus('LOADING');
-        setPage(current => (current === 'restore' ? current : 'records'));
+        setPage(current =>
+          current === 'restore' || current === 'pairing' ? current : 'records',
+        );
       }
     });
     return () => {
@@ -133,6 +138,15 @@ function VaultScreen() {
       {backupNotice}
     </Text>
   );
+
+  if (page === 'pairing' && (creating || status === 'LOADING')) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        {banner}
+        <PairingScreen back={() => setPage('records')} />
+      </SafeAreaView>
+    );
+  }
 
   if (status === 'UNLOCKED' || page === 'restore') {
     return (
@@ -257,22 +271,37 @@ function VaultScreen() {
                 </Text>
               </Pressable>
               {creating && (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
-                  style={styles.restoreLink}
-                  onPress={() => {
-                    setPassword('');
-                    setConfirmation('');
-                    setMessage('');
-                    setBackupNotice('');
-                    setPage('restore');
-                  }}
-                >
-                  <Text style={styles.restoreLabel}>
-                    Restore vault from backup
-                  </Text>
-                </Pressable>
+                <View style={styles.setupActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy}
+                    style={[styles.setupLink, styles.firstSetupLink]}
+                    onPress={() => {
+                      setPassword('');
+                      setConfirmation('');
+                      setMessage('');
+                      setPage('pairing');
+                    }}
+                  >
+                    <Text style={styles.restoreLabel}>Pair with a Device</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy}
+                    style={[styles.setupLink, styles.lastSetupLink]}
+                    onPress={() => {
+                      setPassword('');
+                      setConfirmation('');
+                      setMessage('');
+                      setBackupNotice('');
+                      setPage('restore');
+                    }}
+                  >
+                    <Text style={styles.restoreLabel}>
+                      Restore vault from backup
+                    </Text>
+                  </Pressable>
+                </View>
               )}
             </>
           ) : (
@@ -346,6 +375,9 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.55 },
   error: { color: '#922a24' },
   backupNotice: { padding: 12, color: '#24562e', backgroundColor: '#e8eee4' },
-  restoreLink: { minHeight: 44, justifyContent: 'center' },
+  setupActions: { marginTop: -8 },
+  setupLink: { minHeight: 44, paddingVertical: 4 },
+  firstSetupLink: { justifyContent: 'flex-end' },
+  lastSetupLink: { justifyContent: 'flex-start' },
   restoreLabel: { color: '#24562e', fontWeight: '600' },
 });
