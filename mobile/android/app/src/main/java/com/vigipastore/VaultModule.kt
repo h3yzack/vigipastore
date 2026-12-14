@@ -22,7 +22,8 @@ import uniffi.vigipastore_mobile.Outcome
 class VaultModule(context: ReactApplicationContext) :
     NativeVaultSpec(context), LifecycleEventListener, WindowFocusChangeListener {
     private val clipboard = VaultClipboard(context)
-    private val vault = MobileVault(context.noBackupFilesDir.absolutePath)
+    private val vaultDirectory = context.noBackupFilesDir.absolutePath
+    private val vault = MobileVault(vaultDirectory)
     private val pairing = MobilePairing()
     private val pairingStorage = PairingStorage(context)
     private val pairingWorker = Executors.newSingleThreadExecutor()
@@ -43,6 +44,7 @@ class VaultModule(context: ReactApplicationContext) :
     private var restoreInput: BackupDocuments.Import? = null
 
     init {
+        pairingWorker.execute { pairing.cleanInterruptedFirstTransfer(vaultDirectory) }
         UiThreadUtil.runOnUiThread {
             context.addActivityEventListener(documents)
             context.addActivityEventListener(scanner)
@@ -57,7 +59,11 @@ class VaultModule(context: ReactApplicationContext) :
     override fun status(promise: Promise) {
         UiThreadUtil.runOnUiThread {
             synchronized(lifecycle) {
-                promise.resolve(if (foreground) vault.status().name else "LOCKED")
+                promise.resolve(when {
+                    !foreground -> "LOCKED"
+                    vault.isReadOnly() -> "UNLOCKED_READ_ONLY"
+                    else -> vault.status().name
+                })
             }
         }
     }
@@ -109,9 +115,17 @@ class VaultModule(context: ReactApplicationContext) :
                         PairingStage.Paired -> "paired"
                         PairingStage.Connected -> "connected"
                         PairingStage.Failed -> "failed"
+                        is PairingStage.Downloading -> "downloading"
+                        PairingStage.TransferReady -> "transferReady"
+                        PairingStage.TransferWaiting -> "transferWaiting"
+                        PairingStage.TransferFailed -> "transferFailed"
                     }
                     val response = JSONObject().put("stage", status)
                     if (stage is PairingStage.Confirm) response.put("code", stage.code)
+                    if (stage is PairingStage.Downloading) {
+                        response.put("received", stage.received.toLong())
+                        response.put("total", stage.total.toLong())
+                    }
                     promise.resolve(response.toString())
                 } catch (_: Exception) {
                     promise.reject("SECURE_STORAGE_UNAVAILABLE", "Pairing state is unavailable.")
@@ -126,6 +140,32 @@ class VaultModule(context: ReactApplicationContext) :
 
     override fun checkPairingConnection(promise: Promise) = pairingTask(promise) { generation ->
         withPairingState { bytes -> bytes != null && pairing.reconnect(generation, bytes, pairingStorage) }
+    }
+
+    override fun downloadFirstVault(promise: Promise) = pairingTask(promise) { generation ->
+        withPairingState { bytes ->
+            checkNotNull(bytes)
+            pairing.downloadFirstVault(generation, vaultDirectory, bytes, pairingStorage).name
+        }
+    }
+
+    override fun installFirstVault(password: String, promise: Promise) = pairingTask(promise) { generation ->
+        withPairingState { bytes ->
+            checkNotNull(bytes)
+            pairing.installFirstVault(generation, vault, bytes, password, pairingStorage).name
+        }
+    }
+
+    override fun cancelFirstTransfer(promise: Promise) {
+        synchronized(lifecycle) {
+            pairing.cancel()
+            epoch++
+            vault.lock()
+            pairingWorker.execute {
+                pairing.discardFirstTransfer(vaultDirectory)
+                promise.resolve(true)
+            }
+        }
     }
 
     override fun cancelPairing() {
@@ -162,7 +202,7 @@ class VaultModule(context: ReactApplicationContext) :
                 }
                 synchronized(lifecycle) {
                     pairingBusy = false
-                    if (!canPair() || admitted != epoch) {
+                    if (!foreground || admitted != epoch) {
                         promise.resolve(null)
                     } else {
                         result.fold({ promise.resolve(it) }, { promise.reject("PAIRING_UNAVAILABLE", "Pairing is unavailable.") })
@@ -174,7 +214,7 @@ class VaultModule(context: ReactApplicationContext) :
 
     override fun exportBackup(promise: Promise) {
         synchronized(lifecycle) {
-            if (!foreground || pending || recordRequests > 0) {
+            if (!foreground || pending || pairingBusy || recordRequests > 0) {
                 promise.reject(if (foreground) "BUSY" else "LOCKED", "Vault unavailable.")
                 return
             }
@@ -378,7 +418,7 @@ class VaultModule(context: ReactApplicationContext) :
     // races the native call, the worker discards the session before replying.
     private fun submit(promise: Promise, action: () -> Outcome) {
         synchronized(lifecycle) {
-            if (!foreground || pending || recordRequests > 0) {
+            if (!foreground || pending || pairingBusy || recordRequests > 0) {
                 promise.resolve(if (foreground) "BUSY" else "INTERRUPTED")
                 return
             }

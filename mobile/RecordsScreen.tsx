@@ -329,9 +329,11 @@ function readableError(error: unknown) {
 export default function RecordsScreen({
   lock,
   openBackup,
+  readOnly = false,
 }: {
   lock: () => void;
   openBackup?: () => void;
+  readOnly?: boolean;
 }) {
   const [rows, setRows] = useState<Summary[]>([]);
   const [query, setQuery] = useState('');
@@ -503,7 +505,7 @@ export default function RecordsScreen({
               : 'New record'
             : selected?.title ?? 'VigiPastore'}
         </Text>
-        {!!selected && !editing && (
+        {!!selected && !editing && !readOnly && (
           <>
             <Action
               label="Edit"
@@ -568,6 +570,9 @@ export default function RecordsScreen({
             )}
           </View>
         </View>
+      )}
+      {onList && readOnly && (
+        <Text style={styles.notice}>This paired vault is read-only.</Text>
       )}
       {!!error && (
         <Text accessibilityLiveRegion="polite" style={styles.error}>
@@ -689,18 +694,20 @@ export default function RecordsScreen({
               </Pressable>
             )}
           />
-          <View style={styles.footer}>
-            <Action
-              label="New record"
-              icon="plus"
-              primary
-              disabled={busy}
-              onPress={() => {
-                setEditing(true);
-                setError('');
-              }}
-            />
-          </View>
+          {!readOnly && (
+            <View style={styles.footer}>
+              <Action
+                label="New record"
+                icon="plus"
+                primary
+                disabled={busy}
+                onPress={() => {
+                  setEditing(true);
+                  setError('');
+                }}
+              />
+            </View>
+          )}
         </>
       )}
     </View>

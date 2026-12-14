@@ -10,14 +10,16 @@ use std::{
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tauri::Emitter;
 use vigipastore_pairing::{
-    enroll_on_mac, serve_membership, AdministratorState, Channel, Enrollment, Invitation,
-    Membership, PairingError, TlsMode, MAX_DEVICES,
+    bootstrap_with_membership, enroll_on_mac, send_requested_transfer, serve_membership,
+    AdministratorState, Channel, Enrollment, Invitation, Membership, Message, PairingError,
+    TlsMode, TransferOffer, MAX_DEVICES,
 };
 use zeroize::Zeroizing;
 
@@ -31,19 +33,25 @@ pub(crate) enum Action {
     Start { interface: String },
     Approve { code: String },
     Cancel,
+    PrepareTransfer,
+    RevealRecoveryBackup,
 }
 
-#[derive(Default)]
 pub(crate) struct Pairing {
+    app: tauri::AppHandle,
     running: Mutex<Option<Arc<Run>>>,
     foreground: AtomicBool,
+    transfer_offer: Arc<Mutex<Option<TransferOffer>>>,
 }
 
 struct Run {
+    app: tauri::AppHandle,
+    controller: Arc<Controller>,
     gate: Arc<Gate>,
     epoch: u64,
     control: Mutex<Control>,
     wake: Condvar,
+    transfer_offer: Arc<Mutex<Option<TransferOffer>>>,
 }
 
 #[derive(Default)]
@@ -53,6 +61,9 @@ struct Control {
     socket: Option<TcpStream>,
     invitation: Option<Invite>,
     devices: Vec<PairedDevice>,
+    transfer_ready: bool,
+    prepare_requested: bool,
+    transfer_preparing: bool,
     error: Option<&'static str>,
 }
 
@@ -95,6 +106,15 @@ enum Phase {
 }
 
 impl Pairing {
+    pub(crate) fn new(app: tauri::AppHandle) -> Self {
+        Self {
+            app,
+            running: Mutex::default(),
+            foreground: AtomicBool::default(),
+            transfer_offer: Arc::default(),
+        }
+    }
+
     pub(crate) fn foreground(&self, foreground: bool) {
         self.foreground.store(foreground, Ordering::SeqCst);
         if !foreground {
@@ -110,9 +130,9 @@ impl Pairing {
         }
     }
 
-    pub(crate) fn resume(&self, controller: &Controller) {
+    pub(crate) fn resume(&self, controller: &Arc<Controller>) {
         let epoch = controller.gate.epoch();
-        if let Ok(descriptor) = controller.pairing_descriptor(epoch) {
+        if controller.gate.is_unlocked() {
             // A previous foreground worker can still own the port for a
             // moment while its cancelled socket unwinds.
             for _ in 0..5 {
@@ -120,7 +140,7 @@ impl Pairing {
                     break;
                 }
                 if !self
-                    .open(controller, epoch, descriptor, None)
+                    .open(controller, epoch, None)
                     .is_err_and(|error| error == "NetworkUnavailable")
                 {
                     break;
@@ -132,16 +152,13 @@ impl Pairing {
 
     pub(crate) fn apply(
         &self,
-        controller: &Controller,
+        controller: &Arc<Controller>,
         epoch: u64,
         action: Action,
     ) -> Result<Value, String> {
-        let descriptor = controller.pairing_descriptor(epoch)?;
         let run = match action {
-            Action::Start { ref interface } => {
-                self.open(controller, epoch, descriptor, Some(interface))?
-            }
-            _ => self.open(controller, epoch, descriptor, None)?,
+            Action::Start { ref interface } => self.open(controller, epoch, Some(interface))?,
+            _ => self.open(controller, epoch, None)?,
         };
         let Some(run) = run else {
             return Ok(json!({"devices":[],"interfaces":interfaces()}));
@@ -162,17 +179,37 @@ impl Pairing {
                 invite.phase = Phase::Approved;
                 run.wake.notify_all();
             }
-            Action::Cancel => run.cancel_invitation(&mut control),
+            Action::Cancel if control.invitation.is_some() || control.start_requested => {
+                run.cancel_invitation(&mut control);
+            }
+            Action::Cancel => {}
             Action::Status => {}
+            Action::PrepareTransfer if control.devices.is_empty() => {
+                return Err("PairingUnavailable".into());
+            }
+            Action::PrepareTransfer => control.queue_transfer(),
+            Action::RevealRecoveryBackup => {
+                let directory = controller.transfer_recovery_directory();
+                if !control.transfer_ready
+                    || !directory
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_dir())
+                {
+                    return Err("RecoveryBackupUnavailable".into());
+                }
+                std::process::Command::new("/usr/bin/open")
+                    .arg(directory)
+                    .spawn()
+                    .map_err(|_| "RecoveryBackupUnavailable")?;
+            }
         }
         Ok(control.status())
     }
 
     fn open(
         &self,
-        controller: &Controller,
+        controller: &Arc<Controller>,
         epoch: u64,
-        (vault, envelope): ([u8; 16], [u8; 32]),
         selected: Option<&str>,
     ) -> Result<Option<Arc<Run>>, String> {
         let mut running = self.running.lock().map_err(|_| "PairingUnavailable")?;
@@ -185,6 +222,7 @@ impl Pairing {
             }
             return Ok(Some(Arc::clone(run)));
         }
+        let (vault, envelope) = controller.pairing_descriptor(epoch)?;
         let account: String = vault.iter().map(|byte| format!("{byte:02x}")).collect();
         let saved = match get_generic_password(SERVICE, &account) {
             Ok(bytes) => Some(Zeroizing::new(bytes)),
@@ -228,27 +266,53 @@ impl Pairing {
         {
             return Err("Locked".into());
         }
+        let package = controller.transfer_package(epoch)?;
         let mut control = Control {
+            transfer_ready: package.is_some(),
             devices: paired_devices(state.membership(), state.paired_at()),
             ..Control::default()
         };
-        if selected.is_some() {
+        if state.transfer_pending() && !control.transfer_ready {
+            control.queue_transfer();
+        } else if selected.is_some() {
             control.prepare_invitation(&state)?;
         }
         let run = Arc::new(Run {
+            app: self.app.clone(),
+            controller: Arc::clone(controller),
             gate: Arc::clone(&controller.gate),
             epoch,
             control: Mutex::new(control),
             wake: Condvar::new(),
+            transfer_offer: Arc::clone(&self.transfer_offer),
         });
         *running = Some(Arc::clone(&run));
         let worker = Arc::clone(&run);
-        thread::spawn(move || worker.listen(state, listener, account));
+        thread::spawn(move || worker.listen(state, listener, account, package));
         Ok(Some(run))
     }
 }
 
+fn clear_transfer_intent(
+    state: &AdministratorState,
+    membership: &Membership,
+    dates: &[Option<u64>],
+    account: &str,
+) -> bool {
+    state
+        .encode_with_transfer_intent(membership, dates, false)
+        .is_ok_and(|bytes| set_generic_password(SERVICE, account, &bytes).is_ok())
+}
+
 impl Control {
+    fn queue_transfer(&mut self) {
+        if !self.transfer_ready && !self.transfer_preparing {
+            self.prepare_requested = true;
+            self.transfer_preparing = true;
+            self.error = None;
+        }
+    }
+
     fn prepare_invitation(&mut self, state: &AdministratorState) -> Result<(), String> {
         if self.invitation.is_some() {
             return Err("PairingBusy".into());
@@ -296,7 +360,7 @@ impl Control {
                 Phase::Approved => json!({"phase":"approved","seconds":seconds}),
             }
         });
-        json!({"devices":self.devices,"interfaces":[],"ready":true,"invitation":invitation,"error":self.error})
+        json!({"devices":self.devices,"interfaces":[],"ready":true,"transferReady":self.transfer_ready,"transferPreparing":self.transfer_preparing,"invitation":invitation,"error":self.error})
     }
 }
 
@@ -319,7 +383,7 @@ impl Run {
         if !self.active(&control) {
             return Err("Locked".into());
         }
-        if control.invitation.is_some() || control.start_requested {
+        if control.invitation.is_some() || control.start_requested || control.transfer_preparing {
             return Err("PairingBusy".into());
         }
         if control.devices.len() + 1 >= MAX_DEVICES {
@@ -331,7 +395,16 @@ impl Run {
         Ok(())
     }
 
-    fn listen(&self, state: AdministratorState, listener: TcpListener, account: String) {
+    fn listen(
+        self: &Arc<Self>,
+        state: AdministratorState,
+        listener: TcpListener,
+        account: String,
+        mut package: Option<Vec<u8>>,
+    ) {
+        let state = Arc::new(state);
+        let mut preparation = None;
+        let mut offer = None;
         let Some(network) = local_networks()
             .into_iter()
             .find(|network| IpAddr::V4(network.ip) == state.endpoint().ip())
@@ -340,6 +413,7 @@ impl Run {
         };
         let mut membership = state.membership().clone();
         let mut paired_at = state.paired_at().to_vec();
+        let mut transfer_pending = state.transfer_pending();
         let mut enrollment = None;
         let mut handshakes: VecDeque<(Instant, IpAddr)> = VecDeque::new();
         loop {
@@ -347,6 +421,60 @@ impl Run {
                 let mut control = self.control.lock().unwrap();
                 if !self.active(&control) {
                     return;
+                }
+                if let Some(receive) = &preparation {
+                    match mpsc::Receiver::<Result<Vec<u8>, String>>::try_recv(receive) {
+                        Ok(Ok(prepared)) => {
+                            transfer_pending =
+                                !clear_transfer_intent(&state, &membership, &paired_at, &account);
+                            package = Some(prepared);
+                            control.transfer_ready = true;
+                            control.transfer_preparing = false;
+                            preparation = None;
+                        }
+                        Ok(Err(error)) if error == "Cancelled" || error == "Locked" => {
+                            control.transfer_preparing = false;
+                            preparation = None;
+                        }
+                        Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                            transfer_pending =
+                                !clear_transfer_intent(&state, &membership, &paired_at, &account);
+                            control.error = Some("TransferPreparationFailed");
+                            control.transfer_preparing = false;
+                            preparation = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if std::mem::take(&mut control.prepare_requested) {
+                    transfer_pending = transfer_pending
+                        || state
+                            .encode_with_transfer_intent(&membership, &paired_at, true)
+                            .is_ok_and(|bytes| {
+                                set_generic_password(SERVICE, &account, &bytes).is_ok()
+                            });
+                    if !transfer_pending {
+                        control.transfer_preparing = false;
+                        control.error = Some("SecureStorageUnavailable");
+                        continue;
+                    }
+                    let (send, receive) = mpsc::channel();
+                    preparation = Some(receive);
+                    let run = Arc::clone(self);
+                    let state = Arc::clone(&state);
+                    let membership = membership.clone();
+                    thread::spawn(move || {
+                        let prepared = run.controller.prepare_transfer(
+                            run.epoch,
+                            &membership,
+                            state.keys(),
+                            || run.control.lock().is_ok_and(|control| run.active(&control)),
+                        );
+                        if prepared.is_ok() {
+                            let _ = run.app.emit("vault-prepared", ());
+                        }
+                        let _ = send.send(prepared);
+                    });
                 }
                 if std::mem::take(&mut control.start_requested)
                     && control.prepare_invitation(&state).is_err()
@@ -433,10 +561,15 @@ impl Run {
                                     set_generic_password(
                                         SERVICE,
                                         &account,
-                                        &state.encode_with_dates(candidate, &dates)?,
+                                        &state.encode_with_transfer_intent(
+                                            candidate,
+                                            &dates,
+                                            !control.transfer_ready,
+                                        )?,
                                     )
                                     .map_err(|_| PairingError::Transport)?;
                                     paired_at = dates;
+                                    transfer_pending = !control.transfer_ready;
                                     Ok(())
                                 },
                             );
@@ -455,12 +588,67 @@ impl Run {
                                 if result.is_err() && devices.len() == control.devices.len() {
                                     control.error = Some("PairingInterrupted");
                                 }
+                                if devices.len() != control.devices.len() {
+                                    offer = None;
+                                    control.queue_transfer();
+                                }
                                 control.devices = devices;
                             }
                         }
                     }
                     TlsMode::Reconnect => {
-                        let _ = serve_membership(&mut channel, &membership);
+                        if serve_membership(&mut channel, &membership).is_ok() {
+                            let _ = (|| -> Result<(), PairingError> {
+                                let request = Message::read(&mut channel)?;
+                                let Some(package) = &mut package else {
+                                    return Message::Error(5).write(&mut channel);
+                                };
+                                if let Message::TransferAck { id, hash } = request {
+                                    return if offer.is_some_and(|current: TransferOffer| {
+                                        current.id == id && current.hash == hash
+                                    }) {
+                                        Ok(())
+                                    } else {
+                                        Err(PairingError::Expired)
+                                    };
+                                }
+                                if !matches!(request, Message::TransferRequest { .. }) {
+                                    return Err(PairingError::Invalid);
+                                }
+                                if offer.is_none() {
+                                    if let Some(replacement) =
+                                        bootstrap_with_membership(package, &membership)?
+                                    {
+                                        *package = replacement;
+                                    }
+                                    let mut cached = self
+                                        .transfer_offer
+                                        .lock()
+                                        .map_err(|_| PairingError::Transport)?;
+                                    if !cached.is_some_and(|saved| saved.matches_package(package)) {
+                                        *cached = Some(TransferOffer::for_package(package)?);
+                                    }
+                                    offer = *cached;
+                                }
+                                send_requested_transfer(
+                                    &mut channel,
+                                    request,
+                                    offer.expect("offer prepared"),
+                                    package,
+                                    || {
+                                        let control = self
+                                            .control
+                                            .lock()
+                                            .map_err(|_| PairingError::Transport)?;
+                                        if self.active(&control) {
+                                            Ok(())
+                                        } else {
+                                            Err(PairingError::Unauthorized)
+                                        }
+                                    },
+                                )
+                            })();
+                        }
                     }
                 }
             }

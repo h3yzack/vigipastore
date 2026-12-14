@@ -239,6 +239,7 @@ pub(crate) struct Controller {
     data: Mutex<Data>,
     path: PathBuf,
     cancellation: Mutex<Option<CancellationToken>>,
+    read_only: AtomicBool,
 }
 impl Controller {
     pub(crate) fn new(path: PathBuf) -> Self {
@@ -251,6 +252,7 @@ impl Controller {
             }),
             path,
             cancellation: Mutex::new(None),
+            read_only: AtomicBool::new(false),
         }
     }
     pub(crate) fn lock(&self) {
@@ -286,8 +288,80 @@ impl Controller {
         ))
     }
 
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn transfer_package(&self, epoch: u64) -> Result<Option<Vec<u8>>> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        let vault = data.vault.as_ref().ok_or("Locked")?;
+        match vault.first_transfer_package() {
+            Ok(package) => Ok(Some(package)),
+            Err(vigipastore_core::Error::UnsupportedFormat) => Ok(None),
+            Err(failure) => Err(error(failure)),
+        }
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn transfer_recovery_directory(&self) -> PathBuf {
+        self.path.with_file_name("Transfer Recovery")
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn prepare_transfer(
+        &self,
+        epoch: u64,
+        membership: &vigipastore_pairing::Membership,
+        keys: &vigipastore_pairing::DeviceKeys,
+        still_active: impl Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        use std::os::unix::fs::DirBuilderExt;
+        use vigipastore_core::Error;
+
+        let mut data = self.data.lock().map_err(|_| "Busy")?;
+        let vault = data.vault.as_mut().ok_or("Locked")?;
+        let check = || {
+            if self.gate.valid(epoch) && self.gate.is_unlocked() && still_active() {
+                Ok(())
+            } else {
+                Err(Error::Cancelled)
+            }
+        };
+        vault.cancellation_token().reset();
+        check().map_err(error)?;
+        if vault.is_read_only() {
+            return vault.first_transfer_package().map_err(error);
+        }
+        let folder = self.transfer_recovery_directory();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&folder) {
+            Ok(()) => {}
+            Err(failure)
+                if failure.kind() == std::io::ErrorKind::AlreadyExists
+                    && folder
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_dir()) => {}
+            Err(_) => return Err("Io".into()),
+        }
+        std::fs::File::open(folder.parent().ok_or("Io")?)
+            .and_then(|parent| parent.sync_all())
+            .map_err(|_| "Io")?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "ClockUnavailable")?
+            .as_nanos();
+        let destination = folder.join(format!("Recovery-{timestamp}.vpgbackup"));
+        let package = vault
+            .backup_and_prepare_transfer(destination, membership, keys, check)
+            .map_err(error)?;
+        self.read_only.store(true, Ordering::SeqCst);
+        Ok(package)
+    }
+
     pub(crate) fn status(&self) -> Value {
-        json!({"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
+        let read_only = self.gate.is_unlocked() && self.read_only.load(Ordering::SeqCst);
+        json!({"readOnly":read_only,"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
     }
     fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
         if !self.gate.valid(epoch) {
@@ -325,6 +399,7 @@ impl Controller {
                 let v = Vault::create(&self.path, password.as_bytes(), params).map_err(error)?;
                 *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
                 data.vault = Some(v);
+                self.read_only.store(false, Ordering::SeqCst);
                 Ok(Value::Null)
             }
             Operation::Unlock { password } => {
@@ -336,11 +411,9 @@ impl Controller {
                     *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
                     data.vault = Some(v);
                 }
-                data.vault
-                    .as_mut()
-                    .ok_or("Locked")?
-                    .unlock(password.as_bytes())
-                    .map_err(error)?;
+                let vault = data.vault.as_mut().ok_or("Locked")?;
+                vault.unlock(password.as_bytes()).map_err(error)?;
+                self.read_only.store(vault.is_read_only(), Ordering::SeqCst);
                 Ok(Value::Null)
             }
             Operation::List { query } => {

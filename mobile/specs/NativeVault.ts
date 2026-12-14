@@ -9,6 +9,9 @@ export interface Spec extends TurboModule {
   scanPairingInvitation(): Promise<string>;
   approvePairing(code: string): Promise<boolean>;
   checkPairingConnection(): Promise<boolean>;
+  downloadFirstVault(): Promise<string>;
+  installFirstVault(password: string): Promise<string>;
+  cancelFirstTransfer(): Promise<boolean>;
   cancelPairing(): void;
   discardPendingPairing(): Promise<boolean>;
   lock(): Promise<string>;

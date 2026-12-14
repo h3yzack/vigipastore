@@ -268,9 +268,9 @@ edits and unchanged saves do not change them. Backup, restore and selected-recor
 import preserve the dates. They reflect the device clock, including clock
 adjustments, and are not a sync-ordering mechanism.
 
-The current vault and backup format is version 2. Earlier development files are
-unsupported and require a fresh vault; the app does not migrate or overwrite
-them. Unsupported files produce a format message. Editable IPC inputs reject
+New standalone vaults and portable backups use version 2. Preparing an existing
+version 2 vault for device transfer upgrades its database to schema version 3.
+Earlier development formats require a fresh vault. Editable IPC inputs reject
 creation/modification timestamps.
 
 ## Pair a Device
@@ -287,5 +287,24 @@ local time zone. Earlier pairings can show **Android phone** and **Pairing date
 unavailable**. The feature uses a private IPv4 address on the
 Mac's active local network, with no hosted service. Keep both devices on that
 network for **Check connection** on Android. An existing pairing can reconnect
-after restarting the apps while the saved Mac address remains reachable. The
-first vault transfer is a separate step.
+after restarting the apps while the saved Mac address remains reachable.
+
+### Transfer the first vault copy
+
+After both devices confirm the pairing code and pairing is saved, the Mac saves
+an encrypted recovery backup and verifies it against the current vault. The Mac
+then upgrades the vault for transfer. Use **Show recovery backup** in
+**Settings → Devices** to find the portable version 2 backup. The prepared Mac
+vault and its first Android copy are read-only during this stage of LAN sync
+development.
+
+If preparation fails, the Mac vault remains editable and the phone stays
+paired. Retry from **Settings → Devices**.
+
+Keep the Mac vault unlocked and in the foreground. The Android pairing screen
+automatically downloads the encrypted copy when it connects to the prepared
+vault. Once the download finishes, enter the existing master password on
+Android to import it. The Mac must still be reachable while the app confirms
+authorization. After import, Android opens All records while the app stays in the
+foreground. If Android locked during import, unlock it with the existing master
+password. The imported vault can be unlocked and viewed offline.

@@ -139,22 +139,43 @@ function VaultScreen() {
     </Text>
   );
 
+  function leavePairing() {
+    const generation = epoch.current;
+    setPage('records');
+    setStatus('LOADING');
+    vault.status().then(
+      result => {
+        if (AppState.currentState === 'active' && generation === epoch.current)
+          setStatus(result);
+      },
+      () => {
+        if (AppState.currentState === 'active' && generation === epoch.current)
+          setStatus('UNAVAILABLE');
+      },
+    );
+  }
+
   if (page === 'pairing' && (creating || status === 'LOADING')) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
-        <PairingScreen back={() => setPage('records')} />
+        <PairingScreen back={leavePairing} installed={leavePairing} />
       </SafeAreaView>
     );
   }
 
-  if (status === 'UNLOCKED' || page === 'restore') {
+  if (
+    status === 'UNLOCKED' ||
+    status === 'UNLOCKED_READ_ONLY' ||
+    page === 'restore'
+  ) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
         {feedback}
         {page === 'records' ? (
           <RecordsScreen
+            readOnly={status === 'UNLOCKED_READ_ONLY'}
             lock={lock}
             openBackup={() => {
               setBackupNotice('');

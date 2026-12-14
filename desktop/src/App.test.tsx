@@ -7,6 +7,7 @@ vi.mock("./api", () => ({
   request: vi.fn(),
   pairingRequest: vi.fn(),
   onLocked: vi.fn(() => Promise.resolve(() => {})),
+  onVaultPrepared: vi.fn(() => Promise.resolve(() => {})),
 }));
 const call = vi.mocked(request);
 const status = {
@@ -506,4 +507,52 @@ test("Devices shows the paired model, local pairing time, and missing legacy dat
     screen.getByText((_, element) => element?.tagName === "TIME"),
   ).toHaveAttribute("datetime", "2026-12-14T03:00:00.000Z");
   expect(screen.getByText("Pairing date unavailable")).toBeVisible();
+});
+
+test("pairing confirmation discloses automatic backup and preparation takes no password", async () => {
+  call.mockImplementation(async (operation) =>
+    operation.kind === "status" ? { ...status, locked: false } : [],
+  );
+  const pairing = {
+    devices: [{ name: "Example Phone", pairedAt: null }],
+    interfaces: [],
+    ready: true,
+  };
+  vi.mocked(pairingRequest).mockImplementation(async (action) => {
+    if (action.kind === "approve") {
+      state = { ...pairing, transferPreparing: true };
+    }
+    return state;
+  });
+  let state: Awaited<ReturnType<typeof pairingRequest>> = {
+    ...pairing,
+    invitation: {
+      phase: "confirm",
+      code: "01234567",
+      phone: "Example Phone",
+      seconds: 60,
+    },
+  };
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Devices" }));
+  expect(
+    await screen.findByText(/will save an encrypted recovery backup/),
+  ).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Codes match" }));
+  expect(pairingRequest).toHaveBeenCalledWith({
+    kind: "approve",
+    code: "01234567",
+  });
+  expect(
+    await screen.findByText(
+      /saving and verifying the encrypted recovery backup/i,
+    ),
+  ).toBeVisible();
+  expect(screen.queryByLabelText("Backup master password")).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "Select encrypted backup" }),
+  ).toBeNull();
 });

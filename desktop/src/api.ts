@@ -17,6 +17,9 @@ export async function onLocked(callback: () => void) {
     callback();
   });
 }
+export function onVaultPrepared(callback: () => void) {
+  return listen("vault-prepared", callback);
+}
 export function activity() {
   void invoke("activity").catch(() => {});
 }

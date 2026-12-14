@@ -79,6 +79,7 @@ pub struct AdministratorState {
     endpoint: SocketAddr,
     membership: Membership,
     paired_at: Vec<Option<u64>>,
+    transfer_pending: bool,
 }
 
 impl AdministratorState {
@@ -102,6 +103,7 @@ impl AdministratorState {
             endpoint,
             membership,
             paired_at: Vec::new(),
+            transfer_pending: false,
         })
     }
 
@@ -123,34 +125,57 @@ impl AdministratorState {
         self.encode_with_dates(&self.membership, &self.paired_at)
     }
 
+    pub fn transfer_pending(&self) -> bool {
+        self.transfer_pending
+    }
+
     /// Persist the candidate grant and the local pairing time together.
-    /// Pairing times are local metadata and are excluded from the signed chain.
     pub fn encode_with_dates(
         &self,
         membership: &Membership,
         paired_at: &[Option<u64>],
     ) -> Result<Zeroizing<Vec<u8>>, PairingError> {
+        self.encode_with_transfer_intent(membership, paired_at, self.transfer_pending)
+    }
+
+    /// Record the user's approval to prepare the vault in the same Keychain
+    /// write as the grant, so lock or focus changes cannot lose that approval.
+    pub fn encode_with_transfer_intent(
+        &self,
+        membership: &Membership,
+        paired_at: &[Option<u64>],
+        transfer_pending: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, PairingError> {
         if membership.group() != self.membership.group()
             || !membership.entries().starts_with(self.membership.entries())
+            || (transfer_pending && membership.grants().next().is_none())
             || paired_at.len() != membership.entries().len() - 1
             || !paired_at.starts_with(&self.paired_at)
             || paired_at.iter().flatten().any(|date| *date > MAX_DATE_MS)
         {
             return Err(PairingError::Invalid);
         }
-        Ok(self.encode_fields(membership, Some(paired_at)))
+        Ok(self.encode_fields(membership, Some(paired_at), transfer_pending))
     }
 
     fn encode_fields(
         &self,
         membership: &Membership,
         paired_at: Option<&[Option<u64>]>,
+        transfer_pending: bool,
     ) -> Zeroizing<Vec<u8>> {
         let mut writer = Encoder::new(Vec::new());
+        let version = if transfer_pending {
+            3
+        } else if paired_at.is_some() {
+            2
+        } else {
+            1
+        };
         writer
-            .array(if paired_at.is_some() { 7 } else { 6 })
+            .array(u64::from(version) + 5)
             .unwrap()
-            .u8(if paired_at.is_some() { 2 } else { 1 })
+            .u8(version)
             .unwrap()
             .u8(0)
             .unwrap()
@@ -175,6 +200,9 @@ impl AdministratorState {
                 }
             }
         }
+        if transfer_pending {
+            writer.bool(true).unwrap();
+        }
         Zeroizing::new(writer.into_writer())
     }
 
@@ -189,8 +217,10 @@ impl AdministratorState {
         let mut reader = Decoder::new(protected);
         let length = reader.array().map_err(invalid)?;
         let version = reader.u8().map_err(invalid)?;
-        if !matches!((length, version), (Some(6), 1) | (Some(7), 2))
-            || reader.u8().map_err(invalid)? != 0
+        if !matches!(
+            (length, version),
+            (Some(6), 1) | (Some(7), 2) | (Some(8), 3)
+        ) || reader.u8().map_err(invalid)? != 0
         {
             return Err(PairingError::Invalid);
         }
@@ -229,14 +259,16 @@ impl AdministratorState {
                 })
                 .collect::<Result<_, _>>()?
         };
+        let transfer_pending = version == 3 && reader.bool().map_err(invalid)?;
         let state = Self {
             keys,
             endpoint,
             membership,
             paired_at,
+            transfer_pending,
         };
         let canonical = if version == 1 {
-            state.encode_fields(&state.membership, None)
+            state.encode_fields(&state.membership, None, false)
         } else {
             state.encode()?
         };
@@ -432,7 +464,7 @@ mod administrator_tests {
             .membership()
             .propose_grant(grant.clone(), state.keys().signing())
             .unwrap();
-        let legacy = state.encode_fields(&membership, None);
+        let legacy = state.encode_fields(&membership, None, false);
         let restored = AdministratorState::decode(&legacy, vault, envelope).unwrap();
         assert_eq!(restored.membership().grants().next(), Some(&grant));
         assert_eq!(restored.paired_at(), &[None]);
@@ -443,6 +475,23 @@ mod administrator_tests {
         assert_eq!(reopened.membership().tip(), restored.membership().tip());
         assert_eq!(reopened.paired_at(), &[paired_at]);
         assert_eq!(reopened.encode().unwrap().as_slice(), updated.as_slice());
+        assert!(!restored.transfer_pending());
+        assert!(!reopened.transfer_pending());
+        let pending = state
+            .encode_with_transfer_intent(&membership, &[paired_at], true)
+            .unwrap();
+        let pending = AdministratorState::decode(&pending, vault, envelope).unwrap();
+        assert!(pending.transfer_pending());
+        assert_eq!(pending.membership().grants().next(), Some(&grant));
+        let finished = pending
+            .encode_with_transfer_intent(&membership, &[paired_at], false)
+            .unwrap();
+        assert!(!AdministratorState::decode(&finished, vault, envelope)
+            .unwrap()
+            .transfer_pending());
+        assert!(state
+            .encode_with_transfer_intent(state.membership(), &[], true)
+            .is_err());
         assert!(state.encode_with_dates(&membership, &[]).is_err());
     }
 }

@@ -254,3 +254,204 @@ fn backup_and_recovery_permissions_and_symlink_refusal() {
         0o600
     );
 }
+
+#[test]
+fn upgrade_backup_must_match_the_current_authenticated_snapshot() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault("live");
+    let id = vault.create_record(&record("original")).unwrap();
+    let path = fixture.path("before-upgrade");
+    vault
+        .export_backup(&path, BackupWriteMode::CreateNew)
+        .unwrap();
+    let recovered = RecoveredVault::open(&path, b"test password").unwrap();
+    assert!(vault.matches_upgrade_backup(&recovered).unwrap());
+
+    vault.update_record(id, &record("edited")).unwrap();
+    assert!(!vault.matches_upgrade_backup(&recovered).unwrap());
+    assert!(!fixture
+        .vault("other")
+        .matches_upgrade_backup(&recovered)
+        .unwrap());
+
+    vault.lock();
+    assert!(matches!(
+        vault.matches_upgrade_backup(&recovered),
+        Err(Error::Locked)
+    ));
+}
+
+#[test]
+fn upgrade_is_transactional_and_preserves_records_after_reopen() {
+    use vigipastore_pairing::{envelope_hash, AdministratorState};
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault("live");
+    let id = vault.create_record(&record("original")).unwrap();
+    let path = fixture.path("backup");
+    vault
+        .export_backup(&path, BackupWriteMode::CreateNew)
+        .unwrap();
+    let stale = RecoveredVault::open(&path, b"test password").unwrap();
+    vault.update_record(id, &record("edited")).unwrap();
+    let envelope = vault.authenticated_envelope().unwrap();
+    let administrator = AdministratorState::create(
+        envelope.header().vault_id(),
+        envelope_hash(envelope.header().as_bytes(), envelope.wrapped_key()),
+        "192.168.0.5:39012".parse().unwrap(),
+    )
+    .unwrap();
+    assert!(vault.upgrade_for_transfer(&stale, &administrator).is_err());
+    vault.update_record(id, &record("before upgrade")).unwrap();
+    vault
+        .export_backup(&path, BackupWriteMode::ReplaceExisting)
+        .unwrap();
+    let current = RecoveredVault::open(&path, b"test password").unwrap();
+    let before = vault.record(id).unwrap().record;
+    vault
+        .upgrade_for_transfer(&current, &administrator)
+        .unwrap();
+    assert!(vault.update_record(id, &record("blocked")).is_err());
+    drop(vault);
+    let mut reopened = Vault::open(fixture.path("live")).unwrap();
+    reopened.unlock(b"test password").unwrap();
+    let after = reopened.record(id).unwrap().record;
+    assert_eq!(before.title, after.title);
+    assert_eq!(before.created_at, after.created_at);
+    assert_eq!(before.modified_at, after.modified_at);
+
+    let package = reopened.first_transfer_package().unwrap();
+    let destination = fixture.path("phone");
+    let group = administrator.membership().group();
+    assert!(matches!(
+        vigipastore_core::PreparedRestore::prepare_first_transfer(
+            &destination,
+            &package,
+            group,
+            b"wrong password"
+        ),
+        Err(Error::UnlockFailed)
+    ));
+    assert!(!destination.exists());
+    assert!(matches!(
+        vigipastore_core::PreparedRestore::prepare_first_transfer_checked(
+            &destination,
+            &package,
+            group,
+            b"test password",
+            || Err(Error::Cancelled),
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert!(!destination.exists());
+    let (staged, tip) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &destination,
+        &package,
+        group,
+        b"test password",
+    )
+    .unwrap();
+    assert!(!destination.exists());
+    assert_eq!(tip, administrator.membership().tip());
+    let existing = fixture.path("existing-phone");
+    let (would_replace, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &existing,
+        &package,
+        group,
+        b"test password",
+    )
+    .unwrap();
+    let mut existing_vault = fixture.vault("existing-phone");
+    let existing_id = existing_vault.create_record(&record("kept")).unwrap();
+    assert!(matches!(would_replace.publish(), Err(Error::AlreadyExists)));
+    assert_eq!(
+        existing_vault.record(existing_id).unwrap().record.title,
+        "kept"
+    );
+
+    staged.publish().unwrap();
+    let mut phone = Vault::open(&destination).unwrap();
+    phone.unlock(b"test password").unwrap();
+    assert_eq!(
+        phone.record(id).unwrap().record.modified_at,
+        before.modified_at
+    );
+    drop(phone);
+    let database = rusqlite::Connection::open(&destination).unwrap();
+    database
+        .execute(
+            "UPDATE vault_bootstrap SET payload = zeroblob(length(payload))",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    let mut damaged = Vault::open(&destination).unwrap();
+    assert_eq!(
+        damaged.unlock(b"test password"),
+        Err(Error::IntegrityFailed)
+    );
+}
+
+#[test]
+fn automatically_creates_a_recoverable_backup_before_preparing_transfer() {
+    use vigipastore_pairing::{envelope_hash, AdministratorState, DeviceKeys, Grant};
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault("live");
+    let id = vault.create_record(&record("original")).unwrap();
+    let envelope = vault.authenticated_envelope().unwrap();
+    let administrator = AdministratorState::create(
+        envelope.header().vault_id(),
+        envelope_hash(envelope.header().as_bytes(), envelope.wrapped_key()),
+        "192.168.0.5:39012".parse().unwrap(),
+    )
+    .unwrap();
+    let membership = administrator
+        .membership()
+        .propose_grant(
+            Grant {
+                peer: DeviceKeys::generate().unwrap().peer(),
+                name: "Test device".into(),
+                transcript_hash: [5; 32],
+            },
+            administrator.keys().signing(),
+        )
+        .unwrap();
+
+    let occupied = fixture.path("occupied");
+    fs::write(&occupied, b"existing").unwrap();
+    assert_eq!(
+        vault.backup_and_prepare_transfer(&occupied, &membership, administrator.keys(), || Ok(())),
+        Err(Error::AlreadyExists)
+    );
+    assert_eq!(fs::read(&occupied).unwrap(), b"existing");
+    assert!(!vault.is_read_only());
+    vault.update_record(id, &record("edited")).unwrap();
+
+    let damaged = fixture.path("invalid.vpgbackup");
+    let mut damaged_once = false;
+    assert_eq!(
+        vault.backup_and_prepare_transfer(&damaged, &membership, administrator.keys(), || {
+            if !damaged_once && damaged.is_file() {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut file = fs::OpenOptions::new().write(true).open(&damaged).unwrap();
+                file.seek(SeekFrom::Start(192)).unwrap();
+                file.write_all(&[0; 32]).unwrap();
+                damaged_once = true;
+            }
+            Ok(())
+        }),
+        Err(Error::IntegrityFailed),
+    );
+    assert!(damaged_once);
+    assert!(!vault.is_read_only());
+
+    let backup = fixture.path("automatic.vpgbackup");
+    let package = vault
+        .backup_and_prepare_transfer(&backup, &membership, administrator.keys(), || Ok(()))
+        .unwrap();
+    assert!(vault.is_read_only());
+    let verified = vigipastore_pairing::decode_bootstrap(&package, membership.group()).unwrap();
+    assert_eq!(verified.membership.tip(), membership.tip());
+    assert_eq!(verified.rows[0].id, id);
+    let recovered = RecoveredVault::open(&backup, b"test password").unwrap();
+    assert_eq!(recovered.records().unwrap()[0].record.title, "edited");
+}

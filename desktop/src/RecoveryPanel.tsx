@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Summary, Work } from "./types";
 export default function Backup({
   unlocked,
+  readOnly = false,
   exists,
   onActivate,
   onBack,
@@ -12,6 +13,7 @@ export default function Backup({
   onRefresh,
 }: Work & {
   unlocked: boolean;
+  readOnly?: boolean;
   exists: boolean;
   onActivate: () => Promise<void>;
   onBack?: () => void;
@@ -93,8 +95,10 @@ export default function Backup({
             {recovery.length} authenticated records. Your active vault has not
             been changed.
           </p>
-          <fieldset>
-            <legend>Select records to import</legend>
+          <fieldset disabled={readOnly}>
+            <legend>
+              {readOnly ? "Verified records" : "Select records to import"}
+            </legend>
             {recovery.map((row) => (
               <label className="check" key={row.id}>
                 <input
@@ -135,7 +139,7 @@ export default function Backup({
             >
               Create separate recovered vault
             </button>
-            {unlocked && (
+            {unlocked && !readOnly && (
               <button
                 disabled={busy || !ids.length}
                 onClick={() =>

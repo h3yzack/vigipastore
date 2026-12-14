@@ -32,36 +32,9 @@ impl std::fmt::Debug for RecoveredVault {
 impl RecoveredVault {
     /// Blocking password derivation and full authentication. Run off the UI thread.
     pub fn open(path: impl AsRef<Path>, password: &[u8]) -> Result<Self> {
-        let path = path.as_ref();
-        let meta = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
-        if !meta.is_file() {
-            return Err(Error::InvalidFormat);
-        }
-        if meta.len() > MAX_BACKUP as u64 {
-            return Err(Error::ResourceLimit);
-        }
-        let mut file = File::open(path).map_err(|_| Error::Io)?;
-        let mut prefix = [0; 192];
-        file.read_exact(&mut prefix)
-            .map_err(|_| Error::InvalidFormat)?;
-        let (envelope, length) = parse_prefix(&prefix)?;
-        if meta.len() != 192 + length as u64 {
-            return Err(Error::InvalidFormat);
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| Error::ResourceLimit)?;
-        bytes.resize(length, 0);
-        file.read_exact(&mut bytes)
-            .map_err(|_| Error::InvalidFormat)?;
-        if file.read(&mut [0]).map_err(|_| Error::Io)? != 0 {
-            return Err(Error::InvalidFormat);
-        }
+        let (envelope, prefix, bytes) = read_encrypted_backup(path.as_ref(), &mut || Ok(()))?;
         let session = envelope.unlock(password)?;
-        session.backup_cipher(&prefix, &mut bytes, false)?;
-        let snapshot = parse_snapshot(envelope, &bytes)?;
-        session.open_records(&snapshot.inventory, &snapshot.rows)?;
+        let snapshot = authenticate_backup(envelope, &prefix, bytes, &session, &mut || Ok(()))?;
         Ok(Self { snapshot, session })
     }
     pub fn records(&self) -> Result<Vec<StoredRecord>> {
@@ -101,20 +74,217 @@ impl RecoveredVault {
             .map_err(|_| Error::Io)?
             .sync_all()
             .map_err(|_| Error::Io)?;
-        Ok(PreparedRestore { stage })
+        Ok(PreparedRestore {
+            stage,
+            authentication: None,
+        })
     }
 }
 
 /// Staged recovery database. Publication never replaces an existing vault.
 pub struct PreparedRestore {
     stage: Stage,
+    authentication: Option<TransferAuthentication>,
+}
+
+struct TransferAuthentication {
+    session: UnlockedVault,
+    envelope: LockedVault,
+    bootstrap_tag: [u8; 32],
+}
+
+/// A published transfer with the keys that already authenticated its contents.
+pub struct PublishedTransfer {
+    path: PathBuf,
+    authentication: TransferAuthentication,
+    durable: bool,
+}
+
+impl PublishedTransfer {
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    pub fn open(self) -> Result<Vault> {
+        let TransferAuthentication {
+            session,
+            envelope,
+            bootstrap_tag,
+        } = self.authentication;
+        Vault::open_authenticated_transfer(&self.path, session, &envelope, &bootstrap_tag)
+    }
 }
 
 impl PreparedRestore {
-    pub fn publish(self) -> Result<()> {
-        destination_unused(&self.stage.destination)?;
-        self.stage.publish(BackupWriteMode::CreateNew)
+    /// Verify and stage a first transfer without creating an active vault.
+    /// Reconfirm authorization against the verified membership before publish.
+    pub fn prepare_first_transfer(
+        path: impl AsRef<Path>,
+        package: &[u8],
+        group: &vigipastore_pairing::Group,
+        password: &[u8],
+    ) -> Result<(Self, (u8, [u8; 32]))> {
+        Self::prepare_first_transfer_checked(path, package, group, password, || Ok(()))
     }
+
+    pub fn prepare_first_transfer_checked(
+        path: impl AsRef<Path>,
+        package: &[u8],
+        group: &vigipastore_pairing::Group,
+        password: &[u8],
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<(Self, (u8, [u8; 32]))> {
+        let verified = vigipastore_pairing::decode_bootstrap_checked(package, group, || {
+            check().map_err(|_| vigipastore_pairing::PairingError::Transport)
+        })
+        .map_err(|error| match error {
+            vigipastore_pairing::PairingError::Transport => Error::Cancelled,
+            _ => Error::IntegrityFailed,
+        })?;
+        let envelope = LockedVault::parse(&verified.header, &verified.wrapped_key)?;
+        if envelope.header().vault_id() != group.vault {
+            return Err(Error::IntegrityFailed);
+        }
+        check()?;
+        let session = envelope.unlock(password)?;
+        check()?;
+        let rows = || {
+            verified
+                .rows
+                .iter()
+                .map(|row| (&row.id, &row.nonce, row.ciphertext))
+        };
+        let inventory = session.authenticate_rows_checked(rows(), &mut check)?;
+        for row in rows() {
+            check()?;
+            session.open_row(row)?;
+        }
+        let stage = Stage::first_transfer(path.as_ref())?;
+        destination_unused(&stage.destination)?;
+        Vault::write_recovery_rows(&stage.file, &envelope, &inventory, rows(), &mut check)?;
+        let bootstrap_tag = {
+            use crate::storage::Storage;
+            let storage = Storage::connect(&stage.file, true)?;
+            let op = storage.operation()?;
+            let tx = storage.begin(&op, true)?;
+            let tag =
+                crate::vault::write_bootstrap(&tx, &op, &session, &inventory, package, &mut check)?;
+            tx.commit(&op)?;
+            tag
+        };
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&stage.file)
+            .map_err(|_| Error::Io)?
+            .sync_all()
+            .map_err(|_| Error::Io)?;
+        let authentication = Some(TransferAuthentication {
+            session,
+            envelope,
+            bootstrap_tag,
+        });
+        Ok((
+            Self {
+                stage,
+                authentication,
+            },
+            verified.membership.tip(),
+        ))
+    }
+
+    pub fn publish(self) -> Result<()> {
+        self.publish_with_durability().map(|_| ())
+    }
+
+    /// The boolean reports directory durability after a successful publication.
+    pub fn publish_with_durability(self) -> Result<bool> {
+        destination_unused(&self.stage.destination)?;
+        self.stage
+            .publish_with_durability(BackupWriteMode::CreateNew)
+    }
+
+    /// Publish without overwriting a vault and retain the transfer's verified keys.
+    pub fn publish_first_transfer(self) -> Result<PublishedTransfer> {
+        let authentication = self.authentication.ok_or(Error::InvalidFormat)?;
+        destination_unused(&self.stage.destination)?;
+        let durable = self
+            .stage
+            .publish_with_durability(BackupWriteMode::CreateNew)?;
+        Ok(PublishedTransfer {
+            path: self.stage.destination.clone(),
+            authentication,
+            durable,
+        })
+    }
+
+    pub fn clear_interrupted_first_transfer(path: impl AsRef<Path>) {
+        if let Ok(directory) = Stage::first_transfer_directory(path.as_ref()) {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+}
+
+type EncryptedBackup = (LockedVault, [u8; 192], Zeroizing<Vec<u8>>);
+
+fn read_encrypted_backup(
+    path: &Path,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<EncryptedBackup> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+    if !meta.is_file() {
+        return Err(Error::InvalidFormat);
+    }
+    if meta.len() > MAX_BACKUP as u64 {
+        return Err(Error::ResourceLimit);
+    }
+    let mut file = File::open(path).map_err(|_| Error::Io)?;
+    let mut prefix = [0; 192];
+    file.read_exact(&mut prefix)
+        .map_err(|_| Error::InvalidFormat)?;
+    let (envelope, length) = parse_prefix(&prefix)?;
+    if meta.len() != 192 + length as u64 {
+        return Err(Error::InvalidFormat);
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| Error::ResourceLimit)?;
+    bytes.resize(length, 0);
+    for chunk in bytes.chunks_mut(65536) {
+        check()?;
+        file.read_exact(chunk).map_err(|_| Error::InvalidFormat)?;
+    }
+    if file.read(&mut [0]).map_err(|_| Error::Io)? != 0 {
+        return Err(Error::InvalidFormat);
+    }
+    Ok((envelope, prefix, bytes))
+}
+
+pub(crate) fn verify_backup_with_session(
+    path: &Path,
+    expected: &LockedVault,
+    session: &UnlockedVault,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Snapshot> {
+    let (envelope, prefix, bytes) = read_encrypted_backup(path, check)?;
+    crate::vault::check_envelope(expected, &envelope)?;
+    authenticate_backup(envelope, &prefix, bytes, session, check)
+}
+
+fn authenticate_backup(
+    envelope: LockedVault,
+    prefix: &[u8; 192],
+    mut bytes: Zeroizing<Vec<u8>>,
+    session: &UnlockedVault,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Snapshot> {
+    check()?;
+    session.backup_cipher(prefix, &mut bytes, false)?;
+    let snapshot = parse_snapshot(envelope, &bytes)?;
+    drop(bytes);
+    session.verify_records_checked(&snapshot.inventory, &snapshot.rows, check)?;
+    Ok(snapshot)
 }
 
 fn parse_prefix(prefix: &[u8; 192]) -> Result<(LockedVault, usize)> {
@@ -197,6 +367,7 @@ fn parse_snapshot(envelope: LockedVault, bytes: &[u8]) -> Result<Snapshot> {
         envelope,
         inventory,
         rows,
+        bootstrap: None,
     })
 }
 
@@ -215,7 +386,7 @@ fn encode_with_nonce(
     nonce: [u8; 24],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    session.open_records_checked(&snapshot.inventory, &snapshot.rows, check)?;
+    session.verify_records_checked(&snapshot.inventory, &snapshot.rows, check)?;
     let length = 284usize
         .checked_add(
             92usize
@@ -283,6 +454,22 @@ impl Stage {
         let mut random = [0; 16];
         getrandom::getrandom(&mut random).map_err(|_| Error::EntropyFailed)?;
         let directory = parent.join(format!(".vigipastore-stage-{:x?}", random));
+        Self::create(directory, destination)
+    }
+
+    fn first_transfer_directory(destination: &Path) -> Result<PathBuf> {
+        let name = destination.file_name().ok_or(Error::InvalidFormat)?;
+        let mut staging = std::ffi::OsString::from(".vigipastore-transfer-");
+        staging.push(name);
+        Ok(destination.with_file_name(staging))
+    }
+
+    fn first_transfer(destination: &Path) -> Result<Self> {
+        let directory = Self::first_transfer_directory(destination)?;
+        Self::create(directory, destination.to_path_buf())
+    }
+
+    fn create(directory: PathBuf, destination: PathBuf) -> Result<Self> {
         #[cfg(unix)]
         let builder = {
             use std::os::unix::fs::DirBuilderExt;
@@ -316,7 +503,12 @@ impl Stage {
         file.sync_all().map_err(|_| Error::Io)?;
         check()
     }
-    pub(crate) fn publish(&self, mode: BackupWriteMode) -> Result<()> {
+    #[cfg(test)]
+    fn publish(&self, mode: BackupWriteMode) -> Result<()> {
+        self.publish_with_durability(mode).map(|_| ())
+    }
+
+    pub(crate) fn publish_with_durability(&self, mode: BackupWriteMode) -> Result<bool> {
         match mode {
             BackupWriteMode::CreateNew => {
                 publish_new_file(&self.file, &self.destination)?;
@@ -343,17 +535,16 @@ impl Stage {
                 fs::rename(&self.file, &self.destination).map_err(|_| Error::Io)?;
             }
         }
-        // Publication already succeeded: do not report failure after the point
-        // where a caller could incorrectly assume the old destination survived.
+        // Publication already succeeded. Report directory sync separately so a
+        // caller can withhold a network acknowledgement without losing the vault.
         #[cfg(unix)]
-        {
-            if let Some(parent) = self.destination.parent() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-        }
-        Ok(())
+        return Ok(self.destination.parent().is_some_and(|parent| {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .is_ok()
+        }));
+        #[cfg(not(unix))]
+        Ok(true)
     }
 }
 fn publish_new_file(source: &Path, destination: &Path) -> Result<()> {

@@ -11,6 +11,7 @@ pub struct Vault {
     storage: Storage,
     session: Option<UnlockedVault>,
     envelope: Option<LockedVault>,
+    read_only: bool,
 }
 
 #[derive(Debug)]
@@ -61,6 +62,7 @@ impl Vault {
             storage,
             session: Some(session),
             envelope: Some(envelope),
+            read_only: false,
         })
     }
 
@@ -75,6 +77,38 @@ impl Vault {
             storage,
             session: None,
             envelope: None,
+            read_only: false,
+        })
+    }
+
+    pub(crate) fn open_authenticated_transfer(
+        path: &Path,
+        session: UnlockedVault,
+        expected_envelope: &LockedVault,
+        expected_bootstrap_tag: &[u8; 32],
+    ) -> Result<Self> {
+        let storage = Storage::connect(path, true)?;
+        let envelope = {
+            let op = storage.operation()?;
+            let tx = storage.begin(&op, false)?;
+            let snapshot = storage::snapshot(&tx, &op)?;
+            check_envelope(expected_envelope, &snapshot.envelope)?;
+            if !snapshot
+                .bootstrap
+                .is_some_and(|(_, tag)| &tag == expected_bootstrap_tag)
+            {
+                return Err(Error::IntegrityFailed);
+            }
+            session.verify_bootstrap(&snapshot)?;
+            session
+                .verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+            snapshot.envelope
+        };
+        Ok(Self {
+            storage,
+            session: Some(session),
+            envelope: Some(envelope),
+            read_only: true,
         })
     }
 
@@ -96,10 +130,12 @@ impl Vault {
         let tx = self.storage.begin(&op, false)?;
         let current = storage::snapshot(&tx, &op)?;
         check_envelope(&snapshot.envelope, &current.envelope)?;
-        session.open_records_checked(&current.inventory, &current.rows, &mut || op.check())?;
+        session.verify_bootstrap(&current)?;
+        session.verify_records_checked(&current.inventory, &current.rows, &mut || op.check())?;
         op.check()?;
         drop(tx);
         self.session = Some(session);
+        self.read_only = current.bootstrap.is_some();
         self.envelope = Some(current.envelope);
         Ok(())
     }
@@ -112,9 +148,13 @@ impl Vault {
     pub fn lock(&mut self) {
         self.session = None;
         self.envelope = None;
+        self.read_only = false;
     }
     pub fn is_locked(&self) -> bool {
         self.session.is_none()
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
     pub fn cancellation_token(&self) -> CancellationToken {
         self.storage.token()
@@ -199,17 +239,189 @@ impl Vault {
         path: impl AsRef<Path>,
         mode: crate::BackupWriteMode,
     ) -> Result<()> {
+        self.export_backup_checked(path.as_ref(), mode, &mut || Ok(()))
+            .map(|_| ())
+    }
+
+    fn export_backup_checked(
+        &self,
+        path: &Path,
+        mode: crate::BackupWriteMode,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
         let session = self.session.as_ref().ok_or(Error::Locked)?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, false)?;
         let snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
-        let bytes = crate::backup::encode(&snapshot, session, &mut || op.check())?;
+        let mut check = || {
+            op.check()?;
+            check()
+        };
+        let bytes = crate::backup::encode(&snapshot, session, &mut check)?;
+        drop(snapshot);
         drop(tx);
-        let stage = crate::backup::Stage::new(path.as_ref())?;
-        stage.write(&bytes, &mut || op.check())?;
+        let stage = crate::backup::Stage::new(path)?;
+        stage.write(&bytes, &mut check)?;
+        check()?;
+        stage.publish_with_durability(mode)
+    }
+
+    /// Check a fully recovered backup against the current vault snapshot.
+    /// An upgrade must repeat this check inside its write transaction.
+    pub fn matches_upgrade_backup(&self, backup: &crate::RecoveredVault) -> Result<bool> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, false)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        session.verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
         op.check()?;
-        stage.publish(mode)
+        Ok(same_backup(&snapshot, &backup.snapshot))
+    }
+
+    /// Upgrade a backed-up vault and its signed first-transfer history together.
+    /// Until signed editing is available, upgraded vaults permit reads and backup.
+    pub fn upgrade_for_transfer(
+        &mut self,
+        backup: &crate::RecoveredVault,
+        administrator: &vigipastore_pairing::AdministratorState,
+    ) -> Result<()> {
+        self.prepare_transfer_from_verified_backup(
+            &backup.snapshot.envelope,
+            &backup.snapshot.inventory,
+            administrator.membership(),
+            administrator.keys(),
+            &mut || Ok(()),
+        )
+        .map(|_| ())
+    }
+
+    /// Create, reopen and verify a new portable backup using the unlocked session,
+    /// then upgrade only if the verified backup still matches the live vault.
+    pub fn backup_and_prepare_transfer(
+        &mut self,
+        path: impl AsRef<Path>,
+        membership: &vigipastore_pairing::Membership,
+        keys: &vigipastore_pairing::DeviceKeys,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let envelope = self.authenticated_envelope()?;
+        if membership.grants().next().is_none()
+            || membership.group().administrator != keys.peer()
+            || membership.group().vault != envelope.header().vault_id()
+            || membership.envelope_hash()
+                != vigipastore_pairing::envelope_hash(
+                    envelope.header().as_bytes(),
+                    envelope.wrapped_key(),
+                )
+        {
+            return Err(Error::IntegrityFailed);
+        }
+        let path = path.as_ref();
+        if !self.export_backup_checked(path, crate::BackupWriteMode::CreateNew, &mut check)? {
+            return Err(Error::Io);
+        }
+        let verified = crate::backup::verify_backup_with_session(
+            path,
+            self.authenticated_envelope()?,
+            self.session.as_ref().ok_or(Error::Locked)?,
+            &mut check,
+        )?;
+        let Snapshot {
+            envelope,
+            inventory,
+            ..
+        } = verified;
+        self.prepare_transfer_from_verified_backup(
+            &envelope, &inventory, membership, keys, &mut check,
+        )
+    }
+
+    fn prepare_transfer_from_verified_backup(
+        &mut self,
+        backup_envelope: &LockedVault,
+        backup_inventory: &crate::Inventory,
+        membership: &vigipastore_pairing::Membership,
+        keys: &vigipastore_pairing::DeviceKeys,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        use vigipastore_pairing::{encode_bootstrap, SeedChain, SeedRow};
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let op = self.storage.operation()?;
+        let tx = self
+            .storage
+            .begin_with(&op, rusqlite::TransactionBehavior::Exclusive)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
+        check_envelope(backup_envelope, &snapshot.envelope)?;
+        if snapshot.inventory.manifest() != backup_inventory.manifest()
+            || snapshot.inventory.tag() != backup_inventory.tag()
+        {
+            return Err(Error::IntegrityFailed);
+        }
+        let mut check = || {
+            op.check()?;
+            check()
+        };
+        session.verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut check)?;
+        let header = snapshot.envelope.header();
+        if membership.group().vault != header.vault_id() {
+            return Err(Error::IntegrityFailed);
+        }
+        let mut chain = SeedChain::new(membership.group());
+        let changes = snapshot
+            .rows
+            .iter()
+            .map(|row| {
+                check()?;
+                chain
+                    .sign(
+                        SeedRow {
+                            id: row.id,
+                            nonce: row.nonce,
+                            ciphertext: &row.ciphertext,
+                        },
+                        keys.signing(),
+                    )
+                    .map_err(|_| Error::ResourceLimit)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let package = encode_bootstrap(
+            membership,
+            header.as_bytes(),
+            snapshot.envelope.wrapped_key(),
+            &changes,
+        )
+        .map_err(|_| Error::ResourceLimit)?;
+        write_bootstrap(&tx, &op, session, &snapshot.inventory, &package, &mut check)?;
+        check()?;
+        tx.commit(&op)?;
+        self.read_only = true;
+        Ok(package)
+    }
+
+    /// Read the immutable package from an unlocked, authenticated upgraded vault.
+    pub fn first_transfer_package(&self) -> Result<Vec<u8>> {
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, false)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_none() {
+            return Err(Error::UnsupportedFormat);
+        }
+        let mut package = Vec::new();
+        storage::visit_bootstrap(&tx, &op, |chunk| {
+            package
+                .try_reserve(chunk.len())
+                .map_err(|_| Error::ResourceLimit)?;
+            package.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(package)
     }
 
     /// Explicitly import selected recovery records as new records with fresh IDs
@@ -241,6 +453,9 @@ impl Vault {
         let tx = self.storage.begin(&op, true)?;
         let mut snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
         session.open_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
         if snapshot.rows.len() + ids.len() > crate::format::MAX_RECORDS {
             return Err(Error::ResourceLimit);
@@ -284,6 +499,22 @@ impl Vault {
     }
 
     pub(crate) fn write_recovery(path: &Path, snapshot: &Snapshot) -> Result<()> {
+        Self::write_recovery_rows(
+            path,
+            &snapshot.envelope,
+            &snapshot.inventory,
+            snapshot.rows.iter().map(crate::EncryptedRecord::as_row),
+            &mut || Ok(()),
+        )
+    }
+
+    pub(crate) fn write_recovery_rows<'a>(
+        path: &Path,
+        envelope: &LockedVault,
+        inventory: &crate::Inventory,
+        rows: impl Iterator<Item = crate::format::EncryptedRow<'a>>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let path = Storage::reserve(path)?;
         let storage = Storage::connect(&path, false)?;
         let op = storage.operation()?;
@@ -296,25 +527,23 @@ impl Vault {
         tx.execute(
             "INSERT INTO vault_header(singleton,header,wrapped_key) VALUES(1,?1,?2)",
             (
-                snapshot.envelope.header().as_bytes().as_slice(),
-                snapshot.envelope.wrapped_key().as_slice(),
+                envelope.header().as_bytes().as_slice(),
+                envelope.wrapped_key().as_slice(),
             ),
         )
         .map_err(|e| op.sql_error(e))?;
-        for row in &snapshot.rows {
+        for (id, nonce, ciphertext) in rows {
             op.check()?;
+            check()?;
             tx.execute(
                 "INSERT INTO vault_records(record_id,nonce,ciphertext) VALUES(?1,?2,?3)",
-                (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
+                (id.as_slice(), nonce.as_slice(), ciphertext),
             )
             .map_err(|e| op.sql_error(e))?;
         }
         tx.execute(
             "INSERT INTO vault_inventory(singleton,manifest,authentication_tag) VALUES(1,?1,?2)",
-            (
-                snapshot.inventory.manifest(),
-                snapshot.inventory.tag().as_slice(),
-            ),
+            (inventory.manifest(), inventory.tag().as_slice()),
         )
         .map_err(|e| op.sql_error(e))?;
         tx.commit(&op)
@@ -324,7 +553,11 @@ impl Vault {
         check_envelope(
             self.envelope.as_ref().ok_or(Error::Locked)?,
             &snapshot.envelope,
-        )
+        )?;
+        self.session
+            .as_ref()
+            .ok_or(Error::Locked)?
+            .verify_bootstrap(snapshot)
     }
 
     fn change(&mut self, change: Change<'_>) -> Result<Option<[u8; 16]>> {
@@ -347,6 +580,9 @@ impl Vault {
         let tx = self.storage.begin(&op, true)?;
         let mut snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
         // Verify all old records before signing a replacement inventory. Never
         // bless an externally tampered row or regenerate a missing inventory.
         let existing =
@@ -463,7 +699,47 @@ enum Change<'a> {
     Update([u8; 16], &'a Record),
     Delete([u8; 16]),
 }
-fn check_envelope(expected: &LockedVault, actual: &LockedVault) -> Result<()> {
+fn same_backup(snapshot: &Snapshot, backup: &Snapshot) -> bool {
+    check_envelope(&backup.envelope, &snapshot.envelope).is_ok()
+        && snapshot.inventory.manifest() == backup.inventory.manifest()
+        && snapshot.inventory.tag() == backup.inventory.tag()
+}
+
+pub(crate) fn write_bootstrap(
+    db: &rusqlite::Connection,
+    op: &storage::Operation,
+    session: &UnlockedVault,
+    inventory: &crate::Inventory,
+    package: &[u8],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    for sql in storage::TRANSFER_TABLES {
+        db.execute_batch(sql).map_err(|e| op.sql_error(e))?;
+    }
+    let mut insert = db
+        .prepare("INSERT INTO vault_bootstrap VALUES(?1, ?2)")
+        .map_err(|e| op.sql_error(e))?;
+    for (index, chunk) in package.chunks(65536).enumerate() {
+        op.check()?;
+        check()?;
+        insert
+            .execute((index as i64, chunk))
+            .map_err(|e| op.sql_error(e))?;
+    }
+    let digest = Sha256::digest(package).into();
+    let tag = session.seal_bootstrap(inventory, &digest);
+    db.execute(
+        "INSERT INTO vault_bootstrap_auth VALUES(1, ?1)",
+        [tag.as_slice()],
+    )
+    .map_err(|e| op.sql_error(e))?;
+    db.pragma_update(None, "user_version", 3)
+        .map_err(|e| op.sql_error(e))?;
+    Ok(tag)
+}
+
+pub(crate) fn check_envelope(expected: &LockedVault, actual: &LockedVault) -> Result<()> {
     if expected.header().as_bytes() != actual.header().as_bytes()
         || expected.wrapped_key() != actual.wrapped_key()
     {

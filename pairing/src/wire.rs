@@ -6,9 +6,8 @@ use minicbor::{Decoder, Encoder};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
-// The largest message in the enrollment and pre-bootstrap exchange is the
-// membership batch. Vault data is never exchanged by this codec.
-const MAX_FRAME: usize = 4096;
+const MAX_FRAME: usize = 65536 + 128;
+pub(crate) const MAX_CHUNK: usize = 65536;
 
 pub struct PairHello {
     pub invitation: [u8; 16],
@@ -24,6 +23,13 @@ pub struct SyncHello {
     pub index: u8,
     pub membership_hash: [u8; 32],
     pub envelope_hash: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferOffer {
+    pub id: [u8; 16],
+    pub length: u64,
+    pub hash: [u8; 32],
 }
 
 pub enum Message {
@@ -44,6 +50,20 @@ pub enum Message {
     Membership {
         first_index: u8,
         entries: Vec<Entry>,
+    },
+    TransferOffer(TransferOffer),
+    TransferChunk {
+        id: [u8; 16],
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    TransferRequest {
+        id: Option<[u8; 16]>,
+        offset: u64,
+    },
+    TransferAck {
+        id: [u8; 16],
+        hash: [u8; 32],
     },
     Error(u8),
 }
@@ -162,6 +182,55 @@ impl Message {
                     entry.encode(&mut writer);
                 }
             }
+            Self::TransferOffer(offer) => {
+                writer
+                    .u8(15)
+                    .unwrap()
+                    .array(3)
+                    .unwrap()
+                    .bytes(&offer.id)
+                    .unwrap()
+                    .u64(offer.length)
+                    .unwrap()
+                    .bytes(&offer.hash)
+                    .unwrap();
+            }
+            Self::TransferChunk { id, offset, bytes } => {
+                writer
+                    .u8(16)
+                    .unwrap()
+                    .array(3)
+                    .unwrap()
+                    .bytes(id)
+                    .unwrap()
+                    .u64(*offset)
+                    .unwrap()
+                    .bytes(bytes)
+                    .unwrap();
+            }
+            Self::TransferRequest { id, offset } => {
+                writer.u8(17).unwrap().array(2).unwrap();
+                match id {
+                    Some(id) => {
+                        writer.bytes(id).unwrap();
+                    }
+                    None => {
+                        writer.null().unwrap();
+                    }
+                }
+                writer.u64(*offset).unwrap();
+            }
+            Self::TransferAck { id, hash } => {
+                writer
+                    .u8(18)
+                    .unwrap()
+                    .array(2)
+                    .unwrap()
+                    .bytes(id)
+                    .unwrap()
+                    .bytes(hash)
+                    .unwrap();
+            }
             Self::Error(code) => {
                 writer.u8(19).unwrap().array(1).unwrap().u8(*code).unwrap();
             }
@@ -262,6 +331,54 @@ impl Message {
                     entries,
                 }
             }
+            15 => {
+                array(&mut reader, 3)?;
+                let id = bytes(&mut reader)?;
+                let length = transfer_offset(&mut reader)?;
+                if length == 0 {
+                    return Err(PairingError::Invalid);
+                }
+                Self::TransferOffer(TransferOffer {
+                    id,
+                    length,
+                    hash: bytes(&mut reader)?,
+                })
+            }
+            16 => {
+                array(&mut reader, 3)?;
+                let id = bytes(&mut reader)?;
+                let offset = transfer_offset(&mut reader)?;
+                let bytes = reader.bytes().map_err(invalid)?;
+                if !(1..=MAX_CHUNK).contains(&bytes.len()) {
+                    return Err(PairingError::Invalid);
+                }
+                Self::TransferChunk {
+                    id,
+                    offset,
+                    bytes: bytes.to_vec(),
+                }
+            }
+            17 => {
+                array(&mut reader, 2)?;
+                let id = if reader.datatype().map_err(invalid)? == minicbor::data::Type::Null {
+                    reader.null().map_err(invalid)?;
+                    None
+                } else {
+                    Some(bytes(&mut reader)?)
+                };
+                let offset = transfer_offset(&mut reader)?;
+                if id.is_none() && offset != 0 {
+                    return Err(PairingError::Invalid);
+                }
+                Self::TransferRequest { id, offset }
+            }
+            18 => {
+                array(&mut reader, 2)?;
+                Self::TransferAck {
+                    id: bytes(&mut reader)?,
+                    hash: bytes(&mut reader)?,
+                }
+            }
             19 => {
                 array(&mut reader, 1)?;
                 let code = reader.u8().map_err(invalid)?;
@@ -277,6 +394,14 @@ impl Message {
         }
         Ok(message)
     }
+}
+
+fn transfer_offset(reader: &mut Decoder<'_>) -> Result<u64, PairingError> {
+    let value = reader.u64().map_err(invalid)?;
+    if value > crate::MAX_BOOTSTRAP_BYTES as u64 {
+        return Err(PairingError::Invalid);
+    }
+    Ok(value)
 }
 
 fn transport(_: std::io::Error) -> PairingError {

@@ -4,6 +4,7 @@ use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 mod backup;
 mod pairing;
 mod records;
+mod transfer;
 pub use backup::BackupFailure;
 pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
 use zeroize::Zeroizing;
@@ -60,6 +61,15 @@ impl MobileVault {
         }
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap()
+            .vault
+            .as_ref()
+            .is_some_and(Vault::is_read_only)
+    }
+
     pub fn lock(&self) {
         let mut session = self.session.lock().unwrap();
         session.generation = session.generation.wrapping_add(1);
@@ -92,6 +102,13 @@ impl MobileVault {
 }
 
 impl MobileVault {
+    fn activate_import(&self, generation: u64, vault: Vault) {
+        let mut session = self.session.lock().unwrap();
+        if session.generation == generation && !session.working && session.vault.is_none() {
+            session.vault = Some(vault);
+        }
+    }
+
     fn run(&self, operation: impl FnOnce() -> vigipastore_core::Result<Vault>) -> Outcome {
         let generation = {
             let mut session = self.session.lock().unwrap();
@@ -129,6 +146,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mobile = MobileVault::new(dir.path().to_str().unwrap().into());
         (dir, mobile)
+    }
+
+    #[test]
+    fn an_import_session_cannot_unlock_after_the_app_locks() {
+        let (_directory, mobile) = fixture();
+        let admitted = mobile.session.lock().unwrap().generation;
+        let vault = Vault::create(
+            &mobile.path,
+            b"test-only",
+            vigipastore_core::KdfParams {
+                memory_kib: 19456,
+                iterations: 2,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        mobile.lock();
+        mobile.activate_import(admitted, vault);
+        assert!(matches!(mobile.status(), Outcome::Locked));
     }
 
     #[test]

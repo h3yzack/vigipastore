@@ -3,6 +3,7 @@ use rusqlite::{
     config::DbConfig, limits::Limit, types::ValueRef, Connection, OpenFlags, Transaction,
     TransactionBehavior,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
@@ -18,6 +19,11 @@ pub(crate) const TABLES: [&str;3] = [
     "CREATE TABLE vault_header (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), header BLOB NOT NULL, wrapped_key BLOB NOT NULL)",
     "CREATE TABLE vault_records (record_id BLOB PRIMARY KEY NOT NULL CHECK (length(record_id) = 16), nonce BLOB NOT NULL CHECK (length(nonce) = 24), ciphertext BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE vault_inventory (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest BLOB NOT NULL, authentication_tag BLOB NOT NULL CHECK (length(authentication_tag) = 32))",
+];
+
+pub(crate) const TRANSFER_TABLES: [&str; 2] = [
+    "CREATE TABLE vault_bootstrap (chunk_index INTEGER PRIMARY KEY CHECK (chunk_index >= 0), payload BLOB NOT NULL CHECK (length(payload) BETWEEN 1 AND 65536))",
+    "CREATE TABLE vault_bootstrap_auth (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), authentication_tag BLOB NOT NULL CHECK (length(authentication_tag) = 32))",
 ];
 
 /// Cooperative cancellation is sticky until explicitly reset by the owner.
@@ -83,6 +89,7 @@ pub(crate) struct Snapshot {
     pub(crate) envelope: LockedVault,
     pub(crate) inventory: Inventory,
     pub(crate) rows: Vec<EncryptedRecord>,
+    pub(crate) bootstrap: Option<([u8; 32], [u8; 32])>,
 }
 
 impl Storage {
@@ -131,7 +138,7 @@ impl Storage {
             // or touch shared-memory files. WAL-visible versions are checked in
             // the read transaction as well.
             let version = u32::from_be_bytes(bytes[60..64].try_into().expect("fixed field"));
-            if version != 2 {
+            if !matches!(version, 2 | 3) {
                 return Err(Error::UnsupportedFormat);
             }
         }
@@ -178,16 +185,24 @@ impl Storage {
     }
 
     pub(crate) fn begin(&self, op: &Operation, write: bool) -> Result<ControlledTransaction<'_>> {
-        op.check()?;
-        let transaction = Transaction::new_unchecked(
-            &self.db,
+        self.begin_with(
+            op,
             if write {
                 TransactionBehavior::Immediate
             } else {
                 TransactionBehavior::Deferred
             },
         )
-        .map_err(|e| op.sql_error(e))?;
+    }
+
+    pub(crate) fn begin_with(
+        &self,
+        op: &Operation,
+        behavior: TransactionBehavior,
+    ) -> Result<ControlledTransaction<'_>> {
+        op.check()?;
+        let transaction =
+            Transaction::new_unchecked(&self.db, behavior).map_err(|e| op.sql_error(e))?;
         self.active.store(true, Ordering::Relaxed);
         Ok(ControlledTransaction {
             transaction: Some(transaction),
@@ -279,19 +294,19 @@ fn compact(sql: &str) -> String {
         .collect()
 }
 
-pub(crate) fn validate_schema(db: &Connection, op: &Operation) -> Result<()> {
+fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
     op.check()?;
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| op.sql_error(e))?;
-    if version != 2 {
+    if !matches!(version, 2 | 3) {
         return Err(Error::UnsupportedFormat);
     }
     let mut stmt = db
         .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 33")
         .map_err(|e| op.sql_error(e))?;
     let mut entries = stmt.query([]).map_err(|e| op.sql_error(e))?;
-    let mut seen = [false; 3];
+    let mut seen = [false; 5];
     while let Some(row) = entries.next().map_err(|e| op.sql_error(e))? {
         op.check()?;
         let typ: &str = row
@@ -336,6 +351,8 @@ pub(crate) fn validate_schema(db: &Connection, op: &Operation) -> Result<()> {
             "vault_header" => 0,
             "vault_records" => 1,
             "vault_inventory" => 2,
+            "vault_bootstrap" if version == 3 => 3,
+            "vault_bootstrap_auth" if version == 3 => 4,
             _ => return Err(Error::InvalidFormat),
         };
         let sql: &str = row
@@ -347,16 +364,25 @@ pub(crate) fn validate_schema(db: &Connection, op: &Operation) -> Result<()> {
             || table != name
             || seen[index]
             || sql.len() > 65536
-            || compact(sql) != compact(TABLES[index])
+            || compact(sql)
+                != compact(if index < TABLES.len() {
+                    TABLES[index]
+                } else {
+                    TRANSFER_TABLES[index - TABLES.len()]
+                })
         {
             return Err(Error::InvalidFormat);
         }
         seen[index] = true;
     }
-    if seen != [true; 3] {
-        return Err(Error::InvalidFormat);
+    if seen != [true, true, true, version == 3, version == 3] {
+        return Err(if version == 3 {
+            Error::UnsupportedFormat
+        } else {
+            Error::InvalidFormat
+        });
     }
-    Ok(())
+    Ok(version)
 }
 
 fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> Result<&'a [u8]> {
@@ -367,7 +393,7 @@ fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> Result<&'a [u8]> {
 }
 
 pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
-    validate_schema(db, op)?;
+    let version = validate_schema(db, op)?;
     let envelope = {
         let mut stmt = db
             .prepare("SELECT singleton,header,wrapped_key FROM vault_header LIMIT 2")
@@ -440,7 +466,64 @@ pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
         envelope,
         inventory,
         rows: output,
+        bootstrap: if version == 3 {
+            Some(bootstrap_proof(db, op)?)
+        } else {
+            None
+        },
     })
+}
+
+fn bootstrap_proof(db: &Connection, op: &Operation) -> Result<([u8; 32], [u8; 32])> {
+    let tag: Vec<u8> = db
+        .query_row(
+            "SELECT authentication_tag FROM vault_bootstrap_auth WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| op.sql_error(e))?;
+    let mut digest = Sha256::new();
+    visit_bootstrap(db, op, |payload| {
+        digest.update(payload);
+        Ok(())
+    })?;
+    Ok((
+        digest.finalize().into(),
+        tag.try_into().map_err(|_| Error::InvalidFormat)?,
+    ))
+}
+
+pub(crate) fn visit_bootstrap(
+    db: &Connection,
+    op: &Operation,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut query = db
+        .prepare("SELECT chunk_index,payload FROM vault_bootstrap ORDER BY chunk_index")
+        .map_err(|e| op.sql_error(e))?;
+    let mut rows = query.query([]).map_err(|e| op.sql_error(e))?;
+    let mut index = 0i64;
+    let mut total = 0usize;
+    while let Some(row) = rows.next().map_err(|e| op.sql_error(e))? {
+        op.check()?;
+        let payload = blob(row, 1)?;
+        if row.get::<_, i64>(0).map_err(|_| Error::InvalidFormat)? != index
+            || !(1..=65536).contains(&payload.len())
+            || total != index as usize * 65536
+        {
+            return Err(Error::InvalidFormat);
+        }
+        total += payload.len();
+        if total > vigipastore_pairing::MAX_BOOTSTRAP_BYTES {
+            return Err(Error::ResourceLimit);
+        }
+        visit(payload)?;
+        index += 1;
+    }
+    if index == 0 {
+        return Err(Error::InvalidFormat);
+    }
+    Ok(())
 }
 
 pub(crate) fn write_inventory(

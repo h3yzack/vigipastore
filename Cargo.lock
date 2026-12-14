@@ -961,6 +961,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2",
+ "vigipastore-pairing",
  "zeroize",
 ]
 
