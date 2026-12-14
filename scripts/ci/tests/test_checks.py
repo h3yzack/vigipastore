@@ -37,9 +37,6 @@ class SelectionTests(unittest.TestCase):
             ('LICENSE', (False, True, True)),
             ('docs/roadmap.md', (False, False, False)),
             ('README.md', (False, False, False)),
-            ('frontend/src/App.tsx', (False, False, False)),
-            ('backend/requirements.txt', (False, False, False)),
-            ('deployments/main.tf', (False, False, False)),
             ('new-build-setting.conf', (True, True, True)),
         ]
         for path, expected in cases:

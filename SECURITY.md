@@ -2,9 +2,8 @@
 
 VigiPastore is experimental. Use dummy credentials until the documented release
 security and recovery gates pass. No version currently carries a general-use
-security assurance or a promised support lifetime. Production vault creation is
-disabled pending the required benchmarks. The legacy web application is a
-separate development baseline and should not be deployed as a shared service.
+security assurance or a promised support lifetime. Experimental vault creation is available on supported macOS and Android builds.
+The archived web application is for development reference. See the [legacy baseline](https://github.com/h3yzack/vigipastore/tree/baseline-pre-desktop).
 
 ## Reporting vulnerabilities
 

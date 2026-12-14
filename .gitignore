@@ -10,3 +10,8 @@
 /release-output/
 /generated-notes.md
 /release-notes.md
+
+# Local files left by the archived web app
+/backend/
+/frontend/
+/deployments/
