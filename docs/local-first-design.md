@@ -22,7 +22,7 @@ Keep the vault format and shared core independent of Android-specific assumption
 
 Keep key material inside the core where practical; define and review what crosses the interface, including master-password entry and plaintext needed for display. Restrict Tauri capabilities and validate every command; authenticate Android requests at the appropriate boundary. Avoid logging sensitive values across either bridge. Use maintained compatible libraries, pin and review dependencies, and test release builds and bindings on all supported platforms. Framework selection does not establish cryptographic security or guarantee integration: cross-platform interoperability and Android lifecycle, networking and packaging must be tested before release.
 
-The existing FastAPI/PostgreSQL web application is not part of the new app. The new implementation starts with empty vaults; retain the existing code as reference until its removal is deliberately included in the transition. The `baseline-pre-desktop` tag preserves the prior committed version.
+The existing FastAPI/PostgreSQL web application is not part of the new app. The new implementation starts with empty vaults; the [legacy baseline](https://github.com/h3yzack/vigipastore/tree/baseline-pre-desktop) preserves the web source and setup instructions.
 
 ## Security boundaries
 

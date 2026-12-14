@@ -42,7 +42,7 @@ def select(paths):
                 affected.add('tooling')
         elif path == 'LICENSE':
             affected.update(('desktop', 'tooling'))
-        elif path.startswith(('docs/', '.github/ISSUE_TEMPLATE/', 'frontend/', 'backend/', 'deployments/')) or path in ('README.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CHANGELOG.md', '.github/FUNDING.yml'):
+        elif path.startswith(('docs/', '.github/ISSUE_TEMPLATE/')) or path in ('README.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CHANGELOG.md', '.github/FUNDING.yml'):
             pass
         else:
             affected.update(COMPONENTS)

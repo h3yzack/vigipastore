@@ -1,6 +1,6 @@
 # Roadmap
 
-This roadmap records agreed product direction, not a release schedule. The existing web application is experimental; the local encrypted Rust core and experimental macOS and Android apps are implemented; LAN synchronization remains planned. The `baseline-pre-desktop` tag preserves the current web-app baseline. The [LAN pairing and sync specification](lan-sync-v1.md) describes the planned v0.3.0 protocol.
+The experimental macOS and Android vaults support authenticated LAN pairing and reconnect. [First vault transfer](https://github.com/h3yzack/vigipastore/issues/40) is the next step toward two-way sync. See the [LAN pairing and sync specification](lan-sync-v1.md) and the [archived web app](https://github.com/h3yzack/vigipastore/tree/baseline-pre-desktop).
 
 ## Product direction
 
@@ -36,11 +36,11 @@ Milestones can overlap when their prerequisites are met. Early builds must be la
 ## Development and releases
 
 - Keep `main` reviewable; use short-lived branches and pull requests for focused work. Protect `main` and require the checks appropriate to each change when project settings allow.
-- GitHub Actions should run lint, builds and meaningful tests on pull requests and `main`. Add cross-platform builds and security checks as the implementation matures. Core and desktop workflows run on macOS and Windows (core also runs on Linux). Legacy web and infrastructure deployment jobs remain disabled. Release preparation is tracked in issue #7; installer validation and distribution are separate from CI builds.
+- GitHub Actions should run lint, builds and meaningful tests on pull requests and `main`. Add cross-platform builds and security checks as the implementation matures. Core and desktop workflows run on macOS and Windows (core also runs on Linux). Release preparation is tracked in issue #7; installer validation and distribution are separate from CI builds.
 - Use versioned prereleases such as `v0.1.0-alpha.1` for early testing. A version tag should build the exact tagged source, run required checks and create a draft GitHub Release with platform artifacts and checksums. Configure signing and macOS notarization as appropriate, and verify installers on clean systems before publication.
 - Review release notes before publishing: describe features, fixes, security changes, vault format and migration compatibility, known limitations, downloads and verification. Link matching source and include applicable license notices.
 - Do not treat a release tag or a successful pipeline as proof of a security audit. Publishing a release remains a deliberate maintainer decision.
 
 ## Community
 
-Keep the project GPL-3.0 licensed unless maintainers explicitly decide otherwise. Establish contribution guidance and a private vulnerability reporting channel before soliciting broad contributions. Add a funding link only after a suitable sponsorship or donation account exists; do not collect unnecessary personal or vault data for funding.
+Keep the project GPL-3.0 licensed unless maintainers explicitly decide otherwise. Establish contribution guidance and a private vulnerability reporting channel before soliciting broad contributions. The project accepts voluntary support through [GitHub Sponsors](https://github.com/sponsors/h3yzack).

@@ -2,8 +2,7 @@
 
 The experimental desktop application lives in `desktop/`. It uses React and
 TypeScript in a Tauri 2 shell and calls the shared Rust core directly. It ships
-no FastAPI process, database server, account service or network sync. The legacy
-`frontend/` and `backend/` applications are separate and unchanged.
+an embedded database and supports authenticated LAN pairing and reconnect.
 
 ## Development and verification
 
@@ -43,8 +42,7 @@ installers.
 The CI selection script is `scripts/ci/checks.py`. UI-only changes select desktop
 validation; shared core changes select core and desktop validation. Native Rust
 and Rust dependency changes also select both. Release inputs select release-tool
-validation as applicable. Deleted paths and both sides of renames are considered. The independent legacy
-`frontend/`, `backend/` and `deployments/` trees do not select these matrices.
+validation as applicable. Deleted paths and both sides of renames are considered.
 An unavailable Git range selects full validation; manual runs always select every
 component with full matrices. Documentation-only changes can skip the heavy jobs.
 

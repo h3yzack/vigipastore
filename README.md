@@ -1,4 +1,4 @@
-<img src="frontend/public/vigipastore.svg" alt="" width="56">
+<img src="docs/assets/vigipastore.svg" alt="" width="56">
 
 # VigiPastore
 
