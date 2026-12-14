@@ -4,3 +4,6 @@ mod controller;
 mod native;
 #[cfg(feature = "native")]
 pub use native::run;
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod pairing;

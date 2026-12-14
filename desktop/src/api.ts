@@ -20,3 +20,10 @@ export async function onLocked(callback: () => void) {
 export function activity() {
   void invoke("activity").catch(() => {});
 }
+
+export function pairingRequest(action: import("./DevicesPanel").PairingAction) {
+  return invoke<import("./DevicesPanel").PairingStatus>("pairing_request", {
+    epoch,
+    action,
+  });
+}

@@ -1,16 +1,7 @@
 import { useState } from "react";
 import type { VaultRecord } from "./types";
-function RecordDate({ value }: { value: number }) {
-  const date = new Date(value);
-  return (
-    <time dateTime={date.toISOString()}>
-      {new Intl.DateTimeFormat(undefined, {
-        dateStyle: "medium",
-        timeStyle: "long",
-      }).format(date)}
-    </time>
-  );
-}
+import LocalDateTime from "./LocalDateTime";
+
 export default function Details({
   record,
   copy,
@@ -66,13 +57,13 @@ export default function Details({
         <div>
           <dt>Created</dt>
           <dd>
-            <RecordDate value={record.createdAt} />
+            <LocalDateTime value={record.createdAt} />
           </dd>
         </div>
         <div>
           <dt>Last modified</dt>
           <dd>
-            <RecordDate value={record.modifiedAt} />
+            <LocalDateTime value={record.modifiedAt} />
           </dd>
         </div>
       </dl>

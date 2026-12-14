@@ -191,6 +191,7 @@ def collect(root, metadata, output, target=None, npm_tree=None, target_metadata=
             texts.append(target_file.relative_to(output).as_posix())
         project = ecosystem == 'cargo' and (
             (name == 'vigipastore-core' and directory.resolve() == (root / 'core').resolve()) or
+            (name == 'vigipastore-pairing' and directory.resolve() == (root / 'pairing').resolve()) or
             (name == 'vigipastore-desktop' and directory.resolve() == (root / 'desktop/src-tauri').resolve()))
         if project:
             if license_id != 'GPL-3.0-only':

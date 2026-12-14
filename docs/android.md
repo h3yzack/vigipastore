@@ -67,3 +67,21 @@ On a device without a local vault, choose **Restore vault from backup** from
 choose **Restore vault**. Unlock the restored vault with that same password.
 You can use an encrypted format v2 backup from either Android or macOS.
 A full Android restore requires an app installation with no local vault.
+
+## Pair with a Device
+
+On a new installation, open **Create your vault → Pair with a Device**. Keep both
+apps open on the same local network. Unlock the Mac vault and open **Settings →
+Devices → Pair a Device**. Scan the invitation with the Android app and
+compare the eight-digit codes. Confirm on both devices only when they match.
+The camera reads invitations on the device.
+
+Pairing saves the device identities using Android Keystore protection and
+macOS Keychain. You can close and reopen the apps, then return to **Pair with a
+Device** and tap **Check connection**. This uses the Mac address saved while pairing.
+The Mac must still be reachable at that address, with its vault unlocked. If the
+initial confirmation was interrupted, **Check connection** can recover a grant
+that the Mac already saved.
+
+Pairing prepares the connection for a future vault transfer. Your Android app
+continues to show the first-run screen until it has a local vault.

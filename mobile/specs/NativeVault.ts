@@ -5,6 +5,12 @@ export interface Spec extends TurboModule {
   status(): Promise<string>;
   create(password: string, confirmation: string): Promise<string>;
   unlock(password: string): Promise<string>;
+  pairingStatus(): Promise<string>;
+  scanPairingInvitation(): Promise<string>;
+  approvePairing(code: string): Promise<boolean>;
+  checkPairingConnection(): Promise<boolean>;
+  cancelPairing(): void;
+  discardPendingPairing(): Promise<boolean>;
   lock(): Promise<string>;
   exportBackup(): Promise<string>;
   chooseBackup(): Promise<string>;

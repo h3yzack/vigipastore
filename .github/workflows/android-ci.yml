@@ -5,6 +5,7 @@ on:
     paths:
       - 'mobile/**'
       - 'core/**'
+      - 'pairing/**'
       - 'Cargo.toml'
       - '.github/workflows/android-ci.yml'
   workflow_dispatch:

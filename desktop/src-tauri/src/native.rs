@@ -33,6 +33,8 @@ impl Clipboard {
 }
 struct Desktop {
     controller: Controller,
+    #[cfg(target_os = "macos")]
+    pairing: crate::pairing::Pairing,
     clipboard: Mutex<Option<Clipboard>>,
 }
 fn lock(app: &tauri::AppHandle) {
@@ -40,6 +42,8 @@ fn lock(app: &tauri::AppHandle) {
         return;
     };
     state.controller.lock();
+    #[cfg(target_os = "macos")]
+    state.pairing.stop();
     if let Ok(mut clipboard) = state.clipboard.lock() {
         if let Some(c) = clipboard.as_mut() {
             c.cleanup(true);
@@ -116,7 +120,21 @@ async fn request(
             }
             return Ok(Value::Null);
         }
+        #[cfg(target_os = "macos")]
+        let starts_session = matches!(
+            operation,
+            Operation::Create { .. } | Operation::Unlock { .. }
+        );
         let result = state.controller.apply(epoch, operation, path);
+        #[cfg(target_os = "macos")]
+        if starts_session
+            && result.is_ok()
+            && app
+                .get_webview_window("main")
+                .is_some_and(|window| window.is_focused().unwrap_or(false))
+        {
+            state.pairing.resume(&state.controller);
+        }
         if result.as_ref().is_err_and(|e| e == "Locked") {
             lock(&app);
         }
@@ -125,6 +143,33 @@ async fn request(
     .await
     .map_err(|_| "OperationFailed".to_owned())?
 }
+#[tauri::command]
+async fn pairing_request(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<Desktop>>,
+    epoch: u64,
+    action: Value,
+) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let action = serde_json::from_value(action).map_err(|_| "PairingUnavailable")?;
+        let state = Arc::clone(&state);
+        tauri::async_runtime::spawn_blocking(move || {
+            if !window.is_focused().unwrap_or(false) {
+                return Err("PairingUnavailable".into());
+            }
+            state.pairing.apply(&state.controller, epoch, action)
+        })
+        .await
+        .map_err(|_| "PairingUnavailable".to_owned())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, state, epoch, action);
+        Err("PairingUnsupported".into())
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -149,6 +194,8 @@ pub fn run() {
             app.manage(Arc::new(Desktop {
                 controller: Controller::new(directory.join("vault.sqlite")),
                 clipboard: Mutex::new(clipboard),
+                #[cfg(target_os = "macos")]
+                pairing: Default::default(),
             }));
             for event in ["system:lock", "system:suspend", "system:resume"] {
                 let handle = app.handle().clone();
@@ -190,6 +237,18 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(state) = window.app_handle().try_state::<Arc<Desktop>>() {
+                    state.pairing.foreground(*focused);
+                    if *focused {
+                        let state = Arc::clone(&state);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            state.pairing.resume(&state.controller)
+                        });
+                    }
+                }
+            }
             if matches!(
                 event,
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
@@ -197,7 +256,12 @@ pub fn run() {
                 lock(window.app_handle());
             }
         })
-        .invoke_handler(tauri::generate_handler![request, lock_now, activity])
+        .invoke_handler(tauri::generate_handler![
+            request,
+            lock_now,
+            activity,
+            pairing_request
+        ])
         .run(tauri::generate_context!())
         .expect("unable to start desktop application");
 }

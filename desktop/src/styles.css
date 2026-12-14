@@ -128,12 +128,12 @@ aside {
   padding-bottom: 21px;
   border-bottom: 1px solid #dde2db;
 }
-nav {
+aside > nav {
   display: flex;
   flex-direction: column;
   gap: 9px;
 }
-nav button {
+aside > nav button {
   border: 0;
   background: none;
   text-align: left;
@@ -141,7 +141,7 @@ nav button {
   justify-content: space-between;
   padding: 13px 12px;
 }
-nav button[aria-current] {
+aside > nav button[aria-current] {
   background: #e1eddb;
   color: #1e5727;
   font-weight: 600;
@@ -579,4 +579,58 @@ dialog::backdrop {
 .record-dates dd {
   margin: 6px 0 0;
   overflow-wrap: anywhere;
+}
+
+.settings-navigation {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(6rem, 1fr));
+  width: fit-content;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  margin-bottom: 1.5rem;
+  border: 1px solid #dde2db;
+  border-radius: 9px;
+  background: #f7f8f4;
+}
+.settings-navigation button {
+  min-height: 2.5rem;
+  border: 0;
+  background: transparent;
+  font-weight: 600;
+}
+.settings-navigation button:hover,
+.settings-navigation button[aria-pressed="true"] {
+  background: #e1eddb;
+  color: #1e5727;
+}
+.devices-panel .pairing-qr {
+  display: block;
+  width: 256px;
+  max-width: 100%;
+  border-radius: 0.5rem;
+}
+.devices-panel .pairing-code {
+  display: block;
+  font:
+    1.75rem ui-monospace,
+    monospace;
+  letter-spacing: 0.15em;
+}
+.devices-panel button + button {
+  margin-inline-start: 0.5rem;
+}
+
+.paired-devices {
+  max-width: 550px;
+  padding: 0;
+  list-style: none;
+}
+.paired-devices li {
+  padding: 0.75rem 0;
+  border-bottom: 1px solid #dde2db;
+  overflow-wrap: anywhere;
+}
+.paired-devices p {
+  margin: 0.25rem 0 0;
+  color: #697268;
 }

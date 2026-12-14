@@ -2,6 +2,7 @@ use std::{io::ErrorKind, path::PathBuf, sync::Mutex};
 use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 
 mod backup;
+mod pairing;
 mod records;
 pub use backup::BackupFailure;
 pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
