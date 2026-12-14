@@ -139,36 +139,27 @@ function VaultScreen() {
     </Text>
   );
 
+  function leavePairing() {
+    const generation = epoch.current;
+    setPage('records');
+    setStatus('LOADING');
+    vault.status().then(
+      result => {
+        if (AppState.currentState === 'active' && generation === epoch.current)
+          setStatus(result);
+      },
+      () => {
+        if (AppState.currentState === 'active' && generation === epoch.current)
+          setStatus('UNAVAILABLE');
+      },
+    );
+  }
+
   if (page === 'pairing' && (creating || status === 'LOADING')) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
-        <PairingScreen
-          back={() => {
-            const generation = epoch.current;
-            setPage('records');
-            vault.status().then(
-              result => {
-                if (
-                  AppState.currentState === 'active' &&
-                  generation === epoch.current
-                )
-                  setStatus(result);
-              },
-              () => {
-                if (
-                  AppState.currentState === 'active' &&
-                  generation === epoch.current
-                )
-                  setStatus('UNAVAILABLE');
-              },
-            );
-          }}
-          installed={() => {
-            setStatus('LOCKED');
-            setPage('records');
-          }}
-        />
+        <PairingScreen back={leavePairing} installed={leavePairing} />
       </SafeAreaView>
     );
   }

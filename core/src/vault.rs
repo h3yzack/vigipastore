@@ -81,6 +81,37 @@ impl Vault {
         })
     }
 
+    pub(crate) fn open_authenticated_transfer(
+        path: &Path,
+        session: UnlockedVault,
+        expected_envelope: &LockedVault,
+        expected_bootstrap_tag: &[u8; 32],
+    ) -> Result<Self> {
+        let storage = Storage::connect(path, true)?;
+        let envelope = {
+            let op = storage.operation()?;
+            let tx = storage.begin(&op, false)?;
+            let snapshot = storage::snapshot(&tx, &op)?;
+            check_envelope(expected_envelope, &snapshot.envelope)?;
+            if !snapshot
+                .bootstrap
+                .is_some_and(|(_, tag)| &tag == expected_bootstrap_tag)
+            {
+                return Err(Error::IntegrityFailed);
+            }
+            session.verify_bootstrap(&snapshot)?;
+            session
+                .verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+            snapshot.envelope
+        };
+        Ok(Self {
+            storage,
+            session: Some(session),
+            envelope: Some(envelope),
+            read_only: true,
+        })
+    }
+
     /// Unlock authenticates the complete set; failure also locks an already
     /// unlocked object so stale keys cannot be used after a failed re-unlock.
     pub fn unlock(&mut self, password: &[u8]) -> Result<()> {
@@ -681,7 +712,7 @@ pub(crate) fn write_bootstrap(
     inventory: &crate::Inventory,
     package: &[u8],
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     for sql in storage::TRANSFER_TABLES {
         db.execute_batch(sql).map_err(|e| op.sql_error(e))?;
@@ -704,7 +735,8 @@ pub(crate) fn write_bootstrap(
     )
     .map_err(|e| op.sql_error(e))?;
     db.pragma_update(None, "user_version", 3)
-        .map_err(|e| op.sql_error(e))
+        .map_err(|e| op.sql_error(e))?;
+    Ok(tag)
 }
 
 pub(crate) fn check_envelope(expected: &LockedVault, actual: &LockedVault) -> Result<()> {

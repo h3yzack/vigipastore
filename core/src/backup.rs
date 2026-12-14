@@ -74,13 +74,45 @@ impl RecoveredVault {
             .map_err(|_| Error::Io)?
             .sync_all()
             .map_err(|_| Error::Io)?;
-        Ok(PreparedRestore { stage })
+        Ok(PreparedRestore {
+            stage,
+            authentication: None,
+        })
     }
 }
 
 /// Staged recovery database. Publication never replaces an existing vault.
 pub struct PreparedRestore {
     stage: Stage,
+    authentication: Option<TransferAuthentication>,
+}
+
+struct TransferAuthentication {
+    session: UnlockedVault,
+    envelope: LockedVault,
+    bootstrap_tag: [u8; 32],
+}
+
+/// A published transfer with the keys that already authenticated its contents.
+pub struct PublishedTransfer {
+    path: PathBuf,
+    authentication: TransferAuthentication,
+    durable: bool,
+}
+
+impl PublishedTransfer {
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    pub fn open(self) -> Result<Vault> {
+        let TransferAuthentication {
+            session,
+            envelope,
+            bootstrap_tag,
+        } = self.authentication;
+        Vault::open_authenticated_transfer(&self.path, session, &envelope, &bootstrap_tag)
+    }
 }
 
 impl PreparedRestore {
@@ -130,14 +162,16 @@ impl PreparedRestore {
         let stage = Stage::first_transfer(path.as_ref())?;
         destination_unused(&stage.destination)?;
         Vault::write_recovery_rows(&stage.file, &envelope, &inventory, rows(), &mut check)?;
-        {
+        let bootstrap_tag = {
             use crate::storage::Storage;
             let storage = Storage::connect(&stage.file, true)?;
             let op = storage.operation()?;
             let tx = storage.begin(&op, true)?;
-            crate::vault::write_bootstrap(&tx, &op, &session, &inventory, package, &mut check)?;
+            let tag =
+                crate::vault::write_bootstrap(&tx, &op, &session, &inventory, package, &mut check)?;
             tx.commit(&op)?;
-        }
+            tag
+        };
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -145,7 +179,18 @@ impl PreparedRestore {
             .map_err(|_| Error::Io)?
             .sync_all()
             .map_err(|_| Error::Io)?;
-        Ok((Self { stage }, verified.membership.tip()))
+        let authentication = Some(TransferAuthentication {
+            session,
+            envelope,
+            bootstrap_tag,
+        });
+        Ok((
+            Self {
+                stage,
+                authentication,
+            },
+            verified.membership.tip(),
+        ))
     }
 
     pub fn publish(self) -> Result<()> {
@@ -157,6 +202,20 @@ impl PreparedRestore {
         destination_unused(&self.stage.destination)?;
         self.stage
             .publish_with_durability(BackupWriteMode::CreateNew)
+    }
+
+    /// Publish without overwriting a vault and retain the transfer's verified keys.
+    pub fn publish_first_transfer(self) -> Result<PublishedTransfer> {
+        let authentication = self.authentication.ok_or(Error::InvalidFormat)?;
+        destination_unused(&self.stage.destination)?;
+        let durable = self
+            .stage
+            .publish_with_durability(BackupWriteMode::CreateNew)?;
+        Ok(PublishedTransfer {
+            path: self.stage.destination.clone(),
+            authentication,
+            durable,
+        })
     }
 
     pub fn clear_interrupted_first_transfer(path: impl AsRef<Path>) {

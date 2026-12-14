@@ -43,6 +43,8 @@ export default function PairingScreen({
   const [password, setPassword] = useState('');
   const autoStarted = useRef(false);
   const active = useRef(true);
+  const importing = useRef(false);
+  const cancelling = useRef(false);
   useEffect(() => {
     active.current = true;
     let mounted = true;
@@ -130,22 +132,50 @@ export default function PairingScreen({
     return () => clearTimeout(timer);
   }, [status?.stage, busy]);
 
+  async function cancelTransfer() {
+    if (cancelling.current) return;
+    cancelling.current = true;
+    setPassword('');
+    try {
+      await vault.cancelFirstTransfer();
+      if (active.current) back();
+    } catch {
+      cancelling.current = false;
+      if (active.current) {
+        setBusy(importing.current);
+        setMessage('Could not cancel the transfer. Try again.');
+      }
+    }
+  }
+
   async function install() {
+    if (importing.current || cancelling.current) return;
+    importing.current = true;
     setBusy(true);
     setMessage('');
     const operation = vault.installFirstVault(password);
     setPassword('');
     try {
       const result = await operation;
-      if (!active.current || AppState.currentState !== 'active') return;
+      if (
+        !active.current ||
+        cancelling.current ||
+        AppState.currentState !== 'active'
+      )
+        return;
       if (result === 'INSTALLED') installed();
       else if (result === 'WRONG_PASSWORD')
         setMessage('That master password could not unlock the vault.');
     } catch {
-      if (active.current && AppState.currentState === 'active')
+      if (
+        active.current &&
+        !cancelling.current &&
+        AppState.currentState === 'active'
+      )
         setMessage('Could not import the vault. Try again.');
     } finally {
-      if (active.current) setBusy(false);
+      importing.current = false;
+      if (active.current && !cancelling.current) setBusy(false);
     }
   }
 
@@ -176,7 +206,10 @@ export default function PairingScreen({
         <View style={styles.card}>
           <Pressable
             accessibilityRole="button"
-            onPress={back}
+            onPress={() => {
+              if (importing.current) cancelTransfer();
+              else back();
+            }}
             style={styles.link}
           >
             <Text style={styles.linkText}>← Back</Text>
@@ -327,9 +360,7 @@ export default function PairingScreen({
               accessibilityRole="button"
               style={styles.link}
               onPress={() => {
-                setPassword('');
-                vault.cancelFirstTransfer().catch(() => {});
-                back();
+                cancelTransfer();
               }}
             >
               <Text style={styles.linkText}>Cancel transfer</Text>

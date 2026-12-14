@@ -11,7 +11,10 @@ use vigipastore_pairing::{
 };
 use zeroize::Zeroizing;
 
-use crate::pairing::{MobilePairing, PairingStage, ProtectedPairingStorage};
+use crate::{
+    pairing::{MobilePairing, PairingStage, ProtectedPairingStorage},
+    MobileVault,
+};
 
 const STAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 type Tip = (u8, [u8; 32]);
@@ -189,7 +192,7 @@ impl MobilePairing {
     pub fn install_first_vault(
         &self,
         generation: u64,
-        directory: String,
+        vault: std::sync::Arc<MobileVault>,
         bytes: Vec<u8>,
         password: String,
         storage: Box<dyn ProtectedPairingStorage>,
@@ -198,7 +201,8 @@ impl MobilePairing {
         if !self.begin(generation) {
             return TransferOutcome::Retry;
         }
-        let directory = Path::new(&directory);
+        let vault_generation = vault.session.lock().unwrap().generation;
+        let directory = vault.path.parent().expect("vault path has a parent");
         let stage = Stage::new(directory);
         stage.clear_if_expired();
         let result = (|| {
@@ -234,7 +238,7 @@ impl MobilePairing {
                 return Err(TransferOutcome::Retry);
             }
             let prepared = PreparedRestore::prepare_first_transfer_checked(
-                directory.join("vault.sqlite"),
+                &vault.path,
                 &package,
                 &state.group,
                 password.as_bytes(),
@@ -247,6 +251,8 @@ impl MobilePairing {
                 },
             );
             drop(password);
+            drop(package);
+            drop(file);
             let (prepared, package_tip) = match prepared {
                 Ok(result) => result,
                 Err(VaultError::UnlockFailed) => return Err(TransferOutcome::WrongPassword),
@@ -273,13 +279,13 @@ impl MobilePairing {
                 stage.clear();
                 return Err(TransferOutcome::Retry);
             }
-            let durable = {
+            let published = {
                 let attempt = self.attempt.lock().unwrap();
                 if attempt.generation != generation {
                     return Err(TransferOutcome::Retry);
                 }
-                let durable = match prepared.publish_with_durability() {
-                    Ok(durable) => durable,
+                let published = match prepared.publish_first_transfer() {
+                    Ok(published) => published,
                     Err(error) => {
                         if error == VaultError::AlreadyExists {
                             stage.clear();
@@ -288,15 +294,25 @@ impl MobilePairing {
                     }
                 };
                 stage.clear();
-                durable
+                published
             };
             // A lost ACK does not roll back an already-installed vault.
-            if durable {
+            if published.is_durable() {
                 let _ = Message::TransferAck {
                     id: offer.id,
                     hash: offer.hash,
                 }
                 .write(&mut channel);
+                if self.generation() != generation {
+                    return Ok(());
+                }
+                let Ok(unlocked) = published.open() else {
+                    return Ok(());
+                };
+                let attempt = self.attempt.lock().unwrap();
+                if attempt.generation == generation {
+                    vault.activate_import(vault_generation, unlocked);
+                }
             }
             Ok(())
         })();
@@ -385,6 +401,7 @@ mod tests {
         let mac = tempfile::tempdir().unwrap();
         let phone = tempfile::tempdir().unwrap();
         let directory = phone.path().to_str().unwrap();
+        let imported = Arc::new(MobileVault::new(directory.into()));
         let password = "test-only vault password";
         // Select the host's private LAN address without sending any packets.
         let route = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -509,7 +526,7 @@ mod tests {
             assert_eq!(
                 pairing.install_first_vault(
                     pairing.generation(),
-                    directory.into(),
+                    Arc::clone(&imported),
                     protected.read(),
                     "wrong password".into(),
                     Box::new(protected.clone()),
@@ -520,7 +537,7 @@ mod tests {
             assert_eq!(
                 pairing.install_first_vault(
                     pairing.generation(),
-                    directory.into(),
+                    Arc::clone(&imported),
                     protected.read(),
                     password.into(),
                     Box::new(protected.clone()),
@@ -530,6 +547,14 @@ mod tests {
             server.join().unwrap();
         });
         assert!(!Stage::new(phone.path()).data.exists());
+        assert!(matches!(imported.status(), crate::Outcome::Unlocked));
+        assert!(imported.is_read_only());
+        assert_eq!(
+            imported.list_records(String::new()).unwrap()[0].title,
+            before.title
+        );
+        imported.lock();
+        assert!(matches!(imported.status(), crate::Outcome::Locked));
         let mut installed = Vault::open(phone.path().join("vault.sqlite")).unwrap();
         installed.unlock(password.as_bytes()).unwrap();
         assert!(installed.is_read_only());

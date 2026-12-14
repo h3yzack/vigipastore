@@ -152,13 +152,15 @@ class VaultModule(context: ReactApplicationContext) :
     override fun installFirstVault(password: String, promise: Promise) = pairingTask(promise) { generation ->
         withPairingState { bytes ->
             checkNotNull(bytes)
-            pairing.installFirstVault(generation, vaultDirectory, bytes, password, pairingStorage).name
+            pairing.installFirstVault(generation, vault, bytes, password, pairingStorage).name
         }
     }
 
     override fun cancelFirstTransfer(promise: Promise) {
         synchronized(lifecycle) {
             pairing.cancel()
+            epoch++
+            vault.lock()
             pairingWorker.execute {
                 pairing.discardFirstTransfer(vaultDirectory)
                 promise.resolve(true)

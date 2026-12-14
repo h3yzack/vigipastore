@@ -305,4 +305,6 @@ Keep the Mac vault unlocked and in the foreground. The Android pairing screen
 automatically downloads the encrypted copy when it connects to the prepared
 vault. Once the download finishes, enter the existing master password on
 Android to import it. The Mac must still be reachable while the app confirms
-authorization. After import, Android can unlock and show records offline.
+authorization. After import, Android opens All records while the app stays in the
+foreground. If Android locked during import, unlock it with the existing master
+password. The imported vault can be unlocked and viewed offline.

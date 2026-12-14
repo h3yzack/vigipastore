@@ -102,6 +102,13 @@ impl MobileVault {
 }
 
 impl MobileVault {
+    fn activate_import(&self, generation: u64, vault: Vault) {
+        let mut session = self.session.lock().unwrap();
+        if session.generation == generation && !session.working && session.vault.is_none() {
+            session.vault = Some(vault);
+        }
+    }
+
     fn run(&self, operation: impl FnOnce() -> vigipastore_core::Result<Vault>) -> Outcome {
         let generation = {
             let mut session = self.session.lock().unwrap();
@@ -139,6 +146,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mobile = MobileVault::new(dir.path().to_str().unwrap().into());
         (dir, mobile)
+    }
+
+    #[test]
+    fn an_import_session_cannot_unlock_after_the_app_locks() {
+        let (_directory, mobile) = fixture();
+        let admitted = mobile.session.lock().unwrap().generation;
+        let vault = Vault::create(
+            &mobile.path,
+            b"test-only",
+            vigipastore_core::KdfParams {
+                memory_kib: 19456,
+                iterations: 2,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        mobile.lock();
+        mobile.activate_import(admitted, vault);
+        assert!(matches!(mobile.status(), Outcome::Locked));
     }
 
     #[test]
