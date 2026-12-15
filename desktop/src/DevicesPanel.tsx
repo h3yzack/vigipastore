@@ -30,6 +30,8 @@ const errors: Record<string, string> = {
   DeviceLimit: "This vault has reached its paired device limit.",
   SecureStorageUnavailable: "Unlock the macOS Keychain to pair a device.",
   NetworkUnavailable: "Connect both devices to the same local network.",
+  TrackingUnavailable:
+    "Transfers are paused. Open All records for the steps to restore editing.",
   TransferPreparationFailed:
     "Could not prepare the vault. Your device is still paired. Try again while the vault is unlocked.",
   RecoveryBackupUnavailable: "Could not open the recovery backup folder.",
@@ -120,8 +122,8 @@ export default function DevicesPanel() {
           {!status?.transferReady && (
             <p>
               VigiPastore will save an encrypted recovery backup on this Mac and
-              prepare your vault for transfer. The prepared vault will be
-              read-only for now.
+              prepare your vault for transfer. You can keep editing this vault
+              on your Mac while offline.
             </p>
           )}
           <button
@@ -194,7 +196,8 @@ export default function DevicesPanel() {
               <>
                 <p>
                   Preparing the vault saves an encrypted recovery backup on this
-                  Mac. The prepared vault will be read-only for now.
+                  Mac. You can keep editing this vault on your Mac while
+                  offline.
                 </p>
                 <button
                   className="secondary"

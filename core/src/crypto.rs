@@ -334,7 +334,7 @@ impl UnlockedVault {
         Ok(())
     }
 
-    fn verify_inventory(
+    pub(crate) fn verify_inventory(
         &self,
         inventory: &Inventory,
         records: &[EncryptedRecord],

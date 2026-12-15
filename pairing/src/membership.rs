@@ -224,6 +224,17 @@ impl Membership {
         })
     }
 
+    pub(crate) fn authorized_peer(&self, id: [u8; 16], index: u8) -> Option<PeerIdentity> {
+        let entries = self.entries.get(..=usize::from(index))?;
+        if self.group.administrator.id == id {
+            return Some(self.group.administrator);
+        }
+        entries.iter().find_map(|entry| match &entry.fields {
+            Fields::Grant(grant) if grant.peer.id == id => Some(grant.peer),
+            _ => None,
+        })
+    }
+
     pub fn tip(&self) -> (u8, [u8; 32]) {
         (
             self.entries.last().expect("verified genesis").index,

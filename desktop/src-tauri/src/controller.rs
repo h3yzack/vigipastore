@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -234,12 +234,31 @@ impl Data {
         self.generated = None;
     }
 }
+
+#[repr(u8)]
+enum TrackingIssue {
+    StorageUnavailable = 1,
+    RecoveryRequired = 2,
+    UnsupportedPlatform = 3,
+}
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+type LoadAdministrator =
+    fn(
+        [u8; 16],
+        [u8; 32],
+    ) -> vigipastore_core::Result<Option<vigipastore_pairing::AdministratorState>>;
+
 pub(crate) struct Controller {
     pub(crate) gate: Arc<Gate>,
     data: Mutex<Data>,
     path: PathBuf,
     cancellation: Mutex<Option<CancellationToken>>,
-    read_only: AtomicBool,
+    tracking_issue: AtomicU8,
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    load_administrator: LoadAdministrator,
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    load_checkpoint: crate::protected::LoadCheckpoint,
 }
 impl Controller {
     pub(crate) fn new(path: PathBuf) -> Self {
@@ -252,7 +271,11 @@ impl Controller {
             }),
             path,
             cancellation: Mutex::new(None),
-            read_only: AtomicBool::new(false),
+            tracking_issue: AtomicU8::new(0),
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            load_administrator: crate::protected::load_administrator,
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            load_checkpoint: crate::protected::load_checkpoint,
         }
     }
     pub(crate) fn lock(&self) {
@@ -273,6 +296,49 @@ impl Controller {
             }
         }
     }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    fn start_tracking(&self, vault: &mut Vault) {
+        use crate::protected::KeychainCheckpoint;
+        use vigipastore_core::Error;
+
+        let issue = (|| {
+            let envelope = vault.authenticated_envelope()?;
+            let header = envelope.header();
+            let vault_id = header.vault_id();
+            let envelope_hash =
+                vigipastore_pairing::envelope_hash(header.as_bytes(), envelope.wrapped_key());
+            let checkpoint = KeychainCheckpoint::new(vault_id, self.load_checkpoint);
+            let Some(state) = (self.load_administrator)(vault_id, envelope_hash)? else {
+                return vault.guard_missing_tracking_identity(&checkpoint);
+            };
+            let group = state.membership().group().clone();
+            vault.enable_local_tracking(&group, state.into_keys(), Box::new(checkpoint))
+        })();
+        self.set_tracking_issue(match issue {
+            Ok(()) => None,
+            Err(Error::Io | Error::Busy) => Some(TrackingIssue::StorageUnavailable),
+            Err(_) => Some(TrackingIssue::RecoveryRequired),
+        });
+    }
+
+    fn set_tracking_issue(&self, issue: Option<TrackingIssue>) {
+        self.tracking_issue
+            .store(issue.map_or(0, |issue| issue as u8), Ordering::SeqCst);
+    }
+
+    pub(crate) fn tracking_issue(&self) -> Option<&'static str> {
+        if !self.gate.is_unlocked() {
+            return None;
+        }
+        match self.tracking_issue.load(Ordering::SeqCst) {
+            x if x == TrackingIssue::StorageUnavailable as u8 => Some("StorageUnavailable"),
+            x if x == TrackingIssue::RecoveryRequired as u8 => Some("RecoveryRequired"),
+            x if x == TrackingIssue::UnsupportedPlatform as u8 => Some("UnsupportedPlatform"),
+            _ => None,
+        }
+    }
+
     #[cfg(all(feature = "native", target_os = "macos"))]
     pub(crate) fn pairing_descriptor(&self, epoch: u64) -> Result<([u8; 16], [u8; 32])> {
         let data = self.data.lock().map_err(|_| "Busy")?;
@@ -294,12 +360,24 @@ impl Controller {
         if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
             return Err("Locked".into());
         }
-        let vault = data.vault.as_ref().ok_or("Locked")?;
-        match vault.first_transfer_package() {
-            Ok(package) => Ok(Some(package)),
-            Err(vigipastore_core::Error::UnsupportedFormat) => Ok(None),
-            Err(failure) => Err(error(failure)),
+        if self.tracking_issue().is_some() {
+            return Err("TrackingUnavailable".into());
         }
+        let vault = data.vault.as_ref().ok_or("Locked")?;
+        if vault.has_transfer_history() {
+            vault.first_transfer_package().map(Some).map_err(error)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn transfer_ready(&self, epoch: u64) -> Result<bool> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        Ok(data.vault.as_ref().ok_or("Locked")?.has_transfer_history())
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
@@ -314,7 +392,7 @@ impl Controller {
         membership: &vigipastore_pairing::Membership,
         keys: &vigipastore_pairing::DeviceKeys,
         still_active: impl Fn() -> bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         use vigipastore_core::Error;
 
@@ -329,8 +407,8 @@ impl Controller {
         };
         vault.cancellation_token().reset();
         check().map_err(error)?;
-        if vault.is_read_only() {
-            return vault.first_transfer_package().map_err(error);
+        if vault.has_transfer_history() {
+            return Ok(());
         }
         let folder = self.transfer_recovery_directory();
         let mut builder = std::fs::DirBuilder::new();
@@ -352,16 +430,18 @@ impl Controller {
             .map_err(|_| "ClockUnavailable")?
             .as_nanos();
         let destination = folder.join(format!("Recovery-{timestamp}.vpgbackup"));
-        let package = vault
+        vault
             .backup_and_prepare_transfer(destination, membership, keys, check)
             .map_err(error)?;
-        self.read_only.store(true, Ordering::SeqCst);
-        Ok(package)
+        self.ensure(epoch, &mut data)?;
+        self.start_tracking(data.vault.as_mut().ok_or("Locked")?);
+        self.ensure(epoch, &mut data)?;
+        Ok(())
     }
 
     pub(crate) fn status(&self) -> Value {
-        let read_only = self.gate.is_unlocked() && self.read_only.load(Ordering::SeqCst);
-        json!({"readOnly":read_only,"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
+        let tracking_issue = self.tracking_issue();
+        json!({"readOnly":tracking_issue.is_some(),"trackingIssue":tracking_issue,"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
     }
     fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
         if !self.gate.valid(epoch) {
@@ -378,6 +458,16 @@ impl Controller {
     ) -> Result<Value> {
         let mut data = self.data.lock().map_err(|_| "Busy")?;
         self.ensure(epoch, &mut data)?;
+        if self.tracking_issue().is_some()
+            && matches!(
+                operation,
+                Operation::Save { .. }
+                    | Operation::Delete { .. }
+                    | Operation::RecoveryImport { .. }
+            )
+        {
+            return Err("TrackingUnavailable".into());
+        }
         if let Some(v) = &data.vault {
             v.cancellation_token().reset();
         }
@@ -399,7 +489,7 @@ impl Controller {
                 let v = Vault::create(&self.path, password.as_bytes(), params).map_err(error)?;
                 *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
                 data.vault = Some(v);
-                self.read_only.store(false, Ordering::SeqCst);
+                self.set_tracking_issue(None);
                 Ok(Value::Null)
             }
             Operation::Unlock { password } => {
@@ -413,7 +503,13 @@ impl Controller {
                 }
                 let vault = data.vault.as_mut().ok_or("Locked")?;
                 vault.unlock(password.as_bytes()).map_err(error)?;
-                self.read_only.store(vault.is_read_only(), Ordering::SeqCst);
+                self.set_tracking_issue(None);
+                #[cfg(all(feature = "native", target_os = "macos"))]
+                self.start_tracking(vault);
+                #[cfg(not(all(feature = "native", target_os = "macos")))]
+                if vault.has_transfer_history() {
+                    self.set_tracking_issue(Some(TrackingIssue::UnsupportedPlatform));
+                }
                 Ok(Value::Null)
             }
             Operation::List { query } => {
@@ -559,6 +655,9 @@ impl Controller {
             }
             Operation::Copy { .. } => Err("InvalidFormat".into()),
         })();
+        if data.vault.as_ref().is_some_and(Vault::tracking_blocked) {
+            self.set_tracking_issue(Some(TrackingIssue::StorageUnavailable));
+        }
         // A lock racing derivation/SQLite invalidates both success and failure data.
         self.ensure(epoch, &mut data)?;
         if !self.gate.complete(
@@ -743,6 +842,17 @@ mod workflow_tests {
         fn path(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
+        fn controller(&self, name: &str) -> Controller {
+            let controller = Controller::new(self.path(name));
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            let controller = Controller {
+                load_administrator: |_, _| Ok(None),
+                #[cfg(all(feature = "native", target_os = "macos"))]
+                load_checkpoint: |_| Ok(None),
+                ..controller
+            };
+            controller
+        }
         fn source(&self) -> Vault {
             Vault::create(
                 self.path("source"),
@@ -775,6 +885,36 @@ mod workflow_tests {
             website: "https://example.test".into(),
             tags: vec!["tag".into()],
         }
+    }
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    #[test]
+    fn unavailable_protected_state_keeps_records_readable_and_blocks_writes() {
+        let fixture = Fixture::new();
+        let mut vault = fixture.source();
+        let id = hex(&vault.create_record(&record()).unwrap());
+        drop(vault);
+        let mut controller = fixture.controller("source");
+        controller.load_administrator = |_, _| Err(vigipastore_core::Error::Io);
+        controller
+            .apply(
+                0,
+                op(json!({"kind":"unlock","password":"test password"})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(controller.status()["trackingIssue"], "StorageUnavailable");
+        assert_eq!(
+            controller
+                .apply(0, op(json!({"kind":"read","id":id})), None)
+                .unwrap()["title"],
+            record().title
+        );
+        assert_eq!(
+            controller
+                .apply(0, op(json!({"kind":"delete","id":id})), None)
+                .unwrap_err(),
+            "TrackingUnavailable"
+        );
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -814,7 +954,7 @@ mod workflow_tests {
         let mut source = f.source();
         source.create_record(&record()).unwrap();
         drop(source);
-        let c = Controller::new(f.path("source"));
+        let c = f.controller("source");
         c.apply(
             0,
             Operation::Unlock {
@@ -1016,7 +1156,7 @@ mod workflow_tests {
         let mut source = f.source();
         let id = source.create_record(&record()).unwrap();
         drop(source);
-        let c = Controller::new(f.path("source"));
+        let c = f.controller("source");
         let epoch = c.gate.epoch();
         assert!(c
             .apply(epoch, Operation::List { query: None }, None)
@@ -1146,7 +1286,7 @@ mod workflow_tests {
             .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
             .unwrap();
         drop(source);
-        let c = Controller::new(f.path("active"));
+        let c = f.controller("active");
         let epoch = c.gate.epoch();
         c.apply(
             epoch,
@@ -1207,7 +1347,7 @@ mod workflow_tests {
             .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
             .unwrap();
         drop(source);
-        let c = Controller::new(f.path("empty"));
+        let c = f.controller("empty");
         let epoch = c.gate.epoch();
         c.apply(
             epoch,
@@ -1240,7 +1380,7 @@ mod workflow_tests {
             assert!(id(s).is_err());
         }
         let f = Fixture::new();
-        let c = Controller::new(f.path("active"));
+        let c = f.controller("active");
         if !creation_enabled() {
             assert_eq!(c.apply(0,op(json!({"kind":"create","password":"test password","confirmation":"test password"})),None).unwrap_err(),"CreationGated");
             assert!(!f.path("active").exists());

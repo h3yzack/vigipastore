@@ -1,0 +1,239 @@
+use vigipastore_pairing::{
+    decode_bootstrap, encode_bootstrap, envelope_hash, DeviceKeys, Grant, Group, History,
+    Membership,
+};
+
+const HEADER: [u8; 96] = [3; 96];
+const WRAPPED: [u8; 48] = [4; 48];
+
+fn setup() -> (DeviceKeys, DeviceKeys, Membership, Membership) {
+    let admin = DeviceKeys::generate().unwrap();
+    let phone = DeviceKeys::generate().unwrap();
+    let group = Group {
+        id: [1; 16],
+        vault: [2; 16],
+        administrator: admin.peer(),
+    };
+    let genesis =
+        Membership::create(group, envelope_hash(&HEADER, &WRAPPED), admin.signing()).unwrap();
+    let admitted = genesis
+        .propose_grant(
+            Grant {
+                peer: phone.peer(),
+                name: "Phone".to_owned(),
+                transcript_hash: [8; 32],
+            },
+            admin.signing(),
+        )
+        .unwrap();
+    (admin, phone, genesis, admitted)
+}
+
+#[test]
+fn replay_checks_origin_chain_and_keeps_state_on_failure() {
+    let (admin, phone, genesis, admitted) = setup();
+    let mut signer = History::new(admitted.clone());
+    let id = [5; 16];
+    let first = signer.sign(id, Some(([6; 24], &[7; 32])), &admin).unwrap();
+    let second = signer.sign(id, Some(([8; 24], &[9; 32])), &phone).unwrap();
+    let third = signer.sign(id, None, &admin).unwrap();
+
+    assert!(History::new(genesis).replay(&first).is_err());
+    let mut verifier = History::new(admitted);
+    assert!(verifier.replay(&second).is_err());
+    let mut noncanonical = vec![0x98, 2];
+    noncanonical.extend_from_slice(&first[1..]);
+    assert!(verifier.replay(&noncanonical).is_err());
+    assert_eq!(
+        verifier.replay(&first).unwrap().payload,
+        Some(([6; 24], &[7; 32][..]))
+    );
+    assert!(verifier.replay(&third).is_err());
+    let mut altered = second.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(verifier.replay(&altered).is_err());
+    assert_eq!(verifier.tip(phone.peer().id), (0, [0; 32]));
+    verifier.replay(&second).unwrap();
+    assert_eq!(verifier.replay(&third).unwrap().payload, None);
+    verifier.replay(&first).unwrap();
+    assert_eq!(verifier.len(), 3);
+    assert_eq!(verifier.tip(admin.peer().id), signer.tip(admin.peer().id));
+}
+
+#[test]
+fn bootstrap_projects_replacements_and_deletions() {
+    let (admin, phone, _, membership) = setup();
+    let mut signer = History::new(membership.clone());
+    let a = [5; 16];
+    let b = [6; 16];
+    let payload = Some(([6; 24], &[7; 32][..]));
+    let changes = [
+        signer.sign(b, payload, &admin).unwrap(),
+        signer.sign(a, payload, &admin).unwrap(),
+        signer.sign(a, None, &admin).unwrap(),
+        signer.sign(b, Some(([8; 24], &[9; 33])), &admin).unwrap(),
+    ];
+    let package = encode_bootstrap(&membership, &HEADER, &WRAPPED, &changes).unwrap();
+    let decoded = decode_bootstrap(&package, membership.group()).unwrap();
+    assert_eq!(decoded.changes.len(), 4);
+    assert_eq!(decoded.rows.len(), 1);
+    assert_eq!(decoded.rows[0].id, b);
+    assert_eq!(decoded.rows[0].nonce, [8; 24]);
+    assert_eq!(decoded.rows[0].ciphertext, &[9; 33]);
+    assert_eq!(decoded.payloads.len(), 3);
+    assert_eq!(decoded.payloads[0].id, b);
+    assert_eq!(decoded.payloads[0].ciphertext, &[7; 32]);
+    assert_eq!(decoded.payloads[1].id, a);
+    assert_eq!(decoded.payloads[1].ciphertext, &[7; 32]);
+    assert_eq!(decoded.payloads[2].id, b);
+    assert_eq!(decoded.payloads[2].ciphertext, &[9; 33]);
+
+    let phone_entry = signer.sign(b, payload, &phone).unwrap();
+    let package = encode_bootstrap(
+        &membership,
+        &HEADER,
+        &WRAPPED,
+        &changes.iter().chain([&phone_entry]).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(decode_bootstrap(&package, membership.group()).is_err());
+}
+
+#[test]
+fn replay_rejects_a_validly_signed_stale_parent_and_reused_counter() {
+    let (admin, phone, _, membership) = setup();
+    let id = [5; 16];
+    let payload = Some(([6; 24], &[7; 32][..]));
+    let mut accepted = History::new(membership.clone());
+    let mut diverged = History::new(membership);
+    let base = accepted.sign(id, payload, &admin).unwrap();
+    diverged.replay(&base).unwrap();
+
+    let stale_parent = diverged.sign(id, payload, &phone).unwrap();
+    let new_head = accepted.sign(id, payload, &admin).unwrap();
+    let reused_counter = diverged.sign(id, None, &admin).unwrap();
+    assert!(accepted.replay(&stale_parent).is_err());
+    assert!(accepted.replay(&reused_counter).is_err());
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted.tip(phone.peer().id), (0, [0; 32]));
+
+    let mut verifier = History::new(accepted.membership().clone());
+    verifier.replay(&base).unwrap();
+    verifier.replay(&new_head).unwrap();
+    let current_parent = accepted.sign(id, None, &phone).unwrap();
+    assert_eq!(verifier.replay(&current_parent).unwrap().payload, None);
+    assert!(verifier.contains_record(&id));
+    assert!(verifier.replay(&stale_parent).is_err());
+    assert!(verifier.replay(&reused_counter).is_err());
+}
+
+#[test]
+fn replay_recomputes_the_vector_even_for_an_authentic_signature() {
+    use ed25519_dalek::Signer;
+    use minicbor::{Decoder, Encoder};
+
+    let (admin, phone, _, membership) = setup();
+    let id = [5; 16];
+    let payload = Some(([6; 24], &[7; 32][..]));
+    let mut signer = History::new(membership.clone());
+    let base = signer.sign(id, payload, &admin).unwrap();
+    let update = signer.sign(id, payload, &phone).unwrap();
+
+    let mut decoder = Decoder::new(&update);
+    assert_eq!(decoder.array().unwrap(), Some(2));
+    let body_start = decoder.position();
+    assert_eq!(decoder.array().unwrap(), Some(11));
+    for _ in 0..8 {
+        decoder.skip().unwrap();
+    }
+    assert_eq!(decoder.array().unwrap(), Some(2));
+    assert_eq!(decoder.array().unwrap(), Some(2));
+    decoder.bytes().unwrap();
+    let vector_counter = decoder.position();
+    assert_eq!(decoder.u64().unwrap(), 1);
+    for _ in 0..3 {
+        decoder.skip().unwrap();
+    }
+    let body_end = decoder.position();
+    assert_eq!(decoder.bytes().unwrap().len(), 64);
+
+    let mut body = update[body_start..body_end].to_vec();
+    body[vector_counter - body_start] = 2;
+    let mut input = Encoder::new(Vec::new());
+    input.array(2).unwrap().str("vpg-change-1").unwrap();
+    input.writer_mut().extend_from_slice(&body);
+    let signature = phone.signing().sign(input.writer()).to_bytes();
+    let mut forged = Encoder::new(Vec::new());
+    forged.array(2).unwrap();
+    forged.writer_mut().extend_from_slice(&body);
+    forged.bytes(&signature).unwrap();
+
+    let mut verifier = History::new(membership);
+    verifier.replay(&base).unwrap();
+    assert!(verifier.replay(forged.writer()).is_err());
+    verifier.replay(&update).unwrap();
+    assert_eq!(verifier.len(), 2);
+}
+
+#[test]
+fn seed_and_local_history_share_the_genesis_wire_format() {
+    use vigipastore_pairing::{SeedChain, SeedRow};
+
+    let (admin, _, membership, _) = setup();
+    let mut legacy = SeedChain::new(membership.group());
+    let row = SeedRow {
+        id: [5; 16],
+        nonce: [6; 24],
+        ciphertext: &[7; 32],
+    };
+    let seed = legacy.sign(row, admin.signing()).unwrap();
+    let mut history = History::new(membership.clone());
+    let signed = history
+        .sign(row.id, Some((row.nonce, row.ciphertext)), &admin)
+        .unwrap();
+    assert_eq!(signed, seed);
+    assert_eq!(history.tip(admin.peer().id), legacy.tip());
+
+    let duplicate = encode_bootstrap(&membership, &HEADER, &WRAPPED, &[&seed, &seed]).unwrap();
+    assert!(decode_bootstrap(&duplicate, membership.group()).is_err());
+}
+
+#[test]
+fn entry_limit_includes_cbor_and_signature_overhead() {
+    let (admin, _, membership, _) = setup();
+    let mut history = History::new(membership.clone());
+    let id = [5; 16];
+    let nonce = [6; 24];
+    let max_entry = 2 * 1024 * 1024;
+    // A first upsert with a five-byte ciphertext header has 226 bytes of framing.
+    let ciphertext = vec![7; max_entry - 225];
+    assert!(history
+        .sign(id, Some((nonce, &ciphertext)), &admin)
+        .is_err());
+    assert!(history.is_empty());
+    let entry = history
+        .sign(
+            id,
+            Some((nonce, &ciphertext[..ciphertext.len() - 1])),
+            &admin,
+        )
+        .unwrap();
+    assert_eq!(entry.len(), max_entry);
+    let mut verifier = History::new(membership);
+    verifier.replay(&entry).unwrap();
+    let mut oversized = entry;
+    oversized.push(0);
+    assert!(verifier.replay(&oversized).is_err());
+    assert_eq!(verifier.len(), 1);
+}
+
+#[test]
+fn bootstrap_rejects_excessive_history_before_allocating_a_package() {
+    let (_, _, membership, _) = setup();
+    let too_many = vec![&[0_u8][..]; 100_001];
+    assert!(encode_bootstrap(&membership, &HEADER, &WRAPPED, &too_many).is_err());
+
+    let frame = vec![0_u8; 2 * 1024 * 1024];
+    let too_many_bytes = vec![frame.as_slice(); 125];
+    assert!(encode_bootstrap(&membership, &HEADER, &WRAPPED, &too_many_bytes).is_err());
+}

@@ -3,6 +3,7 @@ import type { Summary, Work } from "./types";
 export default function Backup({
   unlocked,
   readOnly = false,
+  trackingMessage,
   exists,
   onActivate,
   onBack,
@@ -14,6 +15,7 @@ export default function Backup({
 }: Work & {
   unlocked: boolean;
   readOnly?: boolean;
+  trackingMessage?: string;
   exists: boolean;
   onActivate: () => Promise<void>;
   onBack?: () => void;
@@ -31,6 +33,7 @@ export default function Backup({
         </button>
       )}
       <h1>{unlocked ? "Backup & restore" : "Restore vault from backup"}</h1>
+      {unlocked && trackingMessage && <p role="status">{trackingMessage}</p>}
       <p>
         Backups are encrypted and require the master password used when they
         were exported. This cannot reset a forgotten password.

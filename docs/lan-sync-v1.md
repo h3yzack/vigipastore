@@ -232,6 +232,15 @@ order while preserving IDs, contents and timestamps. On failure the v2 vault
 stays usable. Older app versions reject the newer database schema before
 opening it. Document the migration and backup path before release.
 
+Early schema version 3 vaults contain a signed bootstrap but no local change
+log. On unlock, verify the bootstrap, the saved device identity, and the
+encrypted record inventory before initializing local tracking in one
+transaction. The tracking layout includes a local signed change log. Older
+builds reject this layout. If local protected state is unavailable, an
+authenticated vault can still be read. After local tracking is active, a
+new phone receives the administrator’s starting history and subsequent
+local changes, including deletions.
+
 Continue producing v2 portable backups of the current record set. If unresolved
 or quarantined versions cannot be represented in a v2 backup, block export
 with an actionable explanation until they are resolved or separately preserved.

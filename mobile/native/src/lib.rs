@@ -4,9 +4,12 @@ use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 mod backup;
 mod pairing;
 mod records;
+mod tracking;
 mod transfer;
 pub use backup::BackupFailure;
 pub use records::{RecordDetails, RecordFailure, RecordInput, RecordSummary};
+use tracking::{enable_local_edits, ProtectedCheckpoint};
+use vigipastore_pairing::PhoneState;
 use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
@@ -91,11 +94,29 @@ impl MobileVault {
         self.run(|| Vault::create(&self.path, password.as_bytes(), profile.params))
     }
 
-    pub fn unlock(&self, password: String) -> Outcome {
+    pub fn unlock(
+        &self,
+        password: String,
+        pairing: Option<Vec<u8>>,
+        checkpoint: Box<dyn ProtectedCheckpoint>,
+    ) -> Outcome {
         let password = Zeroizing::new(password);
+        let pairing = pairing.map(Zeroizing::new);
         self.run(|| {
             let mut vault = Vault::open(&self.path)?;
             vault.unlock(password.as_bytes())?;
+            let state = pairing
+                .and_then(|bytes| PhoneState::decode(&bytes).ok())
+                .filter(|state| {
+                    vault
+                        .authenticated_envelope()
+                        .is_ok_and(|envelope| envelope.header().vault_id() == state.group.vault)
+                });
+            if let Some(state) = state {
+                enable_local_edits(&mut vault, state, checkpoint);
+            } else {
+                tracking::guard_missing_identity(&mut vault, checkpoint);
+            }
             Ok(vault)
         })
     }
@@ -141,6 +162,21 @@ impl MobileVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracking::CheckpointFailure;
+
+    #[derive(Clone, Default)]
+    pub(super) struct TestCheckpoint(std::sync::Arc<Mutex<Option<Vec<u8>>>>);
+
+    impl ProtectedCheckpoint for TestCheckpoint {
+        fn load(&self) -> std::result::Result<Option<Vec<u8>>, CheckpointFailure> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        fn save(&self, bytes: Vec<u8>) -> bool {
+            *self.0.lock().unwrap() = Some(bytes);
+            true
+        }
+    }
 
     fn fixture() -> (tempfile::TempDir, MobileVault) {
         let dir = tempfile::tempdir().unwrap();
@@ -225,7 +261,10 @@ mod tests {
             restore(password, dest.backup_generation()),
             Err(BackupFailure::AlreadyExists)
         ));
-        assert!(matches!(dest.unlock(password.into()), Outcome::Unlocked));
+        assert!(matches!(
+            dest.unlock(password.into(), None, Box::new(TestCheckpoint::default())),
+            Outcome::Unlocked
+        ));
         let recovered = dest.read_record(id).unwrap();
         assert_eq!(recovered.fields.title, original.fields.title);
         assert_eq!(recovered.created_at, original.created_at);
@@ -285,7 +324,11 @@ mod tests {
             Err(RecordFailure::Locked)
         ));
         assert!(matches!(
-            mobile.unlock("test-only master password".into()),
+            mobile.unlock(
+                "test-only master password".into(),
+                None,
+                Box::new(TestCheckpoint::default())
+            ),
             Outcome::Unlocked
         ));
         assert_eq!(mobile.read_record(id.clone()).unwrap().fields.tags, ["a,b"]);
@@ -314,12 +357,16 @@ mod tests {
         assert!(matches!(outcome, Outcome::Interrupted));
         assert!(matches!(mobile.status(), Outcome::Locked));
         assert!(matches!(
-            mobile.unlock("wrong".into()),
+            mobile.unlock("wrong".into(), None, Box::new(TestCheckpoint::default())),
             Outcome::UnlockFailed
         ));
         assert!(matches!(mobile.status(), Outcome::Locked));
         assert!(matches!(
-            mobile.unlock("test-only master password".into()),
+            mobile.unlock(
+                "test-only master password".into(),
+                None,
+                Box::new(TestCheckpoint::default())
+            ),
             Outcome::Unlocked
         ));
         mobile.lock();

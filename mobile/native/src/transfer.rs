@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     pairing::{MobilePairing, PairingStage, ProtectedPairingStorage},
+    tracking::{enable_local_edits, ProtectedCheckpoint},
     MobileVault,
 };
 
@@ -196,6 +197,7 @@ impl MobilePairing {
         bytes: Vec<u8>,
         password: String,
         storage: Box<dyn ProtectedPairingStorage>,
+        checkpoint: Box<dyn ProtectedCheckpoint>,
     ) -> TransferOutcome {
         let (bytes, password) = (Zeroizing::new(bytes), Zeroizing::new(password));
         if !self.begin(generation) {
@@ -306,9 +308,10 @@ impl MobilePairing {
                 if self.generation() != generation {
                     return Ok(());
                 }
-                let Ok(unlocked) = published.open() else {
+                let Ok(mut unlocked) = published.open() else {
                     return Ok(());
                 };
+                enable_local_edits(&mut unlocked, state, checkpoint);
                 let attempt = self.attempt.lock().unwrap();
                 if attempt.generation == generation {
                     vault.activate_import(vault_generation, unlocked);
@@ -348,6 +351,7 @@ impl MobilePairing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{tests::TestCheckpoint, Outcome, RecordInput};
     use std::{
         net::{TcpListener, UdpSocket},
         sync::{Arc, Mutex},
@@ -397,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn downloads_through_saved_pairing_and_publishes_after_local_password_and_reconnect() {
+    fn imports_through_saved_pairing_and_edits_after_offline_reopen() {
         let mac = tempfile::tempdir().unwrap();
         let phone = tempfile::tempdir().unwrap();
         let directory = phone.path().to_str().unwrap();
@@ -470,6 +474,7 @@ mod tests {
         );
         let offer = TransferOffer::for_package(&package).unwrap();
         let protected = ProtectedState::default();
+        let checkpoint = TestCheckpoint::default();
         assert!(protected.save(
             PhoneState {
                 keys: device,
@@ -530,6 +535,7 @@ mod tests {
                     protected.read(),
                     "wrong password".into(),
                     Box::new(protected.clone()),
+                    Box::new(checkpoint.clone()),
                 ),
                 TransferOutcome::WrongPassword
             );
@@ -541,27 +547,52 @@ mod tests {
                     protected.read(),
                     password.into(),
                     Box::new(protected.clone()),
+                    Box::new(checkpoint.clone()),
                 ),
                 TransferOutcome::Installed
             );
             server.join().unwrap();
         });
         assert!(!Stage::new(phone.path()).data.exists());
-        assert!(matches!(imported.status(), crate::Outcome::Unlocked));
-        assert!(imported.is_read_only());
+        assert!(matches!(imported.status(), Outcome::Unlocked));
+        assert!(!imported.is_read_only());
         assert_eq!(
             imported.list_records(String::new()).unwrap()[0].title,
             before.title
         );
         imported.lock();
         assert!(matches!(imported.status(), crate::Outcome::Locked));
-        let mut installed = Vault::open(phone.path().join("vault.sqlite")).unwrap();
-        installed.unlock(password.as_bytes()).unwrap();
-        assert!(installed.is_read_only());
-        let after = installed.record(id).unwrap().record;
-        assert_eq!(before.title, after.title);
-        assert_eq!(before.password, after.password);
-        assert_eq!(before.created_at, after.created_at);
-        assert_eq!(before.modified_at, after.modified_at);
+        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let unlock =
+            |pairing| imported.unlock(password.into(), pairing, Box::new(checkpoint.clone()));
+        assert!(matches!(unlock(None), Outcome::Unlocked));
+        assert!(imported.is_read_only());
+        let after = imported.read_record(id.clone()).unwrap();
+        assert_eq!(before.title, after.fields.title);
+        assert_eq!(before.password, after.fields.password);
+        assert_eq!(before.created_at as i64, after.created_at);
+        assert_eq!(before.modified_at as i64, after.modified_at);
+        assert!(imported.delete_record(id.clone()).is_err());
+
+        imported.lock();
+        assert!(matches!(unlock(Some(protected.read())), Outcome::Unlocked));
+        assert!(!imported.is_read_only());
+        let updated = imported
+            .save_record(
+                Some(id.clone()),
+                RecordInput {
+                    title: "Edited offline".into(),
+                    ..after.fields
+                },
+            )
+            .unwrap();
+        assert_eq!(updated, id);
+        imported.lock();
+        assert!(matches!(unlock(Some(protected.read())), Outcome::Unlocked));
+        assert!(!imported.is_read_only());
+        assert_eq!(
+            imported.read_record(id).unwrap().fields.title,
+            "Edited offline"
+        );
     }
 }

@@ -1,7 +1,10 @@
-use crate::controller::{Controller, Gate};
+use crate::{
+    controller::{Controller, Gate},
+    protected::{account_id, load_administrator, ADMINISTRATOR_SERVICE},
+};
 use qrcode::{render::svg, QrCode};
 use security_framework::os::macos::keychain::SecKeychain;
-use security_framework::passwords::{get_generic_password, set_generic_password};
+use security_framework::passwords::set_generic_password;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -23,7 +26,6 @@ use vigipastore_pairing::{
 };
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "org.vigipastore.desktop.lan-pairing.v1";
 const INVITATION_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Deserialize)]
@@ -216,6 +218,12 @@ impl Pairing {
         if !self.foreground.load(Ordering::SeqCst) {
             return Err("PairingUnavailable".into());
         }
+        if !controller.gate.valid(epoch) || !controller.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        if controller.tracking_issue().is_some() {
+            return Err("TrackingUnavailable".into());
+        }
         if let Some(run) = running.as_ref().filter(|run| run.epoch == epoch) {
             if selected.is_some() {
                 run.request_invitation()?;
@@ -223,15 +231,12 @@ impl Pairing {
             return Ok(Some(Arc::clone(run)));
         }
         let (vault, envelope) = controller.pairing_descriptor(epoch)?;
-        let account: String = vault.iter().map(|byte| format!("{byte:02x}")).collect();
-        let saved = match get_generic_password(SERVICE, &account) {
-            Ok(bytes) => Some(Zeroizing::new(bytes)),
-            Err(error) if error.code() == -25300 => None, // errSecItemNotFound
-            Err(_) => return Err("SecureStorageUnavailable".into()),
-        };
-        let (state, listener) = if let Some(saved) = saved {
-            let state = AdministratorState::decode(&saved, vault, envelope)
-                .map_err(|_| "PairingUnavailable")?;
+        let account = account_id(&vault);
+        let saved = load_administrator(vault, envelope).map_err(|error| match error {
+            vigipastore_core::Error::Io => "SecureStorageUnavailable",
+            _ => "PairingUnavailable",
+        })?;
+        let (state, listener) = if let Some(state) = saved {
             if !interfaces()
                 .iter()
                 .any(|addr| addr == &state.endpoint().ip().to_string())
@@ -256,7 +261,9 @@ impl Pairing {
                 .map_err(|_| "PairingUnavailable")?;
             let bytes = state.encode().map_err(|_| "PairingUnavailable")?;
             SecKeychain::default()
-                .and_then(|keychain| keychain.add_generic_password(SERVICE, &account, &bytes))
+                .and_then(|keychain| {
+                    keychain.add_generic_password(ADMINISTRATOR_SERVICE, &account, &bytes)
+                })
                 .map_err(|_| "SecureStorageUnavailable")?;
             (state, listener)
         };
@@ -266,9 +273,8 @@ impl Pairing {
         {
             return Err("Locked".into());
         }
-        let package = controller.transfer_package(epoch)?;
         let mut control = Control {
-            transfer_ready: package.is_some(),
+            transfer_ready: controller.transfer_ready(epoch)?,
             devices: paired_devices(state.membership(), state.paired_at()),
             ..Control::default()
         };
@@ -288,7 +294,7 @@ impl Pairing {
         });
         *running = Some(Arc::clone(&run));
         let worker = Arc::clone(&run);
-        thread::spawn(move || worker.listen(state, listener, account, package));
+        thread::spawn(move || worker.listen(state, listener, account));
         Ok(Some(run))
     }
 }
@@ -301,7 +307,7 @@ fn clear_transfer_intent(
 ) -> bool {
     state
         .encode_with_transfer_intent(membership, dates, false)
-        .is_ok_and(|bytes| set_generic_password(SERVICE, account, &bytes).is_ok())
+        .is_ok_and(|bytes| set_generic_password(ADMINISTRATOR_SERVICE, account, &bytes).is_ok())
 }
 
 impl Control {
@@ -395,13 +401,7 @@ impl Run {
         Ok(())
     }
 
-    fn listen(
-        self: &Arc<Self>,
-        state: AdministratorState,
-        listener: TcpListener,
-        account: String,
-        mut package: Option<Vec<u8>>,
-    ) {
+    fn listen(self: &Arc<Self>, state: AdministratorState, listener: TcpListener, account: String) {
         let state = Arc::new(state);
         let mut preparation = None;
         let mut offer = None;
@@ -423,11 +423,10 @@ impl Run {
                     return;
                 }
                 if let Some(receive) = &preparation {
-                    match mpsc::Receiver::<Result<Vec<u8>, String>>::try_recv(receive) {
-                        Ok(Ok(prepared)) => {
+                    match mpsc::Receiver::<Result<(), String>>::try_recv(receive) {
+                        Ok(Ok(())) => {
                             transfer_pending =
                                 !clear_transfer_intent(&state, &membership, &paired_at, &account);
-                            package = Some(prepared);
                             control.transfer_ready = true;
                             control.transfer_preparing = false;
                             preparation = None;
@@ -451,7 +450,8 @@ impl Run {
                         || state
                             .encode_with_transfer_intent(&membership, &paired_at, true)
                             .is_ok_and(|bytes| {
-                                set_generic_password(SERVICE, &account, &bytes).is_ok()
+                                set_generic_password(ADMINISTRATOR_SERVICE, &account, &bytes)
+                                    .is_ok()
                             });
                     if !transfer_pending {
                         control.transfer_preparing = false;
@@ -497,6 +497,9 @@ impl Run {
                 } else {
                     enrollment = None;
                 }
+            }
+            if self.controller.tracking_issue().is_some() {
+                return;
             }
             let (tcp, from) = match listener.accept() {
                 Ok(connection) => connection,
@@ -545,6 +548,7 @@ impl Run {
                                     let control =
                                         self.control.lock().map_err(|_| PairingError::Transport)?;
                                     if !self.active(&control)
+                                        || self.controller.tracking_issue().is_some()
                                         || !control.invitation.as_ref().is_some_and(|invite| {
                                             matches!(invite.phase, Phase::Approved)
                                                 && invite.expires > Instant::now()
@@ -559,7 +563,7 @@ impl Run {
                                         ),
                                     );
                                     set_generic_password(
-                                        SERVICE,
+                                        ADMINISTRATOR_SERVICE,
                                         &account,
                                         &state.encode_with_transfer_intent(
                                             candidate,
@@ -600,9 +604,6 @@ impl Run {
                         if serve_membership(&mut channel, &membership).is_ok() {
                             let _ = (|| -> Result<(), PairingError> {
                                 let request = Message::read(&mut channel)?;
-                                let Some(package) = &mut package else {
-                                    return Message::Error(5).write(&mut channel);
-                                };
                                 if let Message::TransferAck { id, hash } = request {
                                     return if offer.is_some_and(|current: TransferOffer| {
                                         current.id == id && current.hash == hash
@@ -615,32 +616,41 @@ impl Run {
                                 if !matches!(request, Message::TransferRequest { .. }) {
                                     return Err(PairingError::Invalid);
                                 }
-                                if offer.is_none() {
-                                    if let Some(replacement) =
-                                        bootstrap_with_membership(package, &membership)?
-                                    {
-                                        *package = replacement;
-                                    }
+                                let Ok(Some(verified)) =
+                                    self.controller.transfer_package(self.epoch)
+                                else {
+                                    return Message::Error(5).write(&mut channel);
+                                };
+                                let package = bootstrap_with_membership(&verified, &membership)?
+                                    .unwrap_or(verified);
+                                let current = {
                                     let mut cached = self
                                         .transfer_offer
                                         .lock()
                                         .map_err(|_| PairingError::Transport)?;
-                                    if !cached.is_some_and(|saved| saved.matches_package(package)) {
-                                        *cached = Some(TransferOffer::for_package(package)?);
+                                    match *cached {
+                                        Some(saved) if saved.matches_package(&package) => saved,
+                                        _ => {
+                                            let fresh = TransferOffer::for_package(&package)?;
+                                            *cached = Some(fresh);
+                                            fresh
+                                        }
                                     }
-                                    offer = *cached;
-                                }
+                                };
+                                offer = Some(current);
                                 send_requested_transfer(
                                     &mut channel,
                                     request,
-                                    offer.expect("offer prepared"),
-                                    package,
+                                    current,
+                                    &package,
                                     || {
                                         let control = self
                                             .control
                                             .lock()
                                             .map_err(|_| PairingError::Transport)?;
-                                        if self.active(&control) {
+                                        if self.active(&control)
+                                            && self.controller.tracking_issue().is_none()
+                                        {
                                             Ok(())
                                         } else {
                                             Err(PairingError::Unauthorized)
