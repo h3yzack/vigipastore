@@ -217,48 +217,56 @@ test('a paired phone checks again automatically while the Mac prepares its vault
   }
 });
 
-test('first import opens the read-only records screen after one password entry', async () => {
-  const previous = AppState.currentState;
-  AppState.currentState = 'active';
-  jest.mocked(vault.status).mockResolvedValueOnce('MISSING');
-  jest
-    .mocked(vault.pairingStatus)
-    .mockResolvedValueOnce('{"stage":"transferReady"}');
-  jest.mocked(vault.installFirstVault).mockImplementationOnce(async () => {
-    jest.mocked(vault.status).mockResolvedValueOnce('UNLOCKED_READ_ONLY');
-    return 'INSTALLED';
-  });
-  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
-  try {
-    await act(async () => {
-      renderer = ReactTestRenderer.create(<App />);
+test.each([
+  ['UNLOCKED', true],
+  ['UNLOCKED_READ_ONLY', false],
+] as const)(
+  'first import opens records after one password entry (%s)',
+  async (status, editable) => {
+    const previous = AppState.currentState;
+    AppState.currentState = 'active';
+    jest.mocked(vault.status).mockResolvedValueOnce('MISSING');
+    jest
+      .mocked(vault.pairingStatus)
+      .mockResolvedValueOnce('{"stage":"transferReady"}');
+    jest.mocked(vault.installFirstVault).mockImplementationOnce(async () => {
+      jest.mocked(vault.status).mockResolvedValueOnce(status);
+      return 'INSTALLED';
     });
-    const button = (text: string) =>
-      renderer!.root.findAll(
-        node =>
-          node.props.accessibilityRole === 'button' &&
-          node.findAllByProps({ children: text }).length > 0,
-      )[0];
-    await act(async () => button('Pair with a Device').props.onPress());
-    const password = renderer!.root.findByProps({
-      accessibilityLabel: 'Master password',
-    });
-    await act(async () => password.props.onChangeText('test-only'));
-    await act(async () => button('Import vault').props.onPress());
-    expect(
-      renderer!.root.findAllByProps({
-        children: 'This paired vault is read-only.',
-      }).length,
-    ).toBeGreaterThan(0);
-    expect(
-      renderer!.root.findAllByProps({ children: 'Unlock your vault' }),
-    ).toHaveLength(0);
-    expect(vault.unlock).not.toHaveBeenCalled();
-  } finally {
-    await act(async () => renderer?.unmount());
-    AppState.currentState = previous;
-  }
-});
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = ReactTestRenderer.create(<App />);
+      });
+      const button = (text: string) =>
+        renderer!.root.findAll(
+          node =>
+            node.props.accessibilityRole === 'button' &&
+            node.findAllByProps({ children: text }).length > 0,
+        )[0];
+      await act(async () => button('Pair with a Device').props.onPress());
+      const password = renderer!.root.findByProps({
+        accessibilityLabel: 'Master password',
+      });
+      await act(async () => password.props.onChangeText('test-only'));
+      await act(async () => button('Import vault').props.onPress());
+      expect(Boolean(button('New record'))).toBe(editable);
+      expect(
+        renderer!.root.findAllByProps({
+          children:
+            'Offline edits are unavailable. Lock and unlock the vault to retry.',
+        }).length > 0,
+      ).toBe(!editable);
+      expect(
+        renderer!.root.findAllByProps({ children: 'Unlock your vault' }),
+      ).toHaveLength(0);
+      expect(vault.unlock).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => renderer?.unmount());
+      AppState.currentState = previous;
+    }
+  },
+);
 
 test('cancelling an import discards a late success response', async () => {
   const previous = AppState.currentState;

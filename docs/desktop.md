@@ -294,9 +294,10 @@ after restarting the apps while the saved Mac address remains reachable.
 After both devices confirm the pairing code and pairing is saved, the Mac saves
 an encrypted recovery backup and verifies it against the current vault. The Mac
 then upgrades the vault for transfer. Use **Show recovery backup** in
-**Settings → Devices** to find the portable version 2 backup. The prepared Mac
-vault and its first Android copy are read-only during this stage of LAN sync
-development.
+**Settings → Devices** to find the portable version 2 backup. Paired vaults
+support offline editing on macOS and Android when the app can verify the
+saved device identity and local change history. Vaults prepared with an
+earlier build activate change tracking at unlock.
 
 If preparation fails, the Mac vault remains editable and the phone stays
 paired. Retry from **Settings → Devices**.
@@ -307,4 +308,6 @@ vault. Once the download finishes, enter the existing master password on
 Android to import it. The Mac must still be reachable while the app confirms
 authorization. After import, Android opens All records while the app stays in the
 foreground. If Android locked during import, unlock it with the existing master
-password. The imported vault can be unlocked and viewed offline.
+password. The imported vault can be unlocked and edited offline. Each
+device keeps its own edits until two-way synchronization is available. A
+newly paired device receives the Mac’s records as of the start of the transfer.

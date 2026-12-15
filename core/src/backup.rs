@@ -155,9 +155,9 @@ impl PreparedRestore {
                 .map(|row| (&row.id, &row.nonce, row.ciphertext))
         };
         let inventory = session.authenticate_rows_checked(rows(), &mut check)?;
-        for row in rows() {
+        for row in &verified.payloads {
             check()?;
-            session.open_row(row)?;
+            session.open_row((&row.id, &row.nonce, row.ciphertext))?;
         }
         let stage = Stage::first_transfer(path.as_ref())?;
         destination_unused(&stage.destination)?;
@@ -368,6 +368,7 @@ fn parse_snapshot(envelope: LockedVault, bytes: &[u8]) -> Result<Snapshot> {
         inventory,
         rows,
         bootstrap: None,
+        tracking: false,
     })
 }
 

@@ -330,10 +330,12 @@ export default function RecordsScreen({
   lock,
   openBackup,
   readOnly = false,
+  refreshWriteAccess,
 }: {
   lock: () => void;
   openBackup?: () => void;
   readOnly?: boolean;
+  refreshWriteAccess?: () => Promise<void>;
 }) {
   const [rows, setRows] = useState<Summary[]>([]);
   const [query, setQuery] = useState('');
@@ -359,6 +361,14 @@ export default function RecordsScreen({
       mounted.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (readOnly) {
+      setEditing(false);
+      setConfirming(false);
+      setMenu(false);
+    }
+  }, [readOnly]);
 
   useEffect(() => {
     if (!onList || busy) return;
@@ -411,7 +421,7 @@ export default function RecordsScreen({
     return () => listener.remove();
   }, [editing, menu, selected]);
 
-  async function run(operation: () => Promise<void>) {
+  async function run(operation: () => Promise<void>, changesRecords = false) {
     if (inFlight.current || !active()) return;
     inFlight.current = true;
     setBusy(true);
@@ -422,6 +432,10 @@ export default function RecordsScreen({
     } catch (problem) {
       if (active()) setError(readableError(problem));
     } finally {
+      // A committed edit can make the session read-only if its protected
+      // checkpoint could not be written. Keep the successful edit feedback.
+      if (changesRecords && active())
+        await refreshWriteAccess?.().catch(() => {});
       inFlight.current = false;
       if (active()) setBusy(false);
     }
@@ -435,6 +449,7 @@ export default function RecordsScreen({
   }
 
   function save(draft: Fields) {
+    if (readOnly) return;
     run(async () => {
       const payload: Fields = {
         title: draft.title,
@@ -455,11 +470,11 @@ export default function RecordsScreen({
       setNotice('Record saved.');
       const result = await vault.readRecord(id);
       if (active()) setSelected(JSON.parse(result) as Details);
-    });
+    }, true);
   }
 
   function remove() {
-    if (!selected) return;
+    if (readOnly || !selected) return;
     const id = selected.id;
     setConfirming(false);
     run(async () => {
@@ -469,7 +484,7 @@ export default function RecordsScreen({
         setRevision(value => value + 1);
         setNotice('Record deleted.');
       }
-    });
+    }, true);
   }
 
   return (
@@ -540,7 +555,7 @@ export default function RecordsScreen({
           />
         )}
       </View>
-      {menu && (vaultMenu || (selected && !editing)) && (
+      {menu && (vaultMenu || (selected && !editing && !readOnly)) && (
         <View style={styles.menuOverlay} pointerEvents="box-none">
           <Pressable
             accessibilityRole="button"
@@ -571,8 +586,10 @@ export default function RecordsScreen({
           </View>
         </View>
       )}
-      {onList && readOnly && (
-        <Text style={styles.notice}>This paired vault is read-only.</Text>
+      {readOnly && (
+        <Text accessibilityLiveRegion="polite" style={styles.notice}>
+          Offline edits are unavailable. Lock and unlock the vault to retry.
+        </Text>
       )}
       {!!error && (
         <Text accessibilityLiveRegion="polite" style={styles.error}>

@@ -26,6 +26,14 @@ pub(crate) const TRANSFER_TABLES: [&str; 2] = [
     "CREATE TABLE vault_bootstrap_auth (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), authentication_tag BLOB NOT NULL CHECK (length(authentication_tag) = 32))",
 ];
 
+pub(crate) const LOCAL_CHANGES: &str =
+    "CREATE TABLE vault_local_changes (sequence INTEGER PRIMARY KEY CHECK (sequence > 0), entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 2097152))";
+
+struct Layout {
+    transfer: bool,
+    tracking: bool,
+}
+
 /// Cooperative cancellation is sticky until explicitly reset by the owner.
 #[derive(Clone, Default)]
 pub struct CancellationToken(pub(crate) Arc<AtomicBool>);
@@ -90,6 +98,7 @@ pub(crate) struct Snapshot {
     pub(crate) inventory: Inventory,
     pub(crate) rows: Vec<EncryptedRecord>,
     pub(crate) bootstrap: Option<([u8; 32], [u8; 32])>,
+    pub(crate) tracking: bool,
 }
 
 impl Storage {
@@ -171,6 +180,31 @@ impl Storage {
 
     pub(crate) fn token(&self) -> CancellationToken {
         self.cancellation.clone()
+    }
+
+    /// Serialize database commits and their subsequent protected checkpoints
+    /// across application processes. SQLite alone releases its lock at commit.
+    pub(crate) fn lock_tracking(&self) -> Result<fs::File> {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".tracking-lock");
+        match fs::symlink_metadata(&name) {
+            Ok(metadata) if !metadata.is_file() => return Err(Error::InvalidFormat),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io),
+            _ => {}
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&name).map_err(|_| Error::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(std::fs::TryLockError::Error(_)) => Err(Error::Io),
+        }
     }
 
     pub(crate) fn operation(&self) -> Result<Operation> {
@@ -294,7 +328,7 @@ fn compact(sql: &str) -> String {
         .collect()
 }
 
-fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
+fn validate_schema(db: &Connection, op: &Operation) -> Result<Layout> {
     op.check()?;
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -306,7 +340,7 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
         .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 33")
         .map_err(|e| op.sql_error(e))?;
     let mut entries = stmt.query([]).map_err(|e| op.sql_error(e))?;
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     while let Some(row) = entries.next().map_err(|e| op.sql_error(e))? {
         op.check()?;
         let typ: &str = row
@@ -353,6 +387,7 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
             "vault_inventory" => 2,
             "vault_bootstrap" if version == 3 => 3,
             "vault_bootstrap_auth" if version == 3 => 4,
+            "vault_local_changes" if version == 3 => 5,
             _ => return Err(Error::InvalidFormat),
         };
         let sql: &str = row
@@ -367,6 +402,8 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
             || compact(sql)
                 != compact(if index < TABLES.len() {
                     TABLES[index]
+                } else if index == 5 {
+                    LOCAL_CHANGES
                 } else {
                     TRANSFER_TABLES[index - TABLES.len()]
                 })
@@ -375,14 +412,17 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<i64> {
         }
         seen[index] = true;
     }
-    if seen != [true, true, true, version == 3, version == 3] {
+    if seen[..5] != [true, true, true, version == 3, version == 3] {
         return Err(if version == 3 {
             Error::UnsupportedFormat
         } else {
             Error::InvalidFormat
         });
     }
-    Ok(version)
+    Ok(Layout {
+        transfer: version == 3,
+        tracking: seen[5],
+    })
 }
 
 fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> Result<&'a [u8]> {
@@ -393,7 +433,7 @@ fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> Result<&'a [u8]> {
 }
 
 pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
-    let version = validate_schema(db, op)?;
+    let layout = validate_schema(db, op)?;
     let envelope = {
         let mut stmt = db
             .prepare("SELECT singleton,header,wrapped_key FROM vault_header LIMIT 2")
@@ -430,6 +470,19 @@ pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
         }
         result
     };
+    Ok(Snapshot {
+        envelope,
+        inventory,
+        rows: read_records(db, op)?,
+        bootstrap: if layout.transfer {
+            Some(bootstrap_proof(db, op)?)
+        } else {
+            None
+        },
+        tracking: layout.tracking,
+    })
+}
+pub(crate) fn read_records(db: &Connection, op: &Operation) -> Result<Vec<EncryptedRecord>> {
     let count: i64 = db
         .query_row("SELECT count(*) FROM vault_records", [], |r| r.get(0))
         .map_err(|e| op.sql_error(e))?;
@@ -462,16 +515,50 @@ pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
         )?);
     }
     op.check()?;
-    Ok(Snapshot {
-        envelope,
-        inventory,
-        rows: output,
-        bootstrap: if version == 3 {
-            Some(bootstrap_proof(db, op)?)
-        } else {
-            None
-        },
-    })
+    Ok(output)
+}
+
+pub(crate) fn read_bootstrap(db: &Connection, op: &Operation) -> Result<Vec<u8>> {
+    let mut package = Vec::new();
+    visit_bootstrap(db, op, |chunk| {
+        package
+            .try_reserve(chunk.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        package.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(package)
+}
+
+pub(crate) fn visit_local_changes(
+    db: &Connection,
+    op: &Operation,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut statement = db
+        .prepare("SELECT sequence,entry FROM vault_local_changes ORDER BY sequence LIMIT 100001")
+        .map_err(|e| op.sql_error(e))?;
+    let mut rows = statement.query([]).map_err(|e| op.sql_error(e))?;
+    let mut sequence = 0i64;
+    let mut total = 0usize;
+    while let Some(row) = rows.next().map_err(|e| op.sql_error(e))? {
+        op.check()?;
+        sequence += 1;
+        let entry = blob(row, 1)?;
+        if row.get::<_, i64>(0).map_err(|_| Error::InvalidFormat)? != sequence {
+            return Err(Error::IntegrityFailed);
+        }
+        total += entry.len();
+        if sequence > 100_000
+            || entry.is_empty()
+            || entry.len() > 2 * 1024 * 1024
+            || total > 248 * 1024 * 1024
+        {
+            return Err(Error::ResourceLimit);
+        }
+        visit(entry)?;
+    }
+    Ok(())
 }
 
 fn bootstrap_proof(db: &Connection, op: &Operation) -> Result<([u8; 32], [u8; 32])> {

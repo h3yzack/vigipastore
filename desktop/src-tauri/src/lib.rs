@@ -7,3 +7,5 @@ pub use native::run;
 
 #[cfg(all(feature = "native", target_os = "macos"))]
 mod pairing;
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod protected;

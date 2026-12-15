@@ -1,11 +1,12 @@
-use crate::{Group, PairingError};
+use crate::{
+    history::{
+        change_hash, head_len, signing_input, MAX_CHANGES, MAX_CHANGE_BYTES, MAX_HISTORY_BYTES,
+        SIGNED_OVERHEAD,
+    },
+    Group, PairingError,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use minicbor::{Decoder, Encoder};
-use sha2::{Digest, Sha256};
-
-const MAX_CHANGES: u64 = 100_000;
-const MAX_HISTORY_BYTES: usize = 248 * 1024 * 1024;
-const MAX_CHANGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// An existing encrypted vault row, without any decrypted record fields.
 #[derive(Clone, Copy)]
@@ -44,7 +45,7 @@ impl<'a> SeedChain<'a> {
             return Err(PairingError::Unauthorized);
         }
         let body = self.body(row)?;
-        let signature = key.sign(&domain("vpg-change-1", &body)).to_bytes();
+        let signature = key.sign(&signing_input(&body)).to_bytes();
         let entry = signed(&body, &signature);
         self.advance(row.id, &entry)?;
         Ok(entry)
@@ -72,16 +73,13 @@ impl<'a> SeedChain<'a> {
         }
         let key = VerifyingKey::from_bytes(&self.group.administrator.signing_key)
             .map_err(|_| PairingError::Unauthorized)?;
-        key.verify_strict(
-            &domain("vpg-change-1", &body),
-            &Signature::from_bytes(&signature),
-        )
-        .map_err(|_| PairingError::Unauthorized)?;
+        key.verify_strict(&signing_input(&body), &Signature::from_bytes(&signature))
+            .map_err(|_| PairingError::Unauthorized)?;
         self.advance(row.id, entry)
     }
 
     fn body(&self, row: SeedRow<'_>) -> Result<Vec<u8>, PairingError> {
-        if self.counter >= MAX_CHANGES
+        if self.counter >= MAX_CHANGES as u64
             || row.ciphertext.len() > MAX_CHANGE_BYTES
             || self
                 .previous_record
@@ -124,9 +122,15 @@ impl<'a> SeedChain<'a> {
             .array(2)
             .unwrap()
             .bytes(&row.nonce)
-            .unwrap()
-            .bytes(row.ciphertext)
             .unwrap();
+        let entry_len = writer.writer().len()
+            + head_len(row.ciphertext.len() as u64)
+            + row.ciphertext.len()
+            + SIGNED_OVERHEAD;
+        if entry_len > MAX_CHANGE_BYTES || entry_len > MAX_HISTORY_BYTES - self.encoded_bytes {
+            return Err(PairingError::Invalid);
+        }
+        writer.bytes(row.ciphertext).unwrap();
         Ok(writer.into_writer())
     }
 
@@ -135,19 +139,12 @@ impl<'a> SeedChain<'a> {
         if entry.len() > MAX_CHANGE_BYTES || total > MAX_HISTORY_BYTES {
             return Err(PairingError::Invalid);
         }
-        self.previous_hash = Sha256::digest(domain("vpg-change-hash-1", entry)).into();
+        self.previous_hash = change_hash(entry);
         self.previous_record = Some(id);
         self.encoded_bytes = total;
         self.counter += 1;
         Ok(())
     }
-}
-
-fn domain(name: &str, object: &[u8]) -> Vec<u8> {
-    let mut writer = Encoder::new(Vec::new());
-    writer.array(2).unwrap().str(name).unwrap();
-    writer.writer_mut().extend_from_slice(object);
-    writer.into_writer()
 }
 
 fn signed(body: &[u8], signature: &[u8; 64]) -> Vec<u8> {

@@ -7,6 +7,7 @@ mod crypto;
 mod format;
 mod password_generator;
 mod storage;
+mod tracking;
 mod vault;
 
 pub use backup::{BackupWriteMode, PreparedRestore, PublishedTransfer, RecoveredVault};
@@ -14,6 +15,7 @@ pub use creation_policy::{creation_profile, CreationProfile};
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
 pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};
+pub use tracking::TrackingCheckpoint;
 pub use vault::{CancellationToken, StoredRecord, Vault};
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors

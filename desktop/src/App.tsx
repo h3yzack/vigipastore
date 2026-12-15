@@ -26,6 +26,16 @@ const messages: Record<string, string> = {
   InvalidConfiguration: "Check the length, character classes or timeout.",
   ClipboardUnavailable: "The clipboard is unavailable.",
   NotFound: "The selected record or recovery copy is no longer available.",
+  TrackingUnavailable:
+    "Editing is paused. Open All records for the steps to restore editing.",
+};
+const trackingMessages: Record<NonNullable<Status["trackingIssue"]>, string> = {
+  StorageUnavailable:
+    "Editing is paused because VigiPastore cannot access its protected checkpoint. Unlock your macOS Keychain, then lock and reopen this vault.",
+  RecoveryRequired:
+    "Editing is paused because VigiPastore could not verify the protected device identity or vault history. Export an encrypted backup to preserve the records you can read.",
+  UnsupportedPlatform:
+    "This device can read the paired vault. To edit it, open it on the Mac that prepared it.",
 };
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null),
@@ -58,6 +68,15 @@ export default function App() {
   const run = useCallback(async (operation: Operation) => {
     const version = revision.current;
     const value = await request(operation);
+    if (
+      version === revision.current &&
+      ["save", "delete", "recovery_import"].includes(operation.kind)
+    ) {
+      const next = (await request({ kind: "status" }).catch(
+        () => null,
+      )) as Status | null;
+      if (version === revision.current && next) setStatus(next);
+    }
     if (version !== revision.current) throw "Cancelled";
     return value;
   }, []);
@@ -282,8 +301,22 @@ export default function App() {
                   </button>
                 )}
               </header>
-              {status.readOnly && (
-                <p className="muted">This prepared vault is read-only.</p>
+              {status.trackingIssue ? (
+                <div role="status">
+                  <p>{trackingMessages[status.trackingIssue]}</p>
+                  {status.trackingIssue === "RecoveryRequired" && (
+                    <button
+                      className="secondary"
+                      onClick={() => navigate("backup")}
+                    >
+                      Open Backup &amp; Restore
+                    </button>
+                  )}
+                </div>
+              ) : (
+                status.readOnly && (
+                  <p className="muted">This prepared vault is read-only.</p>
+                )
               )}
               <label className="search">
                 <span className="sr-only">Search records</span>
@@ -416,6 +449,11 @@ export default function App() {
         ) : page === "backup" ? (
           <Backup
             readOnly={status.readOnly}
+            trackingMessage={
+              status.trackingIssue
+                ? trackingMessages[status.trackingIssue]
+                : undefined
+            }
             key={revision.current}
             unlocked={!status.locked}
             exists={status.exists}

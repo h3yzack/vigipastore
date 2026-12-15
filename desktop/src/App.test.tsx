@@ -485,6 +485,30 @@ test("unlocked Settings contains Devices alongside General", async () => {
   ).toBeEnabled();
 });
 
+test("checkpoint recovery leaves records available and offers a path to backup and recovery", async () => {
+  call.mockImplementation(async (operation) => {
+    if (operation.kind === "status") {
+      return {
+        ...status,
+        locked: false,
+        readOnly: true,
+        trackingIssue: "RecoveryRequired",
+      };
+    }
+    if (operation.kind === "list") return [{ id: "1", title: "Offline login" }];
+    return null;
+  });
+  render(<App />);
+  expect(await screen.findByText("Offline login")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new record/i })).toBeNull();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Open Backup & Restore" }),
+  );
+  expect(
+    screen.getByRole("heading", { name: "Backup & restore" }),
+  ).toBeVisible();
+});
+
 test("Devices shows the paired model, local pairing time, and missing legacy date", async () => {
   call.mockImplementation(async (operation) =>
     operation.kind === "status" ? { ...status, locked: false } : [],

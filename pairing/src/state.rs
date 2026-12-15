@@ -110,6 +110,10 @@ impl AdministratorState {
     pub fn keys(&self) -> &DeviceKeys {
         &self.keys
     }
+
+    pub fn into_keys(self) -> DeviceKeys {
+        self.keys
+    }
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint
     }

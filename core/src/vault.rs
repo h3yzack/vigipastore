@@ -1,6 +1,7 @@
 pub use crate::storage::CancellationToken;
 use crate::{
     storage::{self, Snapshot, Storage, TABLES},
+    tracking::{self, LocalTracking, VerifiedHistory},
     Error, KdfParams, LockedVault, Record, Result, UnlockedVault,
 };
 use std::path::Path;
@@ -12,6 +13,7 @@ pub struct Vault {
     session: Option<UnlockedVault>,
     envelope: Option<LockedVault>,
     read_only: bool,
+    tracking: Option<LocalTracking>,
 }
 
 #[derive(Debug)]
@@ -63,6 +65,7 @@ impl Vault {
             session: Some(session),
             envelope: Some(envelope),
             read_only: false,
+            tracking: None,
         })
     }
 
@@ -78,6 +81,7 @@ impl Vault {
             session: None,
             envelope: None,
             read_only: false,
+            tracking: None,
         })
     }
 
@@ -109,6 +113,7 @@ impl Vault {
             session: Some(session),
             envelope: Some(envelope),
             read_only: true,
+            tracking: None,
         })
     }
 
@@ -149,6 +154,7 @@ impl Vault {
         self.session = None;
         self.envelope = None;
         self.read_only = false;
+        self.tracking = None;
     }
     pub fn is_locked(&self) -> bool {
         self.session.is_none()
@@ -156,6 +162,84 @@ impl Vault {
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
+    /// Whether the unlocked vault has the shared history from a first transfer.
+    pub fn has_transfer_history(&self) -> bool {
+        self.read_only || self.tracking.is_some()
+    }
+
+    pub fn tracking_blocked(&self) -> bool {
+        self.tracking.is_some() && self.read_only
+    }
+
+    /// Detect an old standalone copy when protected history survived but the
+    /// device identity is unavailable. A checkpoint for a different vault
+    /// does not affect a standalone vault.
+    pub fn guard_missing_tracking_identity(
+        &mut self,
+        checkpoint: &dyn crate::TrackingCheckpoint,
+    ) -> Result<()> {
+        let vault_id = self.authenticated_envelope()?.header().vault_id();
+        self.read_only = true;
+        let _tracking_lock = self.storage.lock_tracking()?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, false)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() || tracking::checkpoint_matches_vault(checkpoint, vault_id)?
+        {
+            return Err(Error::IntegrityFailed);
+        }
+        self.read_only = false;
+        Ok(())
+    }
+
+    /// Verify the paired device and history before allowing this session to edit.
+    pub fn enable_local_tracking(
+        &mut self,
+        group: &vigipastore_pairing::Group,
+        keys: vigipastore_pairing::DeviceKeys,
+        checkpoint: Box<dyn crate::TrackingCheckpoint>,
+    ) -> Result<()> {
+        if self.authenticated_envelope()?.header().vault_id() != group.vault {
+            return Err(Error::IntegrityFailed);
+        }
+        let had_transfer = self.has_transfer_history();
+        self.read_only = true;
+        let tracking = LocalTracking::new(group, keys, checkpoint);
+        let _tracking_lock = self.storage.lock_tracking()?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, true)?;
+        let mut snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_none() {
+            // A matched device-local checkpoint rules out an older standalone
+            // copy of this vault. A v2 vault without one may still be paired.
+            if had_transfer || tracking.has_checkpoint()? {
+                return Err(Error::IntegrityFailed);
+            }
+            self.read_only = false;
+            return Ok(());
+        }
+        self.session
+            .as_ref()
+            .ok_or(Error::Locked)?
+            .verify_inventory(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        snapshot.rows.clear();
+        let package = storage::read_bootstrap(&tx, &op)?;
+        let verified = tracking.verify(&tx, &op, &snapshot, &package)?;
+        if !snapshot.tracking {
+            tx.execute_batch(storage::LOCAL_CHANGES)
+                .map_err(|error| op.sql_error(error))?;
+        }
+        tx.commit(&op)?;
+        if verified.needs_checkpoint {
+            tracking.save(&verified)?;
+        }
+        self.tracking = Some(tracking);
+        self.read_only = false;
+        Ok(())
+    }
+
     pub fn cancellation_token(&self) -> CancellationToken {
         self.storage.token()
     }
@@ -306,6 +390,9 @@ impl Vault {
         keys: &vigipastore_pairing::DeviceKeys,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Vec<u8>> {
+        if self.read_only {
+            return Err(Error::UnsupportedFormat);
+        }
         let envelope = self.authenticated_envelope()?;
         if membership.grants().next().is_none()
             || membership.group().administrator != keys.peer()
@@ -346,6 +433,9 @@ impl Vault {
         keys: &vigipastore_pairing::DeviceKeys,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<u8>> {
+        if self.read_only {
+            return Err(Error::UnsupportedFormat);
+        }
         use vigipastore_pairing::{encode_bootstrap, SeedChain, SeedRow};
         let session = self.session.as_ref().ok_or(Error::Locked)?;
         let op = self.storage.operation()?;
@@ -406,22 +496,64 @@ impl Vault {
 
     /// Read the immutable package from an unlocked, authenticated upgraded vault.
     pub fn first_transfer_package(&self) -> Result<Vec<u8>> {
+        let _tracking_lock = self
+            .tracking
+            .as_ref()
+            .map(|_| self.storage.lock_tracking())
+            .transpose()?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, false)?;
-        let snapshot = storage::snapshot(&tx, &op)?;
+        let mut snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
         if snapshot.bootstrap.is_none() {
             return Err(Error::UnsupportedFormat);
         }
-        let mut package = Vec::new();
-        storage::visit_bootstrap(&tx, &op, |chunk| {
-            package
-                .try_reserve(chunk.len())
+        self.session
+            .as_ref()
+            .ok_or(Error::Locked)?
+            .verify_inventory(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        snapshot.rows.clear();
+        let package = storage::read_bootstrap(&tx, &op)?;
+        if !snapshot.tracking {
+            if self.tracking.is_some() {
+                return Err(Error::IntegrityFailed);
+            }
+            return Ok(package);
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .filter(|tracking| !self.read_only && tracking.is_administrator())
+            .ok_or(Error::Locked)?;
+        let verified = tracking.verify(&tx, &op, &snapshot, &package)?;
+        if verified.needs_checkpoint {
+            tracking.save(&verified)?;
+        }
+        let bootstrap = vigipastore_pairing::decode_bootstrap(&package, &tracking.group)
+            .map_err(|_| Error::IntegrityFailed)?;
+        let mut appended = Vec::new();
+        storage::visit_local_changes(&tx, &op, |entry| {
+            appended.try_reserve(1).map_err(|_| Error::ResourceLimit)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(entry.len())
                 .map_err(|_| Error::ResourceLimit)?;
-            package.extend_from_slice(chunk);
+            bytes.extend_from_slice(entry);
+            appended.push(bytes);
             Ok(())
         })?;
-        Ok(package)
+        let mut entries = bootstrap.changes;
+        entries
+            .try_reserve_exact(appended.len())
+            .map_err(|_| Error::ResourceLimit)?;
+        entries.extend(appended.iter().map(Vec::as_slice));
+        vigipastore_pairing::encode_bootstrap(
+            verified.history.membership(),
+            &bootstrap.header,
+            &bootstrap.wrapped_key,
+            &entries,
+        )
+        .map_err(|_| Error::ResourceLimit)
     }
 
     /// Explicitly import selected recovery records as new records with fresh IDs
@@ -449,13 +581,16 @@ impl Vault {
                 return Err(Error::NotFound);
             }
         }
+        let _tracking_lock = self
+            .tracking
+            .as_ref()
+            .map(|_| self.storage.lock_tracking())
+            .transpose()?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, true)?;
         let mut snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
-        if snapshot.bootstrap.is_some() {
-            return Err(Error::UnsupportedFormat);
-        }
+        let mut history = self.history_for_write(&tx, &op, &mut snapshot)?;
         session.open_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
         if snapshot.rows.len() + ids.len() > crate::format::MAX_RECORDS {
             return Err(Error::ResourceLimit);
@@ -476,7 +611,8 @@ impl Vault {
             let mut created = None;
             for _ in 0..8 {
                 let row = session.encrypt_record(&source.record)?;
-                if row.id != source.id {
+                if row.id != source.id && !history.as_ref().is_some_and(|log| log.contains(&row.id))
+                {
                     if let Err(position) = snapshot.rows.binary_search_by_key(&row.id, |r| r.id) {
                         created = Some((position, row));
                         break;
@@ -489,12 +625,22 @@ impl Vault {
                 (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
             )
             .map_err(|e| op.sql_error(e))?;
+            if let Some(log) = &mut history {
+                self.tracking
+                    .as_ref()
+                    .expect("verified history")
+                    .write_change(&tx, &op, log, row.id, Some(&row))?;
+            }
             mappings.push((source.id, row.id));
             snapshot.rows.insert(position, row);
         }
         let inventory = session.authenticate_records_checked(&snapshot.rows, &mut || op.check())?;
         storage::write_inventory(&tx, &op, &inventory)?;
+        if let Some((base, _)) = snapshot.bootstrap {
+            tracking::reseal_bootstrap(&tx, &op, session, &base, &inventory)?;
+        }
         tx.commit(&op)?;
+        self.checkpoint_after_commit(history);
         Ok(mappings)
     }
 
@@ -560,6 +706,58 @@ impl Vault {
             .verify_bootstrap(snapshot)
     }
 
+    fn history_for_write(
+        &self,
+        db: &rusqlite::Connection,
+        op: &storage::Operation,
+        snapshot: &mut Snapshot,
+    ) -> Result<Option<VerifiedHistory>> {
+        if self.read_only {
+            return Err(Error::UnsupportedFormat);
+        }
+        if snapshot.bootstrap.is_none() {
+            return if self.tracking.is_none() {
+                Ok(None)
+            } else {
+                Err(Error::IntegrityFailed)
+            };
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .filter(|_| !self.read_only && snapshot.tracking)
+            .ok_or(Error::UnsupportedFormat)?;
+        self.session
+            .as_ref()
+            .ok_or(Error::Locked)?
+            .verify_inventory(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        snapshot.rows.clear();
+        let package = storage::read_bootstrap(db, op)?;
+        let verified = tracking.verify(db, op, snapshot, &package)?;
+        drop(package);
+        if verified.needs_checkpoint {
+            tracking.save(&verified)?;
+        }
+        snapshot.rows = storage::read_records(db, op)?;
+        Ok(Some(verified))
+    }
+
+    fn checkpoint_after_commit(&mut self, history: Option<VerifiedHistory>) {
+        if let Some(history) = history {
+            if self
+                .tracking
+                .as_ref()
+                .expect("verified history")
+                .save(&history)
+                .is_err()
+            {
+                // The transaction already committed. Preserve that success and
+                // suspend further edits until the protected prefix is repaired.
+                self.read_only = true;
+            }
+        }
+    }
+
     fn change(&mut self, change: Change<'_>) -> Result<Option<[u8; 16]>> {
         self.change_with_clock(change, || {
             let millis = std::time::SystemTime::now()
@@ -576,13 +774,16 @@ impl Vault {
         clock: impl FnOnce() -> Result<u64>,
     ) -> Result<Option<[u8; 16]>> {
         let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let _tracking_lock = self
+            .tracking
+            .as_ref()
+            .map(|_| self.storage.lock_tracking())
+            .transpose()?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, true)?;
         let mut snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
-        if snapshot.bootstrap.is_some() {
-            return Err(Error::UnsupportedFormat);
-        }
+        let mut history = self.history_for_write(&tx, &op, &mut snapshot)?;
         // Verify all old records before signing a replacement inventory. Never
         // bless an externally tampered row or regenerate a missing inventory.
         let existing =
@@ -601,6 +802,9 @@ impl Vault {
                 for _ in 0..8 {
                     op.check()?;
                     let row = session.encrypt_record(&record)?;
+                    if history.as_ref().is_some_and(|log| log.contains(&row.id)) {
+                        continue;
+                    }
                     if let Err(position) = snapshot.rows.binary_search_by_key(&row.id, |r| r.id) {
                         created = Some((position, row));
                         break;
@@ -687,8 +891,23 @@ impl Vault {
                 }
             }
         }
+        if let Some(log) = &mut history {
+            let row = snapshot
+                .rows
+                .binary_search_by_key(&id, |row| row.id)
+                .ok()
+                .map(|index| &snapshot.rows[index]);
+            self.tracking
+                .as_ref()
+                .expect("verified history")
+                .write_change(&tx, &op, log, id, row)?;
+        }
         storage::write_inventory(&tx, &op, &inventory)?;
+        if let Some((base, _)) = snapshot.bootstrap {
+            tracking::reseal_bootstrap(&tx, &op, session, &base, &inventory)?;
+        }
         tx.commit(&op)?;
+        self.checkpoint_after_commit(history);
         Ok(Some(id))
     }
 }

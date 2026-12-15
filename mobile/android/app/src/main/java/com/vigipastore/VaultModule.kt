@@ -26,6 +26,7 @@ class VaultModule(context: ReactApplicationContext) :
     private val vault = MobileVault(vaultDirectory)
     private val pairing = MobilePairing()
     private val pairingStorage = PairingStorage(context)
+    private val checkpointStorage = CheckpointStorage(context)
     private val pairingWorker = Executors.newSingleThreadExecutor()
     private var pairingBusy = false
     private var deferredScan: Pair<String, Promise>? = null
@@ -72,7 +73,11 @@ class VaultModule(context: ReactApplicationContext) :
         submit(promise) { vault.create(password, confirmation) }
 
     override fun unlock(password: String, promise: Promise) =
-        submit(promise) { vault.unlock(password) }
+        submit(promise) {
+            // Keep vault authentication available even when the pairing key is unavailable.
+            val bytes = runCatching { pairingStorage.read() }.getOrNull()
+            try { vault.unlock(password, bytes, checkpointStorage) } finally { bytes?.fill(0) }
+        }
 
     private fun startPairingScan(qr: String, promise: Promise) = pairingTask(promise) { generation ->
         check(!hasSavedPairing())
@@ -152,7 +157,7 @@ class VaultModule(context: ReactApplicationContext) :
     override fun installFirstVault(password: String, promise: Promise) = pairingTask(promise) { generation ->
         withPairingState { bytes ->
             checkNotNull(bytes)
-            pairing.installFirstVault(generation, vault, bytes, password, pairingStorage).name
+            pairing.installFirstVault(generation, vault, bytes, password, pairingStorage, checkpointStorage).name
         }
     }
 

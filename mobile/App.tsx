@@ -115,6 +115,18 @@ function VaultScreen() {
     );
   }
 
+  async function refreshWriteAccess() {
+    const generation = epoch.current;
+    const result = await vault.status();
+    if (
+      result === 'UNLOCKED_READ_ONLY' &&
+      generation === epoch.current &&
+      AppState.currentState === 'active'
+    ) {
+      setStatus(result);
+    }
+  }
+
   async function exportBackup() {
     setExporting(true);
     setBackupNotice('');
@@ -176,6 +188,7 @@ function VaultScreen() {
         {page === 'records' ? (
           <RecordsScreen
             readOnly={status === 'UNLOCKED_READ_ONLY'}
+            refreshWriteAccess={refreshWriteAccess}
             lock={lock}
             openBackup={() => {
               setBackupNotice('');
