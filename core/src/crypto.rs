@@ -283,6 +283,25 @@ impl UnlockedVault {
             .into()
     }
 
+    pub(crate) fn seal_receipt(
+        &self,
+        origin: &[u8; 16],
+        peer: &[u8; 16],
+        counter: u64,
+        hash: &[u8; 32],
+        last_success: u64,
+    ) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
+            .expect("fixed length HMAC key");
+        mac.update(b"VigiPastore peer sync receipt v1");
+        mac.update(origin);
+        mac.update(peer);
+        mac.update(&counter.to_be_bytes());
+        mac.update(hash);
+        mac.update(&last_success.to_be_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
     pub(crate) fn verify_bootstrap(&self, snapshot: &crate::storage::Snapshot) -> Result<()> {
         if let Some((digest, tag)) = &snapshot.bootstrap {
             self.bootstrap_mac(&snapshot.inventory, digest)

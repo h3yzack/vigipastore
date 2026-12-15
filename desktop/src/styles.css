@@ -634,3 +634,31 @@ dialog::backdrop {
   margin: 0.25rem 0 0;
   color: #697268;
 }
+
+.sync-panel {
+  border-block-start: 1px solid #e2e8e2;
+  margin-block: 1.25rem;
+  padding-block-start: 0.75rem;
+}
+.sync-summary,
+.sync-version dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.4rem 1rem;
+  align-items: baseline;
+}
+.sync-summary dd,
+.sync-version dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.sync-version {
+  padding-block: 0.6rem 1rem;
+}
+.sync-conflicts {
+  display: grid;
+  gap: 0.5rem;
+  list-style: none;
+  padding: 0;
+}

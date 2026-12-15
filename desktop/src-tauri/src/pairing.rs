@@ -1,3 +1,4 @@
+mod sync;
 use crate::{
     controller::{Controller, Gate},
     protected::{account_id, load_administrator, ADMINISTRATOR_SERVICE},
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -32,8 +33,21 @@ const INVITATION_TIME: Duration = Duration::from_secs(120);
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
     Status,
-    Start { interface: String },
-    Approve { code: String },
+    SyncNow,
+    Conflict {
+        id: String,
+    },
+    Resolve {
+        id: String,
+        heads: Vec<String>,
+        selected: String,
+    },
+    Start {
+        interface: String,
+    },
+    Approve {
+        code: String,
+    },
     Cancel,
     PrepareTransfer,
     RevealRecoveryBackup,
@@ -61,6 +75,9 @@ struct Control {
     stopped: bool,
     start_requested: bool,
     socket: Option<TcpStream>,
+    syncing: HashMap<[u8; 16], TcpStream>,
+    sync_error: Option<&'static str>,
+    waiting: bool,
     invitation: Option<Invite>,
     devices: Vec<PairedDevice>,
     transfer_ready: bool,
@@ -128,6 +145,9 @@ impl Pairing {
         if let Some(run) = self.running.lock().unwrap().take() {
             let mut control = run.control.lock().unwrap();
             control.stopped = true;
+            for socket in control.syncing.values() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
             run.cancel_invitation(&mut control);
         }
     }
@@ -158,8 +178,30 @@ impl Pairing {
         epoch: u64,
         action: Action,
     ) -> Result<Value, String> {
+        match &action {
+            Action::Conflict { id } => return sync::conflict(controller, epoch, id),
+            Action::Resolve {
+                id,
+                heads,
+                selected,
+            } => {
+                sync::resolve(controller, epoch, id, heads, selected)?;
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
         let run = match action {
             Action::Start { ref interface } => self.open(controller, epoch, Some(interface))?,
+            Action::Status => match self.open(controller, epoch, None) {
+                Err(e) if e == "NetworkUnavailable" => {
+                    let mut status = json!({"devices":[],"interfaces":[],"error":e});
+                    if controller.transfer_ready(epoch)? {
+                        status["sync"] = sync::status(controller, epoch, "offline")?;
+                    }
+                    return Ok(status);
+                }
+                other => other?,
+            },
             _ => self.open(controller, epoch, None)?,
         };
         let Some(run) = run else {
@@ -186,6 +228,14 @@ impl Pairing {
             }
             Action::Cancel => {}
             Action::Status => {}
+            Action::Conflict { .. } | Action::Resolve { .. } => unreachable!(),
+            Action::SyncNow => {
+                if !control.transfer_ready {
+                    return Err("PairingUnavailable".into());
+                }
+                control.waiting = true;
+                control.sync_error = None;
+            }
             Action::PrepareTransfer if control.devices.is_empty() => {
                 return Err("PairingUnavailable".into());
             }
@@ -205,7 +255,21 @@ impl Pairing {
                     .map_err(|_| "RecoveryBackupUnavailable")?;
             }
         }
-        Ok(control.status())
+        let mut status = control.status();
+        if control.transfer_ready {
+            let state = if !control.syncing.is_empty() {
+                "syncing"
+            } else if let Some(error) = control.sync_error {
+                error
+            } else if control.waiting {
+                "waiting"
+            } else {
+                "ready"
+            };
+            drop(control);
+            status["sync"] = sync::status(controller, epoch, state)?;
+        }
+        Ok(status)
     }
 
     fn open(
@@ -435,6 +499,13 @@ impl Run {
                             control.transfer_preparing = false;
                             preparation = None;
                         }
+                        Ok(Err(error)) if error == "UnresolvedConflicts" => {
+                            transfer_pending =
+                                !clear_transfer_intent(&state, &membership, &paired_at, &account);
+                            control.error = Some("UnresolvedConflicts");
+                            control.transfer_preparing = false;
+                            preparation = None;
+                        }
                         Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                             transfer_pending =
                                 !clear_transfer_intent(&state, &membership, &paired_at, &account);
@@ -604,6 +675,9 @@ impl Run {
                         if serve_membership(&mut channel, &membership).is_ok() {
                             let _ = (|| -> Result<(), PairingError> {
                                 let request = Message::read(&mut channel)?;
+                                if let Message::SyncHello(hello) = request {
+                                    return self.start_sync(channel, membership.clone(), hello);
+                                }
                                 if let Message::TransferAck { id, hash } = request {
                                     return if offer.is_some_and(|current: TransferOffer| {
                                         current.id == id && current.hash == hash

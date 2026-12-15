@@ -135,7 +135,7 @@ impl MobilePairing {
                 return Err(PairingError::Unauthorized);
             }
             let mut state = PhoneState::decode(&bytes)?;
-            let mut channel = self.authorized_channel(generation, &mut state, &*storage)?;
+            let (mut channel, _) = self.authorized_channel(generation, &mut state, &*storage)?;
             let tip = state.tip.ok_or(PairingError::Unauthorized)?;
             let resume = stage.load(state.group.id, tip);
             if resume.is_none() {
@@ -269,7 +269,7 @@ impl MobilePairing {
                 }
                 Err(_) => return Err(TransferOutcome::Retry),
             };
-            let mut channel = self
+            let (mut channel, _) = self
                 .authorized_channel(generation, &mut state, &*storage)
                 .map_err(|error| {
                     if error == PairingError::Unauthorized && self.generation() == generation {
@@ -351,15 +351,15 @@ impl MobilePairing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{tests::TestCheckpoint, Outcome, RecordInput};
+    use crate::{sync::SyncOutcome, tests::TestCheckpoint, Outcome, RecordInput};
     use std::{
         net::{TcpListener, UdpSocket},
         sync::{Arc, Mutex},
     };
     use vigipastore_core::{KdfParams, Record, RecoveredVault, Vault};
     use vigipastore_pairing::{
-        envelope_hash, send_requested_transfer, serve_membership, AdministratorState, Channel,
-        DeviceKeys, Grant,
+        envelope_hash, send_requested_transfer, serve_membership, sync_on_mac, AdministratorState,
+        Channel, Cursor, DeviceKeys, Grant, SyncBackend,
     };
 
     #[derive(Clone, Default)]
@@ -375,6 +375,39 @@ mod tests {
     impl ProtectedState {
         fn read(&self) -> Vec<u8> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct DesktopVault<'a>(&'a Vault, [u8; 16]);
+
+    impl SyncBackend for DesktopVault<'_> {
+        fn cursors(&mut self) -> Result<Vec<Cursor>, PairingError> {
+            self.0.sync_cursors().map_err(|_| PairingError::Invalid)
+        }
+        fn known_hash(&mut self, origin: [u8; 16], counter: u64) -> Result<[u8; 32], PairingError> {
+            self.0
+                .sync_hash(origin, counter)
+                .map_err(|_| PairingError::Invalid)
+        }
+        fn read_range(
+            &mut self,
+            origin: [u8; 16],
+            first: u64,
+            count: u8,
+        ) -> Result<Vec<Vec<u8>>, PairingError> {
+            self.0
+                .sync_read(origin, first, count)
+                .map_err(|_| PairingError::Invalid)
+        }
+        fn commit(&mut self, entries: &[Vec<u8>]) -> Result<usize, PairingError> {
+            self.0
+                .sync_receive(entries)
+                .map_err(|_| PairingError::Invalid)
+        }
+        fn acknowledge(&mut self, cursor: Cursor) -> Result<(), PairingError> {
+            self.0
+                .sync_ack(self.1, cursor)
+                .map_err(|_| PairingError::Invalid)
         }
     }
 
@@ -401,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_through_saved_pairing_and_edits_after_offline_reopen() {
+    fn saved_pairing_transfers_edits_offline_and_syncs_conflicts() {
         let mac = tempfile::tempdir().unwrap();
         let phone = tempfile::tempdir().unwrap();
         let directory = phone.path().to_str().unwrap();
@@ -562,6 +595,7 @@ mod tests {
         );
         imported.lock();
         assert!(matches!(imported.status(), crate::Outcome::Locked));
+        let record_id = id;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
         let unlock =
             |pairing| imported.unlock(password.into(), pairing, Box::new(checkpoint.clone()));
@@ -591,8 +625,86 @@ mod tests {
         assert!(matches!(unlock(Some(protected.read())), Outcome::Unlocked));
         assert!(!imported.is_read_only());
         assert_eq!(
-            imported.read_record(id).unwrap().fields.title,
+            imported.read_record(id.clone()).unwrap().fields.title,
             "Edited offline"
         );
+
+        let admin_keys = AdministratorState::decode(
+            &admin.encode().unwrap(),
+            membership.group().vault,
+            membership.envelope_hash(),
+        )
+        .unwrap()
+        .into_keys();
+        vault
+            .enable_local_tracking(
+                membership.group(),
+                admin_keys,
+                Box::new(crate::tracking::Checkpoint(Box::new(
+                    TestCheckpoint::default(),
+                ))),
+            )
+            .unwrap();
+        vault.delete_record(record_id).unwrap();
+
+        let exchange = |desktop: &mut Vault| {
+            std::thread::scope(|threads| {
+                let (listener, admin, grant, membership) = (&listener, &admin, &grant, &membership);
+                let server = threads.spawn(move || {
+                    let (socket, _) = listener.accept().unwrap();
+                    let mut channel = Channel::accept(
+                        socket,
+                        admin.keys().tls(),
+                        false,
+                        vec![grant.peer.tls_spki],
+                    )
+                    .unwrap();
+                    serve_membership(&mut channel, membership).unwrap();
+                    let Message::SyncHello(hello) = Message::read(&mut channel).unwrap() else {
+                        panic!("expected a sync hello");
+                    };
+                    sync_on_mac(
+                        &mut channel,
+                        membership,
+                        hello,
+                        &mut DesktopVault(desktop, grant.peer.id),
+                    )
+                    .unwrap();
+                });
+                assert!(matches!(
+                    pairing.sync_now(
+                        pairing.generation(),
+                        Arc::clone(&imported),
+                        protected.read(),
+                        Box::new(protected.clone())
+                    ),
+                    SyncOutcome::Ok
+                ));
+                server.join().unwrap();
+            });
+        };
+        exchange(&mut vault);
+        assert_eq!(vault.sync_status().unwrap().conflicts, [record_id]);
+        let versions = imported.sync_conflict(id.clone()).unwrap();
+        let edit = versions
+            .iter()
+            .find(|variant| variant.fields.is_some())
+            .unwrap();
+        assert_eq!(edit.fields.as_ref().unwrap().title, "Edited offline");
+        let heads = versions
+            .iter()
+            .map(|variant| variant.head.clone())
+            .collect();
+        assert!(imported
+            .resolve_conflict(id.clone(), heads, edit.head.clone())
+            .unwrap());
+
+        exchange(&mut vault);
+        assert_eq!(
+            vault.record(record_id).unwrap().record.title,
+            "Edited offline"
+        );
+        assert!(vault.sync_status().unwrap().conflicts.is_empty());
+        assert_eq!(imported.sync_status().unwrap().unwrap().pending, 0);
     }
 }

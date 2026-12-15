@@ -7,6 +7,7 @@ mod membership;
 mod seed;
 mod socket;
 mod state;
+mod sync;
 mod transcript;
 mod transfer;
 mod transport;
@@ -18,16 +19,17 @@ pub use bootstrap::{
 };
 pub use enrollment::Enrollment;
 pub use exchange::{enroll_on_mac, enroll_on_phone, serve_membership, verify_membership};
-pub use history::{ChangeRecord, History};
+pub use history::{inspect_change, ChangeId, ChangeInfo, ChangeRecord, History};
 pub use invitation::{Invitation, PairingError, PeerIdentity};
 pub use membership::{envelope_hash, Entry, Grant, Group, Membership, MAX_DEVICES};
 pub use seed::{SeedChain, SeedRow};
 pub use socket::Channel;
 pub use state::{AdministratorState, DeviceKeys, PhoneState};
+pub use sync::{sync_on_mac, sync_on_phone, SyncBackend};
 pub use transcript::Transcript;
 pub use transfer::{receive_first_transfer, send_first_transfer, send_requested_transfer};
 pub use transport::{TlsIdentity, TlsMode};
-pub use wire::{Message, PairHello, SyncHello, TransferOffer};
+pub use wire::{Cursor, Message, PairHello, SyncHello, TransferOffer};
 
 #[cfg(test)]
 mod tests {

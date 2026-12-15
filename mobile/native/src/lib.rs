@@ -4,6 +4,7 @@ use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 mod backup;
 mod pairing;
 mod records;
+mod sync;
 mod tracking;
 mod transfer;
 pub use backup::BackupFailure;
@@ -41,6 +42,7 @@ struct Session {
 pub struct MobileVault {
     path: PathBuf,
     session: Mutex<Session>,
+    records: Mutex<()>,
 }
 
 #[uniffi::export]
@@ -50,6 +52,7 @@ impl MobileVault {
         Self {
             path: PathBuf::from(directory).join("vault.sqlite"),
             session: Mutex::new(Session::default()),
+            records: Mutex::new(()),
         }
     }
 

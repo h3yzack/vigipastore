@@ -96,11 +96,14 @@ fn bootstrap_projects_replacements_and_deletions() {
         &changes.iter().chain([&phone_entry]).collect::<Vec<_>>(),
     )
     .unwrap();
-    assert!(decode_bootstrap(&package, membership.group()).is_err());
+    assert_eq!(
+        decode_bootstrap(&package, membership.group()).unwrap().rows[0].nonce,
+        [6; 24]
+    );
 }
 
 #[test]
-fn replay_rejects_a_validly_signed_stale_parent_and_reused_counter() {
+fn replay_preserves_concurrent_heads_and_rejects_reused_counter() {
     let (admin, phone, _, membership) = setup();
     let id = [5; 16];
     let payload = Some(([6; 24], &[7; 32][..]));
@@ -112,19 +115,20 @@ fn replay_rejects_a_validly_signed_stale_parent_and_reused_counter() {
     let stale_parent = diverged.sign(id, payload, &phone).unwrap();
     let new_head = accepted.sign(id, payload, &admin).unwrap();
     let reused_counter = diverged.sign(id, None, &admin).unwrap();
-    assert!(accepted.replay(&stale_parent).is_err());
+    accepted.replay(&stale_parent).unwrap();
     assert!(accepted.replay(&reused_counter).is_err());
-    assert_eq!(accepted.len(), 2);
-    assert_eq!(accepted.tip(phone.peer().id), (0, [0; 32]));
-
-    let mut verifier = History::new(accepted.membership().clone());
-    verifier.replay(&base).unwrap();
-    verifier.replay(&new_head).unwrap();
-    let current_parent = accepted.sign(id, None, &phone).unwrap();
-    assert_eq!(verifier.replay(&current_parent).unwrap().payload, None);
-    assert!(verifier.contains_record(&id));
-    assert!(verifier.replay(&stale_parent).is_err());
-    assert!(verifier.replay(&reused_counter).is_err());
+    assert_eq!(accepted.len(), 3);
+    assert!(accepted.sign(id, None, &phone).is_err());
+    let package = encode_bootstrap(
+        accepted.membership(),
+        &HEADER,
+        &WRAPPED,
+        &[&base, &new_head, &stale_parent],
+    )
+    .unwrap();
+    let decoded = decode_bootstrap(&package, accepted.membership().group()).unwrap();
+    assert!(decoded.rows.is_empty());
+    assert_eq!(decoded.payloads.len(), 3);
 }
 
 #[test]
@@ -236,4 +240,119 @@ fn bootstrap_rejects_excessive_history_before_allocating_a_package() {
     let frame = vec![0_u8; 2 * 1024 * 1024];
     let too_many_bytes = vec![frame.as_slice(); 125];
     assert!(encode_bootstrap(&membership, &HEADER, &WRAPPED, &too_many_bytes).is_err());
+}
+
+#[test]
+fn resolution_requires_the_confirmed_heads_and_survives_bootstrap() {
+    use vigipastore_pairing::{inspect_change, PairingError};
+    let (admin, phone, _, membership) = setup();
+    let id = [7; 16];
+    let mut left = History::new(membership.clone());
+    let mut right = History::new(membership.clone());
+    let value = Some(([9; 24], &[1; 32][..]));
+    let base = left.sign(id, value, &admin).unwrap();
+    right.replay(&base).unwrap();
+    let edit = left.sign(id, value, &admin).unwrap();
+    let delete = right.sign(id, None, &phone).unwrap();
+    let mut fresh = History::new(membership.clone());
+    assert_eq!(fresh.replay(&delete), Err(PairingError::MissingDependency));
+    assert!(fresh.is_empty());
+    left.replay(&delete).unwrap();
+    right.replay(&edit).unwrap();
+    let heads = left.heads(&id).to_vec();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(right.heads(&id), heads);
+    let mut stale = heads.clone();
+    stale[0].1 += 1;
+    assert!(left.sign_resolution(id, value, &stale, &admin).is_err());
+    let resolution = left.sign_resolution(id, None, &heads, &admin).unwrap();
+    let info = inspect_change(&resolution).unwrap();
+    assert_eq!(info.parents, heads);
+    assert_eq!(left.known_hash(info.id.0, info.id.1), Some(info.hash));
+    right.replay(&resolution).unwrap();
+    right.replay(&edit).unwrap();
+    assert_eq!(right.heads(&id), [info.id]);
+    let entries = [&resolution, &edit, &base, &delete];
+    let package = encode_bootstrap(&membership, &HEADER, &WRAPPED, &entries).unwrap();
+    let ordered = [&base, &edit, &delete, &resolution];
+    assert_eq!(
+        encode_bootstrap(&membership, &HEADER, &WRAPPED, &ordered).unwrap(),
+        package
+    );
+    let decoded = decode_bootstrap(&package, membership.group()).unwrap();
+    assert_eq!(decoded.history.heads(&id), [info.id]);
+    assert!(decoded.rows.is_empty());
+    for entry in decoded.changes {
+        fresh.replay(entry).unwrap();
+    }
+    assert_eq!(fresh.heads(&id), [info.id]);
+    let incomplete =
+        encode_bootstrap(&membership, &HEADER, &WRAPPED, &[&base, &edit, &resolution]).unwrap();
+    assert!(decode_bootstrap(&incomplete, membership.group()).is_err());
+}
+
+#[test]
+fn membership_extensions_are_canonical_pinned_and_monotonic() {
+    let (admin, _, genesis, admitted) = setup();
+    let mut history = History::new(genesis.clone());
+    let mut bytes = admitted.encode_chain();
+    let extension = Membership::decode_chain(genesis.group(), &bytes).unwrap();
+    history.extend_membership(extension).unwrap();
+    assert!(history.extend_membership(genesis.clone()).is_err());
+    let rebound = Membership::create(genesis.group().clone(), [9; 32], admin.signing()).unwrap();
+    assert!(history.extend_membership(rebound).is_err());
+    assert_eq!(history.membership().tip(), admitted.tip());
+    bytes.push(0);
+    assert!(Membership::decode_chain(genesis.group(), &bytes).is_err());
+    bytes.pop();
+    bytes.splice(0..1, [0x98, 2]);
+    assert!(Membership::decode_chain(genesis.group(), &bytes).is_err());
+}
+
+#[test]
+fn a_third_offline_edit_remains_concurrent_with_a_resolution_in_either_order() {
+    let (admin, phone, _, membership) = setup();
+    let third = DeviceKeys::generate().unwrap();
+    let membership = membership
+        .propose_grant(
+            Grant {
+                peer: third.peer(),
+                name: "Third".into(),
+                transcript_hash: [44; 32],
+            },
+            admin.signing(),
+        )
+        .unwrap();
+    let id = [5; 16];
+    let value = Some(([1; 24], &[2; 32][..]));
+    let mut a = History::new(membership.clone());
+    let mut b = History::new(membership.clone());
+    let mut c = History::new(membership.clone());
+    let base = a.sign(id, value, &admin).unwrap();
+    b.replay(&base).unwrap();
+    c.replay(&base).unwrap();
+    let edit = a.sign(id, value, &admin).unwrap();
+    let delete = b.sign(id, None, &phone).unwrap();
+    let late = c.sign(id, value, &third).unwrap();
+    a.replay(&delete).unwrap();
+    let heads = a.heads(&id).to_vec();
+    let resolution = a.sign_resolution(id, None, &heads, &admin).unwrap();
+    a.replay(&late).unwrap();
+    c.replay(&edit).unwrap();
+    c.replay(&delete).unwrap();
+    assert!(c.sign_resolution(id, None, &heads, &third).is_err());
+    c.replay(&resolution).unwrap();
+    c.replay(&base).unwrap();
+    assert_eq!(a.heads(&id), c.heads(&id));
+    assert_eq!(a.heads(&id).len(), 2);
+    let package = encode_bootstrap(
+        &membership,
+        &HEADER,
+        &WRAPPED,
+        &[base, edit, delete, late, resolution],
+    )
+    .unwrap();
+    let restored = decode_bootstrap(&package, membership.group()).unwrap();
+    assert!(restored.rows.is_empty());
+    assert_eq!(restored.history.heads(&id), a.heads(&id));
 }

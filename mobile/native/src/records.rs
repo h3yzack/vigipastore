@@ -12,6 +12,19 @@ pub struct RecordInput {
     pub tags: Vec<String>,
 }
 
+impl From<Record> for RecordInput {
+    fn from(mut record: Record) -> Self {
+        Self {
+            title: std::mem::take(&mut record.title),
+            login: std::mem::take(&mut record.login),
+            password: std::mem::take(&mut record.password),
+            website: std::mem::take(&mut record.website),
+            notes: std::mem::take(&mut record.notes),
+            tags: std::mem::take(&mut record.tags),
+        }
+    }
+}
+
 impl From<RecordInput> for Record {
     fn from(fields: RecordInput) -> Self {
         Self {
@@ -74,11 +87,11 @@ impl From<Error> for RecordFailure {
     }
 }
 
-fn encode_id(id: [u8; 16]) -> String {
+pub(super) fn encode_id(id: [u8; 16]) -> String {
     id.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn decode_id(id: &str) -> Result<[u8; 16], RecordFailure> {
+pub(super) fn decode_id(id: &str) -> Result<[u8; 16], RecordFailure> {
     if id.len() != 32
         || !id
             .bytes()
@@ -115,19 +128,12 @@ impl MobileVault {
 
     pub fn read_record(&self, id: String) -> Result<RecordDetails, RecordFailure> {
         self.with_records(|vault| {
-            let StoredRecord { mut record, .. } = vault.record(decode_id(&id)?)?;
+            let StoredRecord { record, .. } = vault.record(decode_id(&id)?)?;
             Ok(RecordDetails {
                 id,
                 created_at: record.created_at as i64,
                 modified_at: record.modified_at as i64,
-                fields: RecordInput {
-                    title: std::mem::take(&mut record.title),
-                    login: std::mem::take(&mut record.login),
-                    password: std::mem::take(&mut record.password),
-                    website: std::mem::take(&mut record.website),
-                    notes: std::mem::take(&mut record.notes),
-                    tags: std::mem::take(&mut record.tags),
-                },
+                fields: record.into(),
             })
         })
     }
@@ -169,8 +175,22 @@ impl MobileVault {
         &self,
         operation: impl FnOnce(&mut Vault) -> Result<T, RecordFailure>,
     ) -> Result<T, RecordFailure> {
+        self.with_records_at(None, operation)
+    }
+
+    pub(super) fn with_records_at<T>(
+        &self,
+        expected: Option<u64>,
+        operation: impl FnOnce(&mut Vault) -> Result<T, RecordFailure>,
+    ) -> Result<T, RecordFailure> {
+        // Serialize foreground actions with individual sync transactions only.
+        // Lock still reaches the cancellation token without waiting on SQLite.
+        let _records = self.records.lock().unwrap();
         let (generation, mut vault) = {
             let mut session = self.session.lock().unwrap();
+            if expected.is_some_and(|generation| generation != session.generation) {
+                return Err(RecordFailure::Interrupted);
+            }
             if session.working {
                 return Err(RecordFailure::Busy);
             }

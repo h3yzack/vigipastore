@@ -6,6 +6,10 @@ use crate::{
 };
 use std::path::Path;
 
+#[path = "vault_sync.rs"]
+mod sync;
+pub use sync::{ConflictVersion, SyncStatus};
+
 /// Owns an encrypted SQLite connection and, only while unlocked, derived keys.
 /// No plaintext records or master password are retained by this object.
 pub struct Vault {
@@ -231,6 +235,10 @@ impl Vault {
             tx.execute_batch(storage::LOCAL_CHANGES)
                 .map_err(|error| op.sql_error(error))?;
         }
+        if !snapshot.sync {
+            tx.execute_batch(storage::SYNC_RECEIPTS)
+                .map_err(|error| op.sql_error(error))?;
+        }
         tx.commit(&op)?;
         if verified.needs_checkpoint {
             tracking.save(&verified)?;
@@ -334,10 +342,24 @@ impl Vault {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let _tracking_lock = self
+            .tracking
+            .as_ref()
+            .map(|_| self.storage.lock_tracking())
+            .transpose()?;
         let op = self.storage.operation()?;
         let tx = self.storage.begin(&op, false)?;
         let snapshot = storage::snapshot(&tx, &op)?;
         self.check_snapshot(&snapshot)?;
+        if snapshot.tracking {
+            let tracking = self.tracking.as_ref().ok_or(Error::IntegrityFailed)?;
+            session.verify_inventory(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+            let package = storage::read_bootstrap(&tx, &op)?;
+            let history = tracking.verify(&tx, &op, &snapshot, &package)?;
+            if history.conflicts().next().is_some() {
+                return Err(Error::UnresolvedConflicts);
+            }
+        }
         let mut check = || {
             op.check()?;
             check()
@@ -531,8 +553,14 @@ impl Vault {
         }
         let bootstrap = vigipastore_pairing::decode_bootstrap(&package, &tracking.group)
             .map_err(|_| Error::IntegrityFailed)?;
+        if verified.conflicts().next().is_some() {
+            return Err(Error::UnresolvedConflicts);
+        }
         let mut appended = Vec::new();
-        storage::visit_local_changes(&tx, &op, |entry| {
+        storage::visit_local_changes(&tx, &op, |_, entry| {
+            if entry[0] == tracking::MEMBERSHIP_EXTENSION {
+                return Ok(());
+            }
             appended.try_reserve(1).map_err(|_| Error::ResourceLimit)?;
             let mut bytes = Vec::new();
             bytes

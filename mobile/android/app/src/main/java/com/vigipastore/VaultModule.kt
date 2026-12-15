@@ -29,6 +29,7 @@ class VaultModule(context: ReactApplicationContext) :
     private val checkpointStorage = CheckpointStorage(context)
     private val pairingWorker = Executors.newSingleThreadExecutor()
     private var pairingBusy = false
+    private var syncing = false
     private var deferredScan: Pair<String, Promise>? = null
     private val scanner = PairingScan { qr, promise ->
         synchronized(lifecycle) {
@@ -321,11 +322,69 @@ class VaultModule(context: ReactApplicationContext) :
             is BackupFailure.UnlockFailed -> "UNLOCK_FAILED"
             is BackupFailure.InvalidBackup -> "INVALID_BACKUP"
             is BackupFailure.UnsupportedFormat -> "UNSUPPORTED_FORMAT"
+            is BackupFailure.UnresolvedConflicts -> "UNRESOLVED_CONFLICTS"
             is BackupFailure.LimitExceeded -> "LIMIT_EXCEEDED"
             else -> "UNAVAILABLE"
         }
         promise.reject(code, "Backup operation failed.")
     }
+
+    override fun syncStatus(promise: Promise) = recordRequest(promise) {
+        vault.syncStatus()?.let { state ->
+            JSONObject().put("pending", state.pending.toLong())
+                .put("conflicts", JSONArray(state.conflicts))
+                .put("lastSuccess", state.lastSuccess?.toLong() ?: JSONObject.NULL).toString()
+        } ?: "null"
+    }
+
+    override fun syncNow(promise: Promise) {
+        synchronized(lifecycle) {
+            if (!foreground || pending || pairingBusy || syncing || vault.status() != Outcome.UNLOCKED) {
+                promise.resolve("BUSY")
+                return
+            }
+            syncing = true
+            val admitted = epoch
+            val generation = pairing.generation()
+            // Socket waits stay off the record queue. Rust rechecks the vault
+            // generation for every transaction and pairing.cancel closes the socket.
+            pairingWorker.execute {
+                val result = runCatching {
+                    check(synchronized(lifecycle) { foreground && admitted == epoch })
+                    withPairingState { bytes ->
+                        pairing.syncNow(generation, vault, checkNotNull(bytes), pairingStorage).name
+                    }
+                }.getOrDefault("REVIEW")
+                synchronized(lifecycle) {
+                    syncing = false
+                    if (foreground && admitted == epoch) promise.resolve(result)
+                    else promise.reject("INTERRUPTED", "Vault session ended.")
+                }
+            }
+        }
+    }
+
+    override fun syncConflict(id: String, promise: Promise) = recordRequest(promise) {
+        JSONArray().apply {
+            vault.syncConflict(id).forEach { version ->
+                val fields = version.fields?.let {
+                    JSONObject().put("title", it.title).put("login", it.login)
+                        .put("password", it.password).put("website", it.website)
+                        .put("notes", it.notes).put("tags", JSONArray(it.tags))
+                        .put("modifiedAt", version.modifiedAt?.toLong())
+                }
+                put(JSONObject().put("head", version.head).put("fields", fields ?: JSONObject.NULL))
+            }
+        }.toString()
+    }
+
+    override fun resolveConflict(id: String, heads: String, selected: String, promise: Promise) =
+        recordRequest(promise) {
+            val ids = JSONArray(heads)
+            require(ids.length() in 2..64)
+            if (vault.resolveConflict(id, List(ids.length()) { ids.getString(it) }, selected)) "OK"
+            else "CHANGED"
+        }
 
     override fun listRecords(query: String, promise: Promise) = recordRequest(promise) {
         JSONArray().apply {

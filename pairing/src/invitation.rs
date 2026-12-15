@@ -18,6 +18,8 @@ pub enum PairingError {
     Expired,
     Busy,
     Entropy,
+    MissingDependency,
+    Reconciliation,
     Transport,
 }
 

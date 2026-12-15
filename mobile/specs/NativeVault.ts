@@ -14,6 +14,10 @@ export interface Spec extends TurboModule {
   cancelFirstTransfer(): Promise<boolean>;
   cancelPairing(): void;
   discardPendingPairing(): Promise<boolean>;
+  syncStatus(): Promise<string>;
+  syncNow(): Promise<string>;
+  syncConflict(id: string): Promise<string>;
+  resolveConflict(id: string, heads: string, selected: string): Promise<string>;
   lock(): Promise<string>;
   exportBackup(): Promise<string>;
   chooseBackup(): Promise<string>;

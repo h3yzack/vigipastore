@@ -418,3 +418,195 @@ fn overlapping_writer_cannot_commit_or_advance_history_during_checkpoint_publica
         2
     );
 }
+
+#[test]
+fn concurrent_edits_survive_reopen_and_require_explicit_resolution() {
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    let checkpoint = Checkpoint::default();
+    fixture.enable_mac(checkpoint.clone()).unwrap();
+    let path = fixture.directory.path().join("sync-phone.sqlite");
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &path,
+        &package,
+        fixture.group(),
+        PASSWORD,
+    )
+    .unwrap();
+    let mut phone = stage.publish_first_transfer().unwrap().open().unwrap();
+    let group = fixture.group().clone();
+    let phone_origin = fixture.phone.peer().id;
+    let admin_keys = fixture.admin_keys();
+    phone
+        .enable_local_tracking(&group, fixture.phone, Box::new(Checkpoint::default()))
+        .unwrap();
+    let admin = group.administrator.id;
+    let id = fixture.record;
+    fixture
+        .source
+        .update_record(id, &example("desktop version"))
+        .unwrap();
+    phone.update_record(id, &example("phone version")).unwrap();
+
+    let mac_entry = fixture.source.sync_entry(admin, 2).unwrap();
+    let phone_entry = phone.sync_entry(phone_origin, 1).unwrap();
+    assert_eq!(phone.sync_receive(&[mac_entry]).unwrap(), 1);
+    assert_eq!(
+        fixture
+            .source
+            .sync_receive(std::slice::from_ref(&phone_entry))
+            .unwrap(),
+        1
+    );
+    assert_eq!(fixture.source.sync_receive(&[phone_entry]).unwrap(), 1);
+    assert!(matches!(fixture.source.record(id), Err(Error::NotFound)));
+    assert_eq!(
+        fixture.source.export_backup(
+            fixture.directory.path().join("conflict.vpgbackup"),
+            vigipastore_core::BackupWriteMode::CreateNew,
+        ),
+        Err(Error::UnresolvedConflicts)
+    );
+
+    fixture.source.lock();
+    fixture.source.unlock(PASSWORD).unwrap();
+    fixture
+        .source
+        .enable_local_tracking(&group, admin_keys, Box::new(checkpoint))
+        .unwrap();
+    let conflict = fixture.source.sync_conflict(id).unwrap();
+    assert_eq!(conflict.len(), 2);
+    let heads: Vec<_> = conflict.iter().map(|version| version.change).collect();
+    let selected = conflict
+        .iter()
+        .find(|version| version.change.0 == phone_origin)
+        .unwrap();
+    assert_eq!(selected.record.as_ref().unwrap().title, "phone version");
+    assert_eq!(
+        fixture
+            .source
+            .sync_resolve(id, &heads[..1], selected.change),
+        Err(Error::ConflictChanged)
+    );
+    fixture
+        .source
+        .sync_resolve(id, &heads, selected.change)
+        .unwrap();
+    assert_eq!(
+        fixture.source.record(id).unwrap().record.title,
+        "phone version"
+    );
+    let resolution = fixture.source.sync_entry(admin, 3).unwrap();
+    assert_eq!(phone.sync_receive(&[resolution]).unwrap(), 1);
+    assert_eq!(phone.record(id).unwrap().record.title, "phone version");
+}
+
+#[test]
+fn receive_retries_a_durable_commit_after_checkpoint_publication_failure() {
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    let checkpoint = Checkpoint::default();
+    fixture.enable_mac(checkpoint.clone()).unwrap();
+    let path = fixture.directory.path().join("retry-phone.sqlite");
+    let group = fixture.group().clone();
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &path, &package, &group, PASSWORD,
+    )
+    .unwrap();
+    let mut phone = stage.publish_first_transfer().unwrap().open().unwrap();
+    let peer = fixture.phone.peer().id;
+    phone
+        .enable_local_tracking(&group, fixture.phone, Box::new(Checkpoint::default()))
+        .unwrap();
+    let id = phone.create_record(&example("created offline")).unwrap();
+    let entry = phone.sync_entry(peer, 1).unwrap();
+
+    assert_eq!(fixture.source.sync_cursors().unwrap().len(), 1);
+    checkpoint.0.lock().unwrap().1 = true;
+    assert_eq!(
+        fixture.source.sync_receive(std::slice::from_ref(&entry)),
+        Err(Error::Io)
+    );
+    assert!(matches!(fixture.source.sync_cursors(), Err(Error::Io)));
+    // The record and its signed receipt were one database transaction.
+    assert_eq!(
+        fixture.source.record(id).unwrap().record.title,
+        "created offline"
+    );
+    checkpoint.0.lock().unwrap().1 = false;
+    assert_eq!(fixture.source.sync_receive(&[entry]).unwrap(), 1);
+    let durable = fixture
+        .source
+        .sync_cursors()
+        .unwrap()
+        .into_iter()
+        .find(|cursor| cursor.origin == peer)
+        .unwrap();
+    assert_eq!(durable.counter, 1);
+    assert_eq!(phone.sync_status().unwrap().pending, 1);
+    phone.sync_ack(group.administrator.id, durable).unwrap();
+    phone.sync_ack(group.administrator.id, durable).unwrap();
+    phone.sync_finished(group.administrator.id).unwrap();
+    assert_eq!(phone.sync_status().unwrap().pending, 0);
+    assert!(phone.sync_status().unwrap().last_success.is_some());
+}
+
+#[test]
+fn a_new_phone_can_import_relayed_records_from_earlier_members() {
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    fixture.enable_mac(Checkpoint::default()).unwrap();
+    let path = fixture.directory.path().join("first-phone.sqlite");
+    let group = fixture.group().clone();
+    let second = DeviceKeys::generate().unwrap();
+    let updated = fixture
+        .membership
+        .propose_grant(
+            Grant {
+                peer: second.peer(),
+                name: "second phone".into(),
+                transcript_hash: [11; 32],
+            },
+            fixture.administrator.keys().signing(),
+        )
+        .unwrap();
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &path, &package, &group, PASSWORD,
+    )
+    .unwrap();
+    let mut phone = stage.publish_first_transfer().unwrap().open().unwrap();
+    let first = fixture.phone.peer().id;
+    phone
+        .enable_local_tracking(&group, fixture.phone, Box::new(Checkpoint::default()))
+        .unwrap();
+
+    phone.delete_record(fixture.record).unwrap();
+    let id = phone
+        .create_record(&example("authored on first phone"))
+        .unwrap();
+    let entries = phone.sync_read(first, 1, 2).unwrap();
+    fixture.source.sync_membership(&updated).unwrap();
+    assert_eq!(
+        fixture.source.sync_membership(&fixture.membership),
+        Err(Error::IntegrityFailed)
+    );
+    assert_eq!(fixture.source.sync_receive(&entries).unwrap(), 2);
+    let fresh = fixture.source.first_transfer_package().unwrap();
+    let verified = decode_bootstrap(&fresh, &group).unwrap();
+    assert_eq!(verified.membership.tip(), updated.tip());
+    assert_eq!(verified.history.tip(first).0, 2);
+
+    let path = fixture.directory.path().join("second-phone.sqlite");
+    let (stage, _) =
+        vigipastore_core::PreparedRestore::prepare_first_transfer(&path, &fresh, &group, PASSWORD)
+            .unwrap();
+    let mut other = stage.publish_first_transfer().unwrap().open().unwrap();
+    other
+        .enable_local_tracking(&group, second, Box::new(Checkpoint::default()))
+        .unwrap();
+    assert!(matches!(other.record(fixture.record), Err(Error::NotFound)));
+    assert_eq!(
+        other.record(id).unwrap().record.title,
+        "authored on first phone"
+    );
+}

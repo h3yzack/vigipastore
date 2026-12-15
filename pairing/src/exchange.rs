@@ -196,7 +196,7 @@ pub fn verify_membership(
     Ok(membership)
 }
 
-fn current_hello(membership: &Membership) -> SyncHello {
+pub(crate) fn current_hello(membership: &Membership) -> SyncHello {
     let (index, membership_hash) = membership.tip();
     SyncHello {
         index,
@@ -213,6 +213,7 @@ fn pending_hello(group: &Group) -> SyncHello {
         index: 0,
         membership_hash: [0; 32],
         envelope_hash: [0; 32],
+        cursors: Vec::new(),
     }
 }
 

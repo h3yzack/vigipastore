@@ -14,7 +14,7 @@ const HASH_PREFIX: &[u8] = b"\x82\x71vpg-change-hash-1";
 // One outer array byte and a 64-byte signature with a two-byte CBOR header.
 pub(crate) const SIGNED_OVERHEAD: usize = 67;
 
-type ChangeId = ([u8; 16], u64);
+pub type ChangeId = ([u8; 16], u64);
 type Vector = Vec<ChangeId>;
 type Writer = Encoder<Vec<u8>>;
 
@@ -25,16 +25,58 @@ pub struct ChangeRecord<'a> {
     pub payload: Option<([u8; 24], &'a [u8])>,
 }
 
-struct Head {
-    change: ChangeId,
+/// Canonical metadata only. Call History::replay before trusting the entry.
+#[derive(Debug)]
+pub struct ChangeInfo<'a> {
+    pub id: ChangeId,
+    pub record: ChangeRecord<'a>,
+    pub parents: Vec<ChangeId>,
+    pub hash: [u8; 32],
+}
+
+pub fn inspect_change(entry: &[u8]) -> Result<ChangeInfo<'_>, PairingError> {
+    let change = parse(entry)?.change;
+    Ok(ChangeInfo {
+        id: (change.origin, change.counter),
+        record: change.record,
+        parents: change.parents,
+        hash: change_hash(entry),
+    })
+}
+
+pub(crate) fn change_dependencies(entry: &[u8]) -> Result<(ChangeId, Vec<ChangeId>), PairingError> {
+    let change = parse(entry)?.change;
+    Ok(((change.origin, change.counter), change.parents))
+}
+
+pub(crate) fn read_change_bytes<'a>(reader: &mut Decoder<'a>) -> Result<&'a [u8], PairingError> {
+    Ok(read_entry(reader)?.entry)
+}
+
+fn parse(entry: &[u8]) -> Result<SignedChange<'_>, PairingError> {
+    if entry.len() > MAX_CHANGE_BYTES {
+        return Err(PairingError::Invalid);
+    }
+    let mut reader = Decoder::new(entry);
+    let signed = read_entry(&mut reader)?;
+    if reader.position() != entry.len() {
+        return Err(PairingError::Invalid);
+    }
+    Ok(signed)
+}
+
+struct Node {
+    hash: [u8; 32],
+    record: [u8; 16],
     vector: Vector,
 }
 
-/// Verifies a linear history for each record, with independent chains per origin.
+/// Verifies causal record histories and independent hash chains per origin.
 pub struct History {
     membership: Membership,
-    origins: HashMap<[u8; 16], Vec<[u8; 32]>>,
-    heads: HashMap<[u8; 16], Head>,
+    origins: HashMap<[u8; 16], Vec<Node>>,
+    heads: HashMap<[u8; 16], Vec<ChangeId>>,
+    latest: HashMap<([u8; 16], [u8; 16]), u64>,
     count: usize,
     encoded_bytes: usize,
 }
@@ -45,6 +87,7 @@ impl History {
             membership,
             origins: HashMap::new(),
             heads: HashMap::new(),
+            latest: HashMap::new(),
             count: 0,
             encoded_bytes: 0,
         }
@@ -70,36 +113,70 @@ impl History {
     pub fn tip(&self, origin: [u8; 16]) -> (u64, [u8; 32]) {
         self.origins
             .get(&origin)
-            .and_then(|hashes| hashes.last().map(|hash| (hashes.len() as u64, *hash)))
+            .and_then(|hashes| hashes.last().map(|hash| (hashes.len() as u64, hash.hash)))
             .unwrap_or((0, [0; 32]))
     }
 
     /// Replay a complete canonical entry. An exact duplicate leaves history unchanged.
     pub fn replay<'a>(&mut self, entry: &'a [u8]) -> Result<ChangeRecord<'a>, PairingError> {
-        if entry.len() > MAX_CHANGE_BYTES {
-            return Err(PairingError::Invalid);
-        }
-        let mut reader = Decoder::new(entry);
-        let signed = read_entry(&mut reader)?;
-        if reader.position() != entry.len() {
-            return Err(PairingError::Invalid);
-        }
-        self.accept(signed, false)
+        self.accept(parse(entry)?)
     }
 
-    pub(crate) fn replay_bootstrap<'a>(
-        &mut self,
-        reader: &mut Decoder<'a>,
-    ) -> Result<ChangeRecord<'a>, PairingError> {
-        let signed = read_entry(reader)?;
-        if signed.change.origin != self.membership.group().administrator.id {
+    pub fn extend_membership(&mut self, next: Membership) -> Result<(), PairingError> {
+        if next.group() != self.membership.group()
+            || next.envelope_hash() != self.membership.envelope_hash()
+            || !next.contains_tip(self.membership.tip())
+        {
             return Err(PairingError::Unauthorized);
         }
-        self.accept(signed, true)
+        self.membership = next;
+        Ok(())
+    }
+
+    pub fn heads(&self, id: &[u8; 16]) -> &[ChangeId] {
+        self.heads.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    fn node(&self, (origin, counter): ChangeId) -> Option<&Node> {
+        self.origins
+            .get(&origin)?
+            .get(usize::try_from(counter.checked_sub(1)?).ok()?)
+    }
+
+    pub fn known_hash(&self, origin: [u8; 16], counter: u64) -> Option<[u8; 32]> {
+        if counter == 0 {
+            return Some([0; 32]);
+        }
+        self.node((origin, counter)).map(|node| node.hash)
     }
 
     /// Derive the next origin counter and same-record parent, then sign and append.
     pub fn sign(
+        &mut self,
+        id: [u8; 16],
+        payload: Option<([u8; 24], &[u8])>,
+        keys: &DeviceKeys,
+    ) -> Result<Vec<u8>, PairingError> {
+        if self.heads(&id).len() > 1 {
+            return Err(PairingError::Invalid);
+        }
+        self.append(id, payload, keys)
+    }
+
+    pub fn sign_resolution(
+        &mut self,
+        id: [u8; 16],
+        payload: Option<([u8; 24], &[u8])>,
+        expected: &[ChangeId],
+        keys: &DeviceKeys,
+    ) -> Result<Vec<u8>, PairingError> {
+        if expected.len() < 2 || self.heads(&id) != expected {
+            return Err(PairingError::Invalid);
+        }
+        self.append(id, payload, keys)
+    }
+
+    fn append(
         &mut self,
         id: [u8; 16],
         payload: Option<([u8; 24], &[u8])>,
@@ -118,11 +195,11 @@ impl History {
         }
         let (counter, previous_hash) = self.tip(peer.id);
         let counter = counter.checked_add(1).ok_or(PairingError::Invalid)?;
-        let parent = self.heads.get(&id);
-        if parent.is_none() && payload.is_none() {
+        let parents = self.heads(&id).to_vec();
+        if parents.is_empty() && payload.is_none() {
             return Err(PairingError::Invalid);
         }
-        let vector = derive_vector(parent, peer.id, counter)?;
+        let vector = self.derive_vector(id, &parents, peer.id, counter)?;
         let change = Change {
             group: group.id,
             vault: group.vault,
@@ -131,7 +208,7 @@ impl History {
             previous_hash,
             membership_index,
             record: ChangeRecord { id, payload },
-            parent: parent.map(|head| head.change),
+            parents,
             vector,
         };
         let entry = change.sign(keys.signing(), MAX_HISTORY_BYTES - self.encoded_bytes)?;
@@ -139,11 +216,7 @@ impl History {
         Ok(entry)
     }
 
-    fn accept<'a>(
-        &mut self,
-        signed: SignedChange<'a>,
-        bootstrap: bool,
-    ) -> Result<ChangeRecord<'a>, PairingError> {
+    fn accept<'a>(&mut self, signed: SignedChange<'a>) -> Result<ChangeRecord<'a>, PairingError> {
         let SignedChange {
             change,
             entry,
@@ -156,9 +229,7 @@ impl History {
         }
         let (counter, previous_hash) = self.tip(change.origin);
         if change.counter <= counter {
-            if bootstrap
-                || self.origins[&change.origin][(change.counter - 1) as usize] != change_hash(entry)
-            {
+            if self.known_hash(change.origin, change.counter) != Some(change_hash(entry)) {
                 return Err(PairingError::Invalid);
             }
             return Ok(change.record);
@@ -170,13 +241,6 @@ impl History {
         {
             return Err(PairingError::Invalid);
         }
-        let parent = self.heads.get(&change.record.id);
-        if change.parent != parent.map(|head| head.change)
-            || (parent.is_none() && change.record.payload.is_none())
-            || change.vector != derive_vector(parent, change.origin, change.counter)?
-        {
-            return Err(PairingError::Invalid);
-        }
         let peer = self
             .membership
             .authorized_peer(change.origin, change.membership_index)
@@ -185,37 +249,71 @@ impl History {
             VerifyingKey::from_bytes(&peer.signing_key).map_err(|_| PairingError::Unauthorized)?;
         key.verify_strict(&signing_input(body), &Signature::from_bytes(&signature))
             .map_err(|_| PairingError::Unauthorized)?;
+        if (change.parents.is_empty() && change.record.payload.is_none())
+            || change.vector
+                != self.derive_vector(
+                    change.record.id,
+                    &change.parents,
+                    change.origin,
+                    change.counter,
+                )?
+        {
+            return Err(PairingError::Invalid);
+        }
         let record = change.record;
         self.advance(change, entry.len(), change_hash(entry));
         Ok(record)
     }
 
     fn advance(&mut self, change: Change<'_>, len: usize, hash: [u8; 32]) {
-        self.origins.entry(change.origin).or_default().push(hash);
-        self.heads.insert(
-            change.record.id,
-            Head {
-                change: (change.origin, change.counter),
-                vector: change.vector,
-            },
-        );
+        let id = (change.origin, change.counter);
+        self.origins.entry(change.origin).or_default().push(Node {
+            hash,
+            record: change.record.id,
+            vector: change.vector,
+        });
+        self.latest
+            .insert((change.record.id, change.origin), change.counter);
+        let heads = self.heads.entry(change.record.id).or_default();
+        heads.retain(|head| change.parents.binary_search(head).is_err());
+        heads.push(id);
+        heads.sort_unstable();
         self.count += 1;
         self.encoded_bytes += len;
     }
-}
 
-fn derive_vector(
-    parent: Option<&Head>,
-    origin: [u8; 16],
-    counter: u64,
-) -> Result<Vector, PairingError> {
-    let mut vector = parent.map_or_else(Vector::new, |head| head.vector.clone());
-    match vector.binary_search_by_key(&origin, |&(id, _)| id) {
-        Ok(index) => vector[index].1 = counter,
-        Err(index) if vector.len() < MAX_VECTOR => vector.insert(index, (origin, counter)),
-        Err(_) => return Err(PairingError::Invalid),
+    fn derive_vector(
+        &self,
+        record: [u8; 16],
+        parents: &[ChangeId],
+        origin: [u8; 16],
+        counter: u64,
+    ) -> Result<Vector, PairingError> {
+        let mut merged = std::collections::BTreeMap::new();
+        for &parent in parents {
+            if parent.1 == 0 || (parent.0 == origin && parent.1 >= counter) {
+                return Err(PairingError::Invalid);
+            }
+            let node = self.node(parent).ok_or(PairingError::MissingDependency)?;
+            if node.record != record {
+                return Err(PairingError::Invalid);
+            }
+            for &(peer, value) in &node.vector {
+                let current = merged.entry(peer).or_insert(0);
+                *current = value.max(*current);
+            }
+        }
+        // Every accepted author version descends from its previous version of
+        // this record. Only parent-derived (never supplied) clocks prove that.
+        if merged.get(&origin) != self.latest.get(&(record, origin)) {
+            return Err(PairingError::Invalid);
+        }
+        merged.insert(origin, counter);
+        if merged.len() > MAX_VECTOR {
+            return Err(PairingError::Invalid);
+        }
+        Ok(merged.into_iter().collect())
     }
-    Ok(vector)
 }
 
 struct Change<'a> {
@@ -226,7 +324,7 @@ struct Change<'a> {
     previous_hash: [u8; 32],
     membership_index: u8,
     record: ChangeRecord<'a>,
-    parent: Option<ChangeId>,
+    parents: Vec<ChangeId>,
     vector: Vector,
 }
 
@@ -276,8 +374,8 @@ impl Change<'_> {
             .unwrap()
             .bytes(&self.record.id)
             .unwrap();
-        writer.array(u64::from(self.parent.is_some())).unwrap();
-        if let Some(parent) = self.parent {
+        writer.array(self.parents.len() as u64).unwrap();
+        for &parent in &self.parents {
             write_pair(writer, parent);
         }
         writer.array(self.vector.len() as u64).unwrap();
@@ -317,11 +415,18 @@ fn read_entry<'a>(reader: &mut Decoder<'a>) -> Result<SignedChange<'a>, PairingE
     let previous_hash = read_fixed(reader)?;
     let membership_index = read_uint(reader)?.try_into().map_err(invalid)?;
     let id = read_fixed(reader)?;
-    let parent = match read_array(reader)? {
-        0 => None,
-        1 => Some(read_pair(reader)?),
-        _ => return Err(PairingError::Invalid),
-    };
+    let parent_count = read_array(reader)?;
+    if parent_count > MAX_VECTOR as u64 {
+        return Err(PairingError::Invalid);
+    }
+    let mut parents = Vec::with_capacity(parent_count as usize);
+    for _ in 0..parent_count {
+        let parent = read_pair(reader)?;
+        if parent.1 == 0 || parents.last().is_some_and(|last| *last >= parent) {
+            return Err(PairingError::Invalid);
+        }
+        parents.push(parent);
+    }
     let count = read_array(reader)?;
     if count > MAX_VECTOR as u64 {
         return Err(PairingError::Invalid);
@@ -360,7 +465,7 @@ fn read_entry<'a>(reader: &mut Decoder<'a>) -> Result<SignedChange<'a>, PairingE
             previous_hash,
             membership_index,
             record: ChangeRecord { id, payload },
-            parent,
+            parents,
             vector,
         },
         entry: &reader.input()[start..end],

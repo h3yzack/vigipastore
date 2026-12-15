@@ -197,7 +197,7 @@ impl MobilePairing {
         generation: u64,
         state: &mut PhoneState,
         storage: &dyn ProtectedPairingStorage,
-    ) -> Result<Channel, PairingError> {
+    ) -> Result<(Channel, vigipastore_pairing::Membership), PairingError> {
         let mut channel = Channel::connect(
             state.endpoint,
             TlsMode::Reconnect,
@@ -211,7 +211,7 @@ impl MobilePairing {
             state.tip = Some(current.tip());
             self.persist(generation, storage, state.encode()?)?;
         }
-        Ok(channel)
+        Ok((channel, current))
     }
 
     pub(crate) fn begin(&self, generation: u64) -> bool {

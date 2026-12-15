@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { pairingRequest } from "./api";
 import LocalDateTime from "./LocalDateTime";
+import SyncPanel, { type ConflictVersion, type SyncSummary } from "./SyncPanel";
 
 export type PairingAction =
   | { kind: "status" | "cancel" }
   | { kind: "start"; interface: string }
   | { kind: "approve"; code: string }
-  | { kind: "prepare_transfer" | "reveal_recovery_backup" };
+  | { kind: "prepare_transfer" | "reveal_recovery_backup" | "sync_now" }
+  | { kind: "conflict"; id: string }
+  | { kind: "resolve"; id: string; heads: string[]; selected: string };
 
 export type PairingStatus = {
   devices: { name: string; pairedAt: number | null }[];
@@ -15,6 +18,8 @@ export type PairingStatus = {
   transferReady?: boolean;
   transferPreparing?: boolean;
   error?: string;
+  sync?: SyncSummary;
+  versions?: ConflictVersion[];
   invitation?:
     | { phase: "qr"; qr: string; seconds: number }
     | { phase: "confirm"; code: string; phone: string; seconds: number }
@@ -34,6 +39,8 @@ const errors: Record<string, string> = {
     "Transfers are paused. Open All records for the steps to restore editing.",
   TransferPreparationFailed:
     "Could not prepare the vault. Your device is still paired. Try again while the vault is unlocked.",
+  UnresolvedConflicts:
+    "Resolve vault conflicts before saving a recovery backup for another device.",
   RecoveryBackupUnavailable: "Could not open the recovery backup folder.",
 };
 
@@ -169,6 +176,16 @@ export default function DevicesPanel() {
             </ul>
           ) : (
             <p>Pair a device on the same local network.</p>
+          )}
+          {status.sync && (
+            <SyncPanel
+              status={status.sync}
+              start={() => void action({ kind: "sync_now" })}
+              starting={busy}
+              refresh={async () => {
+                setStatus(await pairingRequest({ kind: "status" }));
+              }}
+            />
           )}
           {status.transferPreparing && (
             <p role="status">

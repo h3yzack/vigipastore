@@ -320,3 +320,77 @@ test('cancelling an import discards a late success response', async () => {
     AppState.currentState = previous;
   }
 });
+
+test('foreground sync reviews masked edits and deletion, then refreshes stale choices', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest.mocked(vault.status).mockResolvedValue('UNLOCKED');
+  const fields = {
+    title: 'Mail',
+    login: 'private-user',
+    password: 'private-password',
+    notes: 'private-note',
+    website: '',
+    tags: [],
+  };
+  Object.assign(vault, {
+    syncStatus: jest
+      .fn()
+      .mockResolvedValue(
+        JSON.stringify({ pending: 2, conflicts: ['doc'], lastSuccess: null }),
+      ),
+    syncNow: jest.fn().mockResolvedValue('OFFLINE'),
+    syncConflict: jest.fn().mockResolvedValue(
+      JSON.stringify([
+        { head: 'a', fields },
+        { head: 'b', fields: null },
+      ]),
+    ),
+    resolveConflict: jest.fn().mockResolvedValue('CHANGED'),
+  });
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    expect(vault.syncNow).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      jest.advanceTimersByTime(30000);
+    });
+    expect(vault.syncNow).toHaveBeenCalledTimes(2);
+    const press = async (name: string) => {
+      const button = renderer!.root.findAllByProps({
+        accessibilityLabel: name,
+      })[0];
+      expect(button).toBeDefined();
+      await act(async () => {
+        button.props.onPress();
+      });
+    };
+    await press('Vault actions');
+    await press('Wi-Fi sync');
+    await press('Sync now');
+    expect(vault.syncNow).toHaveBeenCalledTimes(3);
+    await press('Review conflict 1');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('private-');
+    await press('Reveal version 1');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('private-password');
+    await press('Keep deletion');
+    expect(vault.resolveConflict).not.toHaveBeenCalled();
+    await press('Confirm deletion');
+    expect(vault.resolveConflict).toHaveBeenCalledWith('doc', '["a","b"]', 'b');
+    expect(vault.syncConflict).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('private-');
+    expect(
+      renderer!.root.findAllByProps({ accessibilityLabel: 'Confirm deletion' }),
+    ).toHaveLength(0);
+    await act(async () => renderer?.unmount());
+    jest.advanceTimersByTime(30000);
+    expect(vault.syncNow).toHaveBeenCalledTimes(3);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  }
+});

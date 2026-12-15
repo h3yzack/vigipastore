@@ -6,7 +6,8 @@ use minicbor::{Decoder, Encoder};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
-const MAX_FRAME: usize = 65536 + 128;
+pub(crate) const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BATCH: u8 = 64;
 pub(crate) const MAX_CHUNK: usize = 65536;
 
 pub struct PairHello {
@@ -16,6 +17,13 @@ pub struct PairHello {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub origin: [u8; 16],
+    pub counter: u64,
+    pub hash: [u8; 32],
+}
+
 #[derive(PartialEq, Eq)]
 pub struct SyncHello {
     pub group: [u8; 16],
@@ -23,6 +31,7 @@ pub struct SyncHello {
     pub index: u8,
     pub membership_hash: [u8; 32],
     pub envelope_hash: [u8; 32],
+    pub cursors: Vec<Cursor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +60,17 @@ pub enum Message {
         first_index: u8,
         entries: Vec<Entry>,
     },
+    ChangeRequest {
+        origin: [u8; 16],
+        first: u64,
+        max_count: u8,
+    },
+    ChangeBatch {
+        origin: [u8; 16],
+        first: u64,
+        entries: Vec<Vec<u8>>,
+    },
+    DurableAck(Cursor),
     TransferOffer(TransferOffer),
     TransferChunk {
         id: [u8; 16],
@@ -162,8 +182,11 @@ impl Message {
                     .unwrap()
                     .bytes(&hello.envelope_hash)
                     .unwrap()
-                    .array(0)
+                    .array(hello.cursors.len() as u64)
                     .unwrap();
+                for cursor in &hello.cursors {
+                    write_cursor(&mut writer, cursor);
+                }
             }
             Self::Membership {
                 first_index,
@@ -181,6 +204,47 @@ impl Message {
                 for entry in entries {
                     entry.encode(&mut writer);
                 }
+            }
+            Self::ChangeRequest {
+                origin,
+                first,
+                max_count,
+            } => {
+                writer
+                    .u8(12)
+                    .unwrap()
+                    .array(3)
+                    .unwrap()
+                    .bytes(origin)
+                    .unwrap()
+                    .u64(*first)
+                    .unwrap()
+                    .u8(*max_count)
+                    .unwrap();
+            }
+            Self::ChangeBatch {
+                origin,
+                first,
+                entries,
+            } => {
+                writer
+                    .u8(13)
+                    .unwrap()
+                    .array(3)
+                    .unwrap()
+                    .bytes(origin)
+                    .unwrap()
+                    .u64(*first)
+                    .unwrap()
+                    .array(entries.len() as u64)
+                    .unwrap();
+                for entry in entries {
+                    writer.writer_mut().extend_from_slice(entry);
+                }
+            }
+            Self::DurableAck(cursor) => {
+                writer.u8(14).unwrap();
+                write_cursor(&mut writer, cursor);
             }
             Self::TransferOffer(offer) => {
                 writer
@@ -308,8 +372,8 @@ impl Message {
                     index: reader.u8().map_err(invalid)?,
                     membership_hash: bytes(&mut reader)?,
                     envelope_hash: bytes(&mut reader)?,
+                    cursors: read_cursors(&mut reader)?,
                 };
-                array(&mut reader, 0)?;
                 Self::SyncHello(hello)
             }
             11 => {
@@ -331,6 +395,48 @@ impl Message {
                     entries,
                 }
             }
+            12 => {
+                array(&mut reader, 3)?;
+                let origin = bytes(&mut reader)?;
+                let first = counter(&mut reader)?;
+                let max_count = reader.u8().map_err(invalid)?;
+                if !(1..=MAX_BATCH).contains(&max_count) {
+                    return Err(PairingError::Invalid);
+                }
+                Self::ChangeRequest {
+                    origin,
+                    first,
+                    max_count,
+                }
+            }
+            13 => {
+                array(&mut reader, 3)?;
+                let origin = bytes(&mut reader)?;
+                let first = counter(&mut reader)?;
+                let count = reader
+                    .array()
+                    .map_err(invalid)?
+                    .ok_or(PairingError::Invalid)?;
+                if !(1..=u64::from(MAX_BATCH)).contains(&count)
+                    || first + count - 1 > crate::history::MAX_CHANGES as u64
+                {
+                    return Err(PairingError::Invalid);
+                }
+                let mut entries = Vec::with_capacity(count as usize);
+                for offset in 0..count {
+                    let entry = crate::history::read_change_bytes(&mut reader)?;
+                    if crate::history::change_dependencies(entry)?.0 != (origin, first + offset) {
+                        return Err(PairingError::Invalid);
+                    }
+                    entries.push(entry.to_vec());
+                }
+                Self::ChangeBatch {
+                    origin,
+                    first,
+                    entries,
+                }
+            }
+            14 => Self::DurableAck(read_cursor(&mut reader)?),
             15 => {
                 array(&mut reader, 3)?;
                 let id = bytes(&mut reader)?;
@@ -396,6 +502,60 @@ impl Message {
     }
 }
 
+fn write_cursor(writer: &mut Encoder<Vec<u8>>, cursor: &Cursor) {
+    writer
+        .array(3)
+        .unwrap()
+        .bytes(&cursor.origin)
+        .unwrap()
+        .u64(cursor.counter)
+        .unwrap()
+        .bytes(&cursor.hash)
+        .unwrap();
+}
+
+fn counter(reader: &mut Decoder<'_>) -> Result<u64, PairingError> {
+    let value = reader.u64().map_err(invalid)?;
+    if !(1..=crate::history::MAX_CHANGES as u64).contains(&value) {
+        return Err(PairingError::Invalid);
+    }
+    Ok(value)
+}
+
+fn read_cursor(reader: &mut Decoder<'_>) -> Result<Cursor, PairingError> {
+    array(reader, 3)?;
+    Ok(Cursor {
+        origin: bytes(reader)?,
+        counter: counter(reader)?,
+        hash: bytes(reader)?,
+    })
+}
+
+fn read_cursors(reader: &mut Decoder<'_>) -> Result<Vec<Cursor>, PairingError> {
+    let count = reader
+        .array()
+        .map_err(invalid)?
+        .ok_or(PairingError::Invalid)?;
+    if count > 64 {
+        return Err(PairingError::Invalid);
+    }
+    let mut cursors = Vec::with_capacity(count as usize);
+    let mut total = 0;
+    for _ in 0..count {
+        let cursor = read_cursor(reader)?;
+        total += cursor.counter;
+        if total > crate::history::MAX_CHANGES as u64
+            || cursors
+                .last()
+                .is_some_and(|c: &Cursor| c.origin >= cursor.origin)
+        {
+            return Err(PairingError::Invalid);
+        }
+        cursors.push(cursor);
+    }
+    Ok(cursors)
+}
+
 fn transfer_offset(reader: &mut Decoder<'_>) -> Result<u64, PairingError> {
     let value = reader.u64().map_err(invalid)?;
     if value > crate::MAX_BOOTSTRAP_BYTES as u64 {
@@ -411,6 +571,40 @@ fn transport(_: std::io::Error) -> PairingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_sync_ranges_and_duplicate_cursors() {
+        for (first, max_count) in [(0, 1), (1, 0), (1, 65), (100001, 1)] {
+            let request = Message::ChangeRequest {
+                origin: [9; 16],
+                first,
+                max_count,
+            };
+            assert!(Message::decode(&request.encode()).is_err());
+        }
+        let cursor = Cursor {
+            origin: [1; 16],
+            counter: 1,
+            hash: [2; 32],
+        };
+        let hello = Message::SyncHello(SyncHello {
+            group: [3; 16],
+            vault: [4; 16],
+            index: 1,
+            membership_hash: [5; 32],
+            envelope_hash: [6; 32],
+            cursors: vec![cursor, cursor],
+        });
+        assert!(Message::decode(&hello.encode()).is_err());
+        for entries in [vec![], vec![vec![0x80]], vec![vec![0x80]; 65]] {
+            let batch = Message::ChangeBatch {
+                origin: cursor.origin,
+                first: 1,
+                entries,
+            };
+            assert!(Message::decode(&batch.encode()).is_err());
+        }
+    }
 
     #[test]
     fn rejects_oversized_noncanonical_and_trailing_frames() {

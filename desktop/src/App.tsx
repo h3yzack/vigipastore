@@ -6,7 +6,13 @@ import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
 import Unlock from "./UnlockForm";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { request, onLocked, onVaultPrepared, activity } from "./api";
+import {
+  request,
+  onLocked,
+  onVaultPrepared,
+  onVaultSynced,
+  activity,
+} from "./api";
 import type { Operation, Status, Summary, VaultRecord } from "./types";
 import RecordForm, { emptyRecord } from "./RecordForm";
 const messages: Record<string, string> = {
@@ -24,6 +30,8 @@ const messages: Record<string, string> = {
   ResourceLimit:
     "This operation exceeds the supported resource or time limits.",
   InvalidConfiguration: "Check the length, character classes or timeout.",
+  UnresolvedConflicts:
+    "Resolve vault conflicts in Settings → Devices before exporting a backup.",
   ClipboardUnavailable: "The clipboard is unavailable.",
   NotFound: "The selected record or recovery copy is no longer available.",
   TrackingUnavailable:
@@ -33,7 +41,7 @@ const trackingMessages: Record<NonNullable<Status["trackingIssue"]>, string> = {
   StorageUnavailable:
     "Editing is paused because VigiPastore cannot access its protected checkpoint. Unlock your macOS Keychain, then lock and reopen this vault.",
   RecoveryRequired:
-    "Editing is paused because VigiPastore could not verify the protected device identity or vault history. Export an encrypted backup to preserve the records you can read.",
+    "Editing is paused because VigiPastore could not verify the protected device identity or vault history. Open the vault on a device with its original paired identity to recover editing and backups.",
   UnsupportedPlatform:
     "This device can read the paired vault. To edit it, open it on the Mac that prepared it.",
 };
@@ -47,7 +55,8 @@ export default function App() {
     [deleting, setDeleting] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [notice, setNotice] = useState("");
+    [notice, setNotice] = useState(""),
+    [syncRevision, setSyncRevision] = useState(0);
   const revision = useRef(0),
     selection = useRef(""),
     searchRevision = useRef(0);
@@ -137,6 +146,11 @@ export default function App() {
         }
       }),
     );
+    subscribe(
+      onVaultSynced(() => {
+        if (mounted) setSyncRevision((n) => n + 1);
+      }),
+    );
     void refreshStatus().catch((e) => {
       if (mounted) report(e);
     });
@@ -170,7 +184,7 @@ export default function App() {
       void reload().catch((e) => {
         if (e !== "Cancelled") report(e);
       });
-  }, [status?.locked, page, reload, report]);
+  }, [status?.locked, page, reload, report, syncRevision]);
   const choose = (row: Summary) => {
     selection.current = row.id;
     setSelected(null);

@@ -11,6 +11,7 @@ pub enum BackupFailure {
     AlreadyExists,
     UnlockFailed,
     InvalidBackup,
+    UnresolvedConflicts,
     UnsupportedFormat,
     LimitExceeded,
     Unavailable,
@@ -26,6 +27,7 @@ impl std::error::Error for BackupFailure {}
 impl From<Error> for BackupFailure {
     fn from(error: Error) -> Self {
         match error {
+            Error::UnresolvedConflicts => Self::UnresolvedConflicts,
             Error::Cancelled => Self::Interrupted,
             Error::AlreadyExists => Self::AlreadyExists,
             Error::UnlockFailed => Self::UnlockFailed,
