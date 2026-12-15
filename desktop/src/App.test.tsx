@@ -8,6 +8,7 @@ vi.mock("./api", () => ({
   pairingRequest: vi.fn(),
   onLocked: vi.fn(() => Promise.resolve(() => {})),
   onVaultPrepared: vi.fn(() => Promise.resolve(() => {})),
+  onVaultSynced: vi.fn(() => Promise.resolve(() => {})),
 }));
 const call = vi.mocked(request);
 const status = {

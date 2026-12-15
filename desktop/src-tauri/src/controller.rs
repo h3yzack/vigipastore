@@ -201,7 +201,7 @@ impl From<RecordInput> for Record {
         }
     }
 }
-fn id(s: &str) -> Result<[u8; 16]> {
+pub(crate) fn id(s: &str) -> Result<[u8; 16]> {
     if s.len() != 32 || !s.is_ascii() {
         return Err("InvalidFormat".into());
     }
@@ -211,7 +211,7 @@ fn id(s: &str) -> Result<[u8; 16]> {
     }
     Ok(id)
 }
-fn hex(id: &[u8; 16]) -> String {
+pub(crate) fn hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn error(e: vigipastore_core::Error) -> String {
@@ -337,6 +337,28 @@ impl Controller {
             x if x == TrackingIssue::UnsupportedPlatform as u8 => Some("UnsupportedPlatform"),
             _ => None,
         }
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn with_sync<T>(
+        &self,
+        epoch: u64,
+        op: impl FnOnce(&Vault) -> vigipastore_core::Result<T>,
+    ) -> Result<T> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        let check = || {
+            if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+                return Err("Locked".to_owned());
+            }
+            if self.tracking_issue().is_some() {
+                return Err("TrackingUnavailable".to_owned());
+            }
+            Ok(())
+        };
+        check()?;
+        let result = op(data.vault.as_ref().ok_or("Locked")?).map_err(error)?;
+        check()?;
+        Ok(result)
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]

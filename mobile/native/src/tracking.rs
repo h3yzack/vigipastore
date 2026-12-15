@@ -20,7 +20,7 @@ pub trait ProtectedCheckpoint: Send + Sync {
     fn save(&self, bytes: Vec<u8>) -> bool;
 }
 
-struct Checkpoint(Box<dyn ProtectedCheckpoint>);
+pub(super) struct Checkpoint(pub(super) Box<dyn ProtectedCheckpoint>);
 
 impl TrackingCheckpoint for Checkpoint {
     fn load(&self) -> Result<Option<Vec<u8>>> {

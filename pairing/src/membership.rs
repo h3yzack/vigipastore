@@ -161,6 +161,34 @@ pub struct Membership {
 }
 
 impl Membership {
+    pub fn encode_chain(&self) -> Vec<u8> {
+        let mut writer = Encoder::new(Vec::new());
+        writer.array(self.entries.len() as u64).unwrap();
+        for entry in &self.entries {
+            entry.encode(&mut writer);
+        }
+        writer.into_writer()
+    }
+
+    pub fn decode_chain(group: &Group, input: &[u8]) -> Result<Self, PairingError> {
+        let mut reader = Decoder::new(input);
+        let count = reader
+            .array()
+            .map_err(invalid)?
+            .ok_or(PairingError::Invalid)?;
+        if count > MAX_DEVICES as u64 {
+            return Err(PairingError::Invalid);
+        }
+        let entries = (0..count)
+            .map(|_| Entry::decode(&mut reader))
+            .collect::<Result<Vec<_>, _>>()?;
+        let chain = Self::validate(group.clone(), entries)?;
+        if chain.encode_chain() != input {
+            return Err(PairingError::Invalid);
+        }
+        Ok(chain)
+    }
+
     pub fn create(
         group: Group,
         envelope_hash: [u8; 32],

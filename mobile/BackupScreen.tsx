@@ -18,6 +18,8 @@ const errors: Record<string, string> = {
   UNLOCK_FAILED: 'The backup could not be unlocked. Check its master password.',
   INVALID_BACKUP: 'The backup is damaged or invalid.',
   UNSUPPORTED_FORMAT: 'This backup uses an unsupported format.',
+  UNRESOLVED_CONFLICTS:
+    'Resolve conflicts in Vault actions → Wi-Fi sync before exporting a backup.',
   LIMIT_EXCEEDED: 'The backup exceeds the supported size limit.',
   INTERRUPTED: 'The operation was interrupted. Try again.',
   LOCKED: 'Unlock the vault before exporting a backup.',

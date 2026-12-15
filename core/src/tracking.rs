@@ -1,8 +1,14 @@
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use vigipastore_pairing::{decode_bootstrap_checked, ChangeRecord, DeviceKeys, Group, History};
+use vigipastore_pairing::{
+    decode_bootstrap_checked, inspect_change, ChangeId, ChangeInfo, DeviceKeys, Group, History,
+    Membership,
+};
 
 use crate::{
     storage::{self, Operation, Snapshot},
@@ -16,6 +22,9 @@ pub trait TrackingCheckpoint: Send {
 }
 
 const CHECKPOINT_LENGTH: usize = 121;
+// A complete signed change starts with a CBOR array, so zero unambiguously
+// identifies a membership extension in the local, checkpointed journal.
+pub(crate) const MEMBERSHIP_EXTENSION: u8 = 0;
 
 pub(crate) fn checkpoint_matches_vault(
     checkpoint: &dyn TrackingCheckpoint,
@@ -33,6 +42,7 @@ pub(crate) struct LocalTracking {
     pub(crate) group: Group,
     keys: DeviceKeys,
     checkpoint: Box<dyn TrackingCheckpoint>,
+    sync_cache: RefCell<Option<CachedHistory>>,
 }
 
 impl LocalTracking {
@@ -49,6 +59,7 @@ impl LocalTracking {
             group: group.clone(),
             keys,
             checkpoint,
+            sync_cache: RefCell::new(None),
         }
     }
 
@@ -59,10 +70,11 @@ impl LocalTracking {
         snapshot: &Snapshot,
         package: &[u8],
     ) -> Result<VerifiedHistory> {
+        self.sync_cache.take();
         let (base, _) = snapshot.bootstrap.ok_or(Error::InvalidFormat)?;
         let saved = self.checkpoint.load()?;
         let origin = self.keys.peer();
-        let mut mark = Mark {
+        let mark = Mark {
             vault: self.group.vault,
             group: self.group.id,
             origin: origin.id,
@@ -92,34 +104,71 @@ impl LocalTracking {
         {
             return Err(Error::IntegrityFailed);
         }
-        let mut history = bootstrap.history;
-        let mut projection = bootstrap
-            .rows
-            .iter()
-            .map(|row| (row.id, Some(row_hash(&row.id, &row.nonce, row.ciphertext))))
-            .collect::<BTreeMap<_, _>>();
-        let mut valid_prefix = expected.as_ref().is_none_or(|previous| previous == &mark);
+        let mut verified = VerifiedHistory {
+            history: bootstrap.history,
+            indexed: BTreeMap::new(),
+            records: BTreeSet::new(),
+            needs_checkpoint: false,
+            mark,
+        };
+        for entry in bootstrap.changes {
+            op.check()?;
+            let offset = entry.as_ptr() as usize - package.as_ptr() as usize;
+            let info = inspect_change(entry).map_err(|_| Error::IntegrityFailed)?;
+            verified.index(info, Location::Bootstrap(offset, entry.len()));
+        }
+        let mut valid_prefix = expected
+            .as_ref()
+            .is_none_or(|previous| previous == &verified.mark);
         if snapshot.tracking {
-            storage::visit_local_changes(db, op, |entry| {
-                let before = history.tip(origin.id).0;
-                replay(op, &mut history, &mut projection, entry)?;
-                if history.tip(origin.id).0 != before + 1 {
-                    return Err(Error::IntegrityFailed);
+            storage::visit_local_changes(db, op, |sequence, entry| {
+                if snapshot.sync && entry[0] == MEMBERSHIP_EXTENSION {
+                    let membership = Membership::decode_chain(&self.group, &entry[1..])
+                        .map_err(|_| Error::IntegrityFailed)?;
+                    if membership.tip() == verified.history.membership().tip() {
+                        return Err(Error::IntegrityFailed);
+                    }
+                    verified
+                        .history
+                        .extend_membership(membership)
+                        .map_err(|_| Error::IntegrityFailed)?;
+                } else {
+                    let info = inspect_change(entry).map_err(|_| Error::IntegrityFailed)?;
+                    if !snapshot.sync && info.id.0 != origin.id {
+                        return Err(Error::IntegrityFailed);
+                    }
+                    let previous = verified.history.len();
+                    verified
+                        .history
+                        .replay(entry)
+                        .map_err(|_| Error::IntegrityFailed)?;
+                    if previous + 1 != verified.history.len() {
+                        return Err(Error::IntegrityFailed);
+                    }
+                    verified.index(info, Location::Journal(sequence));
                 }
-                mark.advance(entry);
-                valid_prefix |= expected.as_ref().is_some_and(|previous| previous == &mark);
+                verified.mark.advance(entry);
+                valid_prefix |= expected
+                    .as_ref()
+                    .is_some_and(|previous| previous == &verified.mark);
                 Ok(())
             })?;
         }
-        if !valid_prefix || (expected.is_none() && mark.count != 0) {
+        if !valid_prefix || (expected.is_none() && verified.mark.count != 0) {
             return Err(Error::IntegrityFailed);
         }
-        // The caller has verified the inventory against the database rows in
-        // this transaction. Reconstruct its entries from the signed history.
+        // The inventory has already been authenticated against the rows. Its
+        // projection must also match the sole live heads in the signed history.
         let entries = &snapshot.inventory.manifest()[28..];
-        let mut active = projection
-            .iter()
-            .filter_map(|(id, payload)| payload.as_ref().map(|hash| (id, hash)));
+        let mut active = verified.records.iter().filter_map(|id| {
+            let [head] = verified.history.heads(id) else {
+                return None;
+            };
+            verified.indexed[head]
+                .row_hash
+                .as_ref()
+                .map(|hash| (id, hash))
+        });
         for entry in entries.as_chunks::<48>().0 {
             if !active
                 .next()
@@ -131,11 +180,42 @@ impl LocalTracking {
         if active.next().is_some() {
             return Err(Error::IntegrityFailed);
         }
-        Ok(VerifiedHistory {
-            history,
-            needs_checkpoint: expected.as_ref() != Some(&mark),
-            mark,
-        })
+        verified.needs_checkpoint = expected.as_ref() != Some(&verified.mark);
+        Ok(verified)
+    }
+
+    pub(crate) fn load_for_sync(
+        &self,
+        db: &Connection,
+        op: &Operation,
+        snapshot: &Snapshot,
+        package: &[u8],
+        version: i64,
+    ) -> Result<VerifiedHistory> {
+        if let Some(cached) = self.sync_cache.take() {
+            // data_version is connection-local and changes after another
+            // SQLite connection commits. Writes on our own connection either
+            // replace the cache or invalidate it through verify().
+            if cached.version == version
+                && snapshot
+                    .bootstrap
+                    .is_some_and(|(digest, _)| digest == cached.history.mark.base)
+                && self.checkpoint.load()?.as_deref() == Some(&cached.history.mark.encode())
+            {
+                return Ok(cached.history);
+            }
+        }
+        self.verify(db, op, snapshot, package)
+    }
+
+    pub(crate) fn cache_sync(&self, version: i64, mut history: VerifiedHistory) {
+        history.needs_checkpoint = false;
+        self.sync_cache
+            .replace(Some(CachedHistory { version, history }));
+    }
+
+    pub(crate) fn origin(&self) -> [u8; 16] {
+        self.keys.peer().id
     }
 
     pub(crate) fn has_checkpoint(&self) -> Result<bool> {
@@ -166,18 +246,44 @@ impl LocalTracking {
                 vigipastore_pairing::PairingError::Unauthorized => Error::IntegrityFailed,
                 _ => Error::ResourceLimit,
             })?;
-        verified.mark.advance(&entry);
-        db.execute(
-            "INSERT INTO vault_local_changes(sequence,entry) VALUES(?1,?2)",
-            (verified.mark.count as i64, entry),
-        )
-        .map_err(|error| op.sql_error(error))?;
-        Ok(())
+        verified.append_change(db, op, &entry)
     }
+
+    pub(crate) fn write_resolution(
+        &self,
+        db: &Connection,
+        op: &Operation,
+        verified: &mut VerifiedHistory,
+        record: vigipastore_pairing::ChangeRecord<'_>,
+        expected: &[ChangeId],
+    ) -> Result<()> {
+        let signed = verified
+            .history
+            .sign_resolution(record.id, record.payload, expected, &self.keys)
+            .map_err(|_| Error::ResourceLimit)?;
+        verified.append_change(db, op, &signed)
+    }
+}
+
+struct CachedHistory {
+    version: i64,
+    history: VerifiedHistory,
+}
+
+enum Location {
+    Bootstrap(usize, usize),
+    Journal(u64),
+}
+
+struct IndexedChange {
+    location: Location,
+    row_hash: Option<[u8; 32]>,
 }
 
 pub(crate) struct VerifiedHistory {
     pub(crate) history: History,
+    indexed: BTreeMap<ChangeId, IndexedChange>,
+    records: BTreeSet<[u8; 16]>,
     pub(crate) needs_checkpoint: bool,
     mark: Mark,
 }
@@ -186,6 +292,84 @@ impl VerifiedHistory {
     // Tombstoned IDs remain reserved.
     pub(crate) fn contains(&self, id: &[u8; 16]) -> bool {
         self.history.contains_record(id)
+    }
+
+    pub(crate) fn conflicts(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
+        self.records
+            .iter()
+            .copied()
+            .filter(|id| self.history.heads(id).len() > 1)
+    }
+
+    pub(crate) fn entry(
+        &self,
+        db: &Connection,
+        op: &Operation,
+        package: &[u8],
+        id: ChangeId,
+    ) -> Result<Vec<u8>> {
+        op.check()?;
+        match self.indexed.get(&id).ok_or(Error::NotFound)?.location {
+            Location::Bootstrap(offset, len) => Ok(package[offset..offset + len].to_vec()),
+            Location::Journal(sequence) => db
+                .query_row(
+                    "SELECT entry FROM vault_local_changes WHERE sequence = ?1",
+                    [sequence as i64],
+                    |row| row.get(0),
+                )
+                .map_err(|error| op.sql_error(error)),
+        }
+    }
+
+    pub(crate) fn write_membership(
+        &mut self,
+        db: &Connection,
+        op: &Operation,
+        membership: &Membership,
+    ) -> Result<()> {
+        let mut entry = vec![MEMBERSHIP_EXTENSION];
+        entry.extend(membership.encode_chain());
+        self.history
+            .extend_membership(membership.clone())
+            .map_err(|_| Error::IntegrityFailed)?;
+        self.append(db, op, &entry)
+    }
+
+    pub(crate) fn append_change(
+        &mut self,
+        db: &Connection,
+        op: &Operation,
+        entry: &[u8],
+    ) -> Result<()> {
+        let info = inspect_change(entry).map_err(|_| Error::IntegrityFailed)?;
+        self.append(db, op, entry)?;
+        self.index(info, Location::Journal(self.mark.count));
+        Ok(())
+    }
+
+    fn append(&mut self, db: &Connection, op: &Operation, entry: &[u8]) -> Result<()> {
+        op.check()?;
+        self.mark.advance(entry);
+        db.execute(
+            "INSERT INTO vault_local_changes(sequence,entry) VALUES(?1,?2)",
+            (self.mark.count as i64, entry),
+        )
+        .map_err(|error| op.sql_error(error))?;
+        Ok(())
+    }
+
+    fn index(&mut self, info: ChangeInfo<'_>, location: Location) {
+        let record = info.record;
+        self.records.insert(record.id);
+        self.indexed.insert(
+            info.id,
+            IndexedChange {
+                location,
+                row_hash: record
+                    .payload
+                    .map(|(nonce, ciphertext)| row_hash(&record.id, &nonce, ciphertext)),
+            },
+        );
     }
 }
 
@@ -207,25 +391,6 @@ pub(crate) fn reseal_bootstrap(
     {
         return Err(Error::IntegrityFailed);
     }
-    Ok(())
-}
-
-fn replay(
-    op: &Operation,
-    history: &mut History,
-    projection: &mut BTreeMap<[u8; 16], Option<[u8; 32]>>,
-    entry: &[u8],
-) -> Result<()> {
-    op.check()?;
-    let previous = history.len();
-    let ChangeRecord { id, payload } = history.replay(entry).map_err(|_| Error::IntegrityFailed)?;
-    if history.len() != previous + 1 {
-        return Err(Error::IntegrityFailed);
-    }
-    projection.insert(
-        id,
-        payload.map(|(nonce, ciphertext)| row_hash(&id, &nonce, ciphertext)),
-    );
     Ok(())
 }
 
@@ -282,7 +447,7 @@ impl Mark {
             return Err(Error::IntegrityFailed);
         }
         let count = u64::from_be_bytes(input[81..89].try_into().unwrap());
-        if count > 100_000 {
+        if count > 100_065 {
             return Err(Error::IntegrityFailed);
         }
         Ok(Self {

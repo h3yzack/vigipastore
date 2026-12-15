@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import vault from './specs/NativeVault';
+import { SyncScreen, useLanSync } from './SyncScreen';
 import RecordsScreen from './RecordsScreen';
 import PairingScreen from './PairingScreen';
 import BackupScreen, { backupError } from './BackupScreen';
@@ -32,12 +33,13 @@ function VaultScreen() {
   const [confirmation, setConfirmation] = useState('');
   const [message, setMessage] = useState('');
   const [page, setPage] = useState<
-    'records' | 'backup' | 'restore' | 'pairing'
+    'records' | 'sync' | 'backup' | 'restore' | 'pairing'
   >('records');
   const [exporting, setExporting] = useState(false);
   const [backupNotice, setBackupNotice] = useState('');
   const creating = status === 'MISSING';
   const epoch = useRef(0);
+  const sync = useLanSync(status === 'UNLOCKED');
 
   useEffect(() => {
     let mounted = true;
@@ -102,6 +104,7 @@ function VaultScreen() {
   }
 
   function lock() {
+    setPage('records');
     const generation = ++epoch.current;
     setStatus('LOADING');
     setMessage('');
@@ -185,8 +188,20 @@ function VaultScreen() {
       <SafeAreaView style={styles.safe}>
         {banner}
         {feedback}
-        {page === 'records' ? (
+        {page === 'sync' && sync.status ? (
+          <SyncScreen sync={sync} lock={lock} back={() => setPage('records')} />
+        ) : page === 'records' || page === 'sync' ? (
           <RecordsScreen
+            syncRevision={sync.revision}
+            conflictCount={sync.status?.conflicts.length}
+            openSync={
+              sync.status
+                ? () => {
+                    setPage('sync');
+                    sync.refresh();
+                  }
+                : undefined
+            }
             readOnly={status === 'UNLOCKED_READ_ONLY'}
             refreshWriteAccess={refreshWriteAccess}
             lock={lock}

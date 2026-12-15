@@ -16,7 +16,7 @@ pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
 pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};
 pub use tracking::TrackingCheckpoint;
-pub use vault::{CancellationToken, StoredRecord, Vault};
+pub use vault::{CancellationToken, ConflictVersion, StoredRecord, SyncStatus, Vault};
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors
 /// are included: those can contain input data or distinguish envelope failures.
@@ -36,6 +36,8 @@ pub enum Error {
     NotFound,
     AlreadyExists,
     InvalidConfiguration,
+    UnresolvedConflicts,
+    ConflictChanged,
 }
 
 impl std::fmt::Display for Error {
@@ -55,6 +57,8 @@ impl std::fmt::Display for Error {
             Self::NotFound => "record not found",
             Self::AlreadyExists => "vault already exists",
             Self::InvalidConfiguration => "invalid password generation configuration",
+            Self::UnresolvedConflicts => "resolve vault conflicts before creating a backup",
+            Self::ConflictChanged => "the conflict changed; review its current versions",
         })
     }
 }

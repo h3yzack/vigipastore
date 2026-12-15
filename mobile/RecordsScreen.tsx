@@ -38,7 +38,7 @@ const fields = [
   ['notes', 'Notes'],
 ] as const;
 
-function Action({
+export function Action({
   label,
   onPress,
   primary = false,
@@ -329,10 +329,16 @@ function readableError(error: unknown) {
 export default function RecordsScreen({
   lock,
   openBackup,
+  openSync,
+  syncRevision,
+  conflictCount,
   readOnly = false,
   refreshWriteAccess,
 }: {
   lock: () => void;
+  openSync?: () => void;
+  syncRevision?: number;
+  conflictCount?: number;
   openBackup?: () => void;
   readOnly?: boolean;
   refreshWriteAccess?: () => Promise<void>;
@@ -397,7 +403,7 @@ export default function RecordsScreen({
       current = false;
       clearTimeout(timer);
     };
-  }, [query, revision, onList, busy]);
+  }, [query, revision, syncRevision, onList, busy]);
 
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -567,13 +573,24 @@ export default function RecordsScreen({
           />
           <View style={[styles.menu, { top: headerHeight }]}>
             {vaultMenu ? (
-              <Action
-                label="Backup & restore"
-                onPress={() => {
-                  setMenu(false);
-                  openBackup?.();
-                }}
-              />
+              <>
+                {openSync && (
+                  <Action
+                    label="Wi-Fi sync"
+                    onPress={() => {
+                      setMenu(false);
+                      openSync();
+                    }}
+                  />
+                )}
+                <Action
+                  label="Backup & restore"
+                  onPress={() => {
+                    setMenu(false);
+                    openBackup?.();
+                  }}
+                />
+              </>
             ) : (
               <Action
                 label="Delete record"
@@ -585,6 +602,13 @@ export default function RecordsScreen({
             )}
           </View>
         </View>
+      )}
+      {onList && !!conflictCount && openSync && (
+        <Action
+          label="Review sync conflicts"
+          caption={`Review sync conflicts (${conflictCount})`}
+          onPress={openSync}
+        />
       )}
       {readOnly && (
         <Text accessibilityLiveRegion="polite" style={styles.notice}>
@@ -731,7 +755,7 @@ export default function RecordsScreen({
   );
 }
 
-const styles = StyleSheet.create({
+export const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#faf8f3' },
   header: {
     flexDirection: 'row',
