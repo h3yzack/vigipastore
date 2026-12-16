@@ -610,3 +610,262 @@ fn a_new_phone_can_import_relayed_records_from_earlier_members() {
         "authored on first phone"
     );
 }
+
+#[test]
+fn revoked_prefix_is_staged_until_the_signed_cutoff_is_proved() {
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    let checkpoint = Checkpoint::default();
+    fixture.enable_mac(checkpoint.clone()).unwrap();
+    let group = fixture.group().clone();
+    let peer = fixture.phone.peer().id;
+    let other_keys = vigipastore_pairing::DeviceKeys::generate().unwrap();
+    let next = fixture
+        .membership
+        .propose_grant(
+            Grant {
+                peer: other_keys.peer(),
+                name: "Second phone".into(),
+                transcript_hash: [9; 32],
+            },
+            fixture.administrator.keys().signing(),
+        )
+        .unwrap();
+    fixture.source.sync_membership(&next).unwrap();
+
+    let path = fixture.directory.path().join("removed-phone.sqlite");
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &path, &package, &group, PASSWORD,
+    )
+    .unwrap();
+    let mut removed = stage.publish_first_transfer().unwrap().open().unwrap();
+    removed
+        .enable_local_tracking(&group, fixture.phone, Box::new(Checkpoint::default()))
+        .unwrap();
+    let first_id = removed.create_record(&example("admitted first")).unwrap();
+    let second_id = removed.create_record(&example("admitted second")).unwrap();
+    let first = removed.sync_entry(peer, 1).unwrap();
+    let second = removed.sync_entry(peer, 2).unwrap();
+    fixture
+        .source
+        .sync_receive(&[first.clone(), second.clone()])
+        .unwrap();
+
+    let target = fixture.directory.path().join("remaining-phone.sqlite");
+    let late_package = vigipastore_pairing::bootstrap_with_membership(&package, &next)
+        .unwrap()
+        .unwrap();
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &target,
+        &late_package,
+        &group,
+        PASSWORD,
+    )
+    .unwrap();
+    let mut other = stage.publish_first_transfer().unwrap().open().unwrap();
+    other
+        .enable_local_tracking(&group, other_keys, Box::new(Checkpoint::default()))
+        .unwrap();
+    let revocation = fixture.source.sync_revoke(&next, peer).unwrap();
+    assert_eq!(revocation.revocation(peer).unwrap().cutoff_counter, 2);
+    assert_eq!(
+        fixture.source.sync_current_membership().unwrap().tip(),
+        revocation.tip()
+    );
+    other.sync_membership(&revocation).unwrap();
+    other
+        .sync_stage_revoked(peer, 1, std::slice::from_ref(&first))
+        .unwrap();
+    assert_eq!(other.sync_revoked_offset(peer).unwrap(), 1);
+    assert!(other.sync_receive(std::slice::from_ref(&first)).is_err());
+    assert!(matches!(other.record(first_id), Err(Error::NotFound)));
+    assert!(!other
+        .sync_cursors()
+        .unwrap()
+        .iter()
+        .any(|cursor| cursor.origin == peer));
+
+    other
+        .sync_stage_revoked(peer, 2, std::slice::from_ref(&second))
+        .unwrap();
+    assert_eq!(other.sync_receive(&[first, second]).unwrap(), 2);
+    assert_eq!(
+        other.record(first_id).unwrap().record.title,
+        "admitted first"
+    );
+    assert_eq!(
+        other.record(second_id).unwrap().record.title,
+        "admitted second"
+    );
+    assert!(!other.sync_status().unwrap().recovery_required);
+
+    let replacement = vigipastore_pairing::DeviceKeys::generate().unwrap();
+    let repaired = revocation
+        .propose_grant(
+            Grant {
+                peer: replacement.peer(),
+                name: "Replacement phone".into(),
+                transcript_hash: [12; 32],
+            },
+            fixture.administrator.keys().signing(),
+        )
+        .unwrap();
+    fixture.source.sync_membership(&repaired).unwrap();
+    let current = fixture.source.first_transfer_package().unwrap();
+    let destination = fixture.directory.path().join("replacement.sqlite");
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &destination,
+        &current,
+        &group,
+        PASSWORD,
+    )
+    .unwrap();
+    let mut replacement_vault = stage.publish_first_transfer().unwrap().open().unwrap();
+    replacement_vault
+        .enable_local_tracking(&group, replacement, Box::new(Checkpoint::default()))
+        .unwrap();
+    assert_eq!(
+        replacement_vault.record(second_id).unwrap().record.title,
+        "admitted second"
+    );
+
+    let out_of_cutoff = removed
+        .create_record(&example("kept on removed phone"))
+        .unwrap();
+    let forbidden = removed.sync_entry(peer, 3).unwrap();
+    assert!(matches!(
+        other.sync_receive(&[forbidden]),
+        Err(Error::IntegrityFailed)
+    ));
+    removed.preserve_disconnected_vault();
+    assert!(removed.create_record(&example("new edit")).is_err());
+    assert_eq!(
+        removed.record(out_of_cutoff).unwrap().record.title,
+        "kept on removed phone"
+    );
+}
+
+#[test]
+fn a_remaining_device_preserves_excluded_history_across_reopen() {
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    fixture.enable_mac(Checkpoint::default()).unwrap();
+    let group = fixture.group().clone();
+    let removed_origin = fixture.phone.peer().id;
+    let reader_key = vigipastore_pairing::DeviceKeys::generate().unwrap();
+    let membership = fixture
+        .membership
+        .propose_grant(
+            Grant {
+                peer: reader_key.peer(),
+                name: "Remaining device".into(),
+                transcript_hash: [45; 32],
+            },
+            fixture.administrator.keys().signing(),
+        )
+        .unwrap();
+    fixture.source.sync_membership(&membership).unwrap();
+
+    let old_path = fixture
+        .directory
+        .path()
+        .join("removed-before-cutoff.sqlite");
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &old_path, &package, &group, PASSWORD,
+    )
+    .unwrap();
+    let mut removed = stage.publish_first_transfer().unwrap().open().unwrap();
+    removed
+        .enable_local_tracking(&group, fixture.phone, Box::new(Checkpoint::default()))
+        .unwrap();
+    let stale_id = removed
+        .create_record(&example("retained in history"))
+        .unwrap();
+    let stale = removed.sync_entry(removed_origin, 1).unwrap();
+
+    let package = fixture.source.first_transfer_package().unwrap();
+    let path = fixture
+        .directory
+        .path()
+        .join("remaining-after-cutoff.sqlite");
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &path, &package, &group, PASSWORD,
+    )
+    .unwrap();
+    let mut reader = stage.publish_first_transfer().unwrap().open().unwrap();
+    let checkpoint = Checkpoint::default();
+    // DeviceKeys is intentionally non-Clone. Preserve the test identity using
+    // the same transfer-state serialization used by the Android platform.
+    let grant = membership
+        .grants()
+        .find(|grant| grant.peer == reader_key.peer())
+        .unwrap();
+    let phone = vigipastore_pairing::PhoneState {
+        keys: reader_key,
+        endpoint: "192.168.0.1:44555".parse().unwrap(),
+        group: group.clone(),
+        grant: grant.clone(),
+        verified: true,
+        tip: Some(membership.tip()),
+    }
+    .encode()
+    .unwrap();
+    let keys = || {
+        vigipastore_pairing::PhoneState::decode(&phone)
+            .unwrap()
+            .keys
+    };
+    reader
+        .enable_local_tracking(&group, keys(), Box::new(checkpoint.clone()))
+        .unwrap();
+    assert_eq!(
+        reader.sync_receive(std::slice::from_ref(&stale)).unwrap(),
+        1
+    );
+    let dependent = example("also excluded");
+    reader.update_record(stale_id, &dependent).unwrap();
+    let retained_id = reader.create_record(&example("unrelated edit")).unwrap();
+
+    let revocation = fixture
+        .source
+        .sync_revoke(&membership, removed_origin)
+        .unwrap();
+    assert_eq!(
+        revocation
+            .revocation(removed_origin)
+            .unwrap()
+            .cutoff_counter,
+        0
+    );
+    reader.sync_membership(&revocation).unwrap();
+    assert!(matches!(reader.record(stale_id), Err(Error::NotFound)));
+    assert!(reader.sync_status().unwrap().recovery_required);
+    assert!(matches!(
+        reader.export_backup(
+            fixture.directory.path().join("needs-recovery.vpgbackup"),
+            vigipastore_core::BackupWriteMode::CreateNew,
+        ),
+        Err(Error::UnresolvedConflicts)
+    ));
+    assert_eq!(
+        reader.record(retained_id).unwrap().record.title,
+        "unrelated edit"
+    );
+
+    reader.lock();
+    reader.unlock(PASSWORD).unwrap();
+    reader
+        .enable_local_tracking(&group, keys(), Box::new(checkpoint))
+        .unwrap();
+    assert!(reader.sync_status().unwrap().recovery_required);
+    assert!(matches!(reader.record(stale_id), Err(Error::NotFound)));
+    let db = rusqlite::Connection::open(path).unwrap();
+    let kept: i64 = db
+        .query_row(
+            "SELECT count(*) FROM vault_local_changes WHERE entry=?1",
+            [&stale],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+}

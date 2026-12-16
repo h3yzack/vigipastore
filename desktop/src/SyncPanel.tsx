@@ -7,6 +7,7 @@ export type SyncSummary = {
   pending: number;
   lastSuccess: number | null;
   conflicts: string[];
+  recoveryRequired?: boolean;
   state:
     "ready" | "waiting" | "syncing" | "offline" | "reconciliation" | "error";
 };
@@ -31,11 +32,13 @@ const messages: Record<SyncSummary["state"], string> = {
 
 export default function SyncPanel({
   status,
+  hasPairedDevices,
   start,
   refresh,
   starting,
 }: {
   status: SyncSummary;
+  hasPairedDevices: boolean;
   start: () => void;
   refresh: () => Promise<void>;
   starting: boolean;
@@ -113,15 +116,23 @@ export default function SyncPanel({
     }
   }
 
+  const heading = hasPairedDevices ? "Wi-Fi sync" : "Sync history";
+  const resolutionScope = hasPairedDevices
+    ? "on all paired devices"
+    : "in this vault";
   return (
-    <section className="sync-panel" aria-label="Wi-Fi sync">
-      <h2>{review ? "Review conflict" : "Wi-Fi sync"}</h2>
+    <section className="sync-panel" aria-label={heading}>
+      <h2>{review ? "Review conflict" : heading}</h2>
+      {status.recoveryRequired && (
+        <p role="status">
+          Some edits are excluded from this vault because they depend on changes
+          made by a removed device after its last accepted change.
+        </p>
+      )}
       {message && <p role="status">{message}</p>}
       {review ? (
         <>
-          <p>
-            Review both changes and choose the version to keep on your devices.
-          </p>
+          <p>Review the changes and choose the version to keep.</p>
           {review.versions.map(({ head, record }, index) => (
             <div className="sync-version" key={head}>
               <h3>Version {index + 1}</h3>
@@ -175,8 +186,8 @@ export default function SyncPanel({
             <div>
               <p>
                 {selected.record
-                  ? `Keep “${selected.record.title}” on all paired devices?`
-                  : "Delete this record on all paired devices?"}
+                  ? `Keep “${selected.record.title}” ${resolutionScope}?`
+                  : `Delete this record ${resolutionScope}?`}
               </p>
               <button disabled={busy} onClick={() => void confirm()}>
                 {selected.record ? "Confirm version" : "Confirm deletion"}
@@ -193,36 +204,40 @@ export default function SyncPanel({
               setMessage("");
             }}
           >
-            Back to Wi-Fi sync
+            Back to {heading}
           </button>
         </>
       ) : (
         <>
-          <dl className="sync-summary">
-            <dt>Pending local changes</dt>
-            <dd>{status.pending}</dd>
-            <dt>Conflicts</dt>
-            <dd>{status.conflicts.length}</dd>
-            <dt>Last successful sync</dt>
-            <dd>
-              {status.lastSuccess === null ? (
-                "Never"
-              ) : (
-                <LocalDateTime value={status.lastSuccess} />
-              )}
-            </dd>
-          </dl>
-          <p role="status">{messages[status.state]}</p>
-          <button
-            disabled={
-              starting ||
-              status.state === "syncing" ||
-              status.state === "offline"
-            }
-            onClick={start}
-          >
-            Sync now
-          </button>
+          {hasPairedDevices && (
+            <>
+              <dl className="sync-summary">
+                <dt>Pending local changes</dt>
+                <dd>{status.pending}</dd>
+                <dt>Conflicts</dt>
+                <dd>{status.conflicts.length}</dd>
+                <dt>Last successful sync</dt>
+                <dd>
+                  {status.lastSuccess === null ? (
+                    "Never"
+                  ) : (
+                    <LocalDateTime value={status.lastSuccess} />
+                  )}
+                </dd>
+              </dl>
+              <p role="status">{messages[status.state]}</p>
+              <button
+                disabled={
+                  starting ||
+                  status.state === "syncing" ||
+                  status.state === "offline"
+                }
+                onClick={start}
+              >
+                Sync now
+              </button>
+            </>
+          )}
           {status.conflicts.length > 0 && (
             <ul className="sync-conflicts">
               {status.conflicts.map((id, index) => (

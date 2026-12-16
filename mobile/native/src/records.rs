@@ -194,7 +194,10 @@ impl MobileVault {
             if session.working {
                 return Err(RecordFailure::Busy);
             }
-            let vault = session.vault.take().ok_or(RecordFailure::Locked)?;
+            let mut vault = session.vault.take().ok_or(RecordFailure::Locked)?;
+            if session.is_disconnected() {
+                vault.preserve_disconnected_vault();
+            }
             session.cancellation = Some(vault.cancellation_token());
             session.working = true;
             (session.generation, vault)
@@ -206,7 +209,7 @@ impl MobileVault {
         if session.generation != generation {
             return Err(RecordFailure::Interrupted);
         }
-        session.vault = Some(vault);
+        session.activate(vault);
         result
     }
 }

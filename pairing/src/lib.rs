@@ -21,7 +21,10 @@ pub use enrollment::Enrollment;
 pub use exchange::{enroll_on_mac, enroll_on_phone, serve_membership, verify_membership};
 pub use history::{inspect_change, ChangeId, ChangeInfo, ChangeRecord, History};
 pub use invitation::{Invitation, PairingError, PeerIdentity};
-pub use membership::{envelope_hash, Entry, Grant, Group, Membership, MAX_DEVICES};
+pub use membership::{
+    envelope_hash, Entry, Grant, Group, Membership, Revoke, MAX_DEVICES, MAX_LIFETIME_DEVICES,
+    MAX_MEMBERSHIP_ENTRIES,
+};
 pub use seed::{SeedChain, SeedRow};
 pub use socket::Channel;
 pub use state::{AdministratorState, DeviceKeys, PhoneState};

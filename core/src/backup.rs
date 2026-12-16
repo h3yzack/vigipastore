@@ -370,6 +370,7 @@ fn parse_snapshot(envelope: LockedVault, bytes: &[u8]) -> Result<Snapshot> {
         bootstrap: None,
         tracking: false,
         sync: false,
+        revocation_stage: false,
     })
 }
 

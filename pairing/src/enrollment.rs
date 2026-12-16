@@ -98,6 +98,11 @@ impl Enrollment {
         }
     }
 
+    pub(crate) fn finish_duplicate(&mut self, now: Instant) -> Result<(), PairingError> {
+        let pending = self.pending.take().ok_or(PairingError::Unauthorized)?;
+        self.invitation.consume(pending.phone, now)
+    }
+
     pub fn cancel(&mut self) {
         self.invitation.cancel();
         self.pending = None;

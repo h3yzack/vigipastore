@@ -20,6 +20,8 @@ pub enum Outcome {
     Missing,
     Locked,
     Unlocked,
+    UnlockedDisconnected,
+    UnlockedRemovalPending,
     Busy,
     Interrupted,
     AlreadyExists,
@@ -35,6 +37,9 @@ struct Session {
     generation: u64,
     working: bool,
     vault: Option<Vault>,
+    active_vault_id: Option<[u8; 16]>,
+    signed_disconnected_vault: Option<[u8; 16]>,
+    removal_saved: bool,
     cancellation: Option<CancellationToken>,
 }
 
@@ -43,6 +48,23 @@ pub struct MobileVault {
     path: PathBuf,
     session: Mutex<Session>,
     records: Mutex<()>,
+}
+
+impl Session {
+    fn is_disconnected(&self) -> bool {
+        self.active_vault_id.is_some() && self.active_vault_id == self.signed_disconnected_vault
+    }
+
+    fn activate(&mut self, mut vault: Vault) {
+        self.active_vault_id = vault
+            .authenticated_envelope()
+            .ok()
+            .map(|envelope| envelope.header().vault_id());
+        if self.is_disconnected() {
+            vault.preserve_disconnected_vault();
+        }
+        self.vault = Some(vault);
+    }
 }
 
 #[uniffi::export]
@@ -57,8 +79,18 @@ impl MobileVault {
     }
 
     pub fn status(&self) -> Outcome {
-        if self.session.lock().unwrap().vault.is_some() {
-            return Outcome::Unlocked;
+        {
+            let session = self.session.lock().unwrap();
+            if session.is_disconnected() {
+                return if session.removal_saved {
+                    Outcome::UnlockedDisconnected
+                } else {
+                    Outcome::UnlockedRemovalPending
+                };
+            }
+            if session.vault.is_some() {
+                return Outcome::Unlocked;
+            }
         }
         match std::fs::symlink_metadata(&self.path) {
             Ok(_) => Outcome::Locked,
@@ -68,18 +100,15 @@ impl MobileVault {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.session
-            .lock()
-            .unwrap()
-            .vault
-            .as_ref()
-            .is_some_and(Vault::is_read_only)
+        let session = self.session.lock().unwrap();
+        session.is_disconnected() || session.vault.as_ref().is_some_and(Vault::is_read_only)
     }
 
     pub fn lock(&self) {
         let mut session = self.session.lock().unwrap();
         session.generation = session.generation.wrapping_add(1);
         session.vault = None;
+        session.active_vault_id = None;
         if let Some(token) = &session.cancellation {
             token.cancel();
         }
@@ -109,27 +138,58 @@ impl MobileVault {
             let mut vault = Vault::open(&self.path)?;
             vault.unlock(password.as_bytes())?;
             let state = pairing
-                .and_then(|bytes| PhoneState::decode(&bytes).ok())
-                .filter(|state| {
+                .and_then(|bytes| PhoneState::decode_with_removal(&bytes).ok())
+                .filter(|(state, _)| {
                     vault
                         .authenticated_envelope()
                         .is_ok_and(|envelope| envelope.header().vault_id() == state.group.vault)
                 });
-            if let Some(state) = state {
-                enable_local_edits(&mut vault, state, checkpoint);
-            } else {
-                tracking::guard_missing_identity(&mut vault, checkpoint);
+            match state {
+                Some((state, Some(_))) => self.disconnect(state.group.vault, true),
+                Some((state, None)) if self.seen_removal(state.group.vault).is_some() => {}
+                Some((state, None)) => {
+                    enable_local_edits(&mut vault, state, checkpoint);
+                }
+                None => {
+                    tracking::guard_missing_identity(&mut vault, checkpoint);
+                }
             }
             Ok(vault)
         })
     }
+
+    pub fn confirm_saved_removal(&self, bytes: Vec<u8>) {
+        let bytes = Zeroizing::new(bytes);
+        if let Ok((state, Some(_))) = PhoneState::decode_with_removal(&bytes) {
+            self.disconnect(state.group.vault, true);
+        }
+    }
 }
 
 impl MobileVault {
+    fn disconnect(&self, id: [u8; 16], saved: bool) {
+        // Finish the preceding record operation before freezing the session.
+        let _records = self.records.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        session.removal_saved =
+            saved || (session.removal_saved && session.signed_disconnected_vault == Some(id));
+        session.signed_disconnected_vault = Some(id);
+        if session.is_disconnected() {
+            if let Some(vault) = &mut session.vault {
+                vault.preserve_disconnected_vault();
+            }
+        }
+    }
+
+    fn seen_removal(&self, id: [u8; 16]) -> Option<bool> {
+        let session = self.session.lock().unwrap();
+        (session.signed_disconnected_vault == Some(id)).then_some(session.removal_saved)
+    }
+
     fn activate_import(&self, generation: u64, vault: Vault) {
         let mut session = self.session.lock().unwrap();
         if session.generation == generation && !session.working && session.vault.is_none() {
-            session.vault = Some(vault);
+            session.activate(vault);
         }
     }
 
@@ -141,6 +201,7 @@ impl MobileVault {
             }
             session.working = true;
             session.vault = None;
+            session.active_vault_id = None;
             session.generation
         };
         let result = operation();
@@ -151,8 +212,16 @@ impl MobileVault {
         }
         match result {
             Ok(vault) => {
-                session.vault = Some(vault);
-                Outcome::Unlocked
+                session.activate(vault);
+                if session.is_disconnected() {
+                    if session.removal_saved {
+                        Outcome::UnlockedDisconnected
+                    } else {
+                        Outcome::UnlockedRemovalPending
+                    }
+                } else {
+                    Outcome::Unlocked
+                }
             }
             Err(Error::AlreadyExists) => Outcome::AlreadyExists,
             Err(Error::UnlockFailed) => Outcome::UnlockFailed,

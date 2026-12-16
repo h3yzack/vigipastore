@@ -1,8 +1,11 @@
+#[path = "vault_sync/stage.rs"]
+mod stage;
+
 use super::{storage, tracking, Error, Result, Snapshot, Vault, VerifiedHistory};
 use crate::{EncryptedRecord, Record};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
-use vigipastore_pairing::{inspect_change, ChangeId, Cursor, Membership, PairingError};
+use vigipastore_pairing::{inspect_change, ChangeId, Cursor, Membership, PairingError, Revoke};
 
 pub struct ConflictVersion {
     pub change: ChangeId,
@@ -13,22 +16,67 @@ pub struct SyncStatus {
     pub pending: u64,
     pub conflicts: Vec<[u8; 16]>,
     pub last_success: Option<u64>,
+    pub recovery_required: bool,
 }
 
 impl Vault {
+    /// Read the authenticated, protected membership tip for listener startup.
+    pub fn sync_current_membership(&self) -> Result<Membership> {
+        self.with_sync(false, |_, _, _, _, history| {
+            Ok((history.history.membership().clone(), false))
+        })
+    }
+
+    /// Capture the last durable receipt and commit the signed removal under
+    /// the same lock used to accept incoming changes.
+    pub fn sync_revoke(&self, membership: &Membership, target: [u8; 16]) -> Result<Membership> {
+        let tracking = self.tracking.as_ref().ok_or(Error::UnsupportedFormat)?;
+        self.with_sync(true, |db, op, snapshot, package, log| {
+            check_membership_extension(log.history.membership(), membership)?;
+            let (cutoff_counter, cutoff_hash) = log.history.tip(target);
+            let next = tracking.propose_revoke(
+                membership,
+                Revoke {
+                    device: target,
+                    cutoff_counter,
+                    cutoff_hash,
+                },
+            )?;
+            self.apply_membership(db, op, snapshot, package, log, &next)?;
+            Ok((next, true))
+        })
+    }
+
     /// Journal the authenticated membership extension before exposing it for sync.
     pub fn sync_membership(&self, membership: &Membership) -> Result<()> {
-        self.with_sync(true, |db, op, _, _, history| {
+        self.with_sync(true, |db, op, snapshot, package, history| {
             let current = history.history.membership();
-            if current.group() != membership.group() || !membership.contains_tip(current.tip()) {
-                return Err(Error::IntegrityFailed);
-            }
+            check_membership_extension(current, membership)?;
             if current.tip() != membership.tip() {
-                history.write_membership(db, op, membership)?;
+                self.apply_membership(db, op, snapshot, package, history, membership)?;
                 return Ok(((), true));
             }
             Ok(((), false))
         })
+    }
+
+    fn apply_membership(
+        &self,
+        db: &Connection,
+        op: &storage::Operation,
+        snapshot: &mut Snapshot,
+        package: &[u8],
+        log: &mut VerifiedHistory,
+        membership: &Membership,
+    ) -> Result<()> {
+        let changed =
+            log.history.membership().revocations().count() != membership.revocations().count();
+        log.write_membership(db, op, membership)?;
+        if changed {
+            refresh_projection(db, op, snapshot, package, log, log.record_ids())?;
+            self.seal_projection(db, op, snapshot)?;
+        }
+        Ok(())
     }
 
     pub fn sync_cursors(&self) -> Result<Vec<Cursor>> {
@@ -36,7 +84,7 @@ impl Vault {
             let history = &log.history;
             let mut cursors = Vec::new();
             for origin in peers(history.membership()) {
-                let (counter, hash) = history.tip(origin);
+                let (counter, hash) = history.admitted_tip(origin);
                 if counter != 0 {
                     cursors.push(Cursor {
                         origin,
@@ -52,6 +100,9 @@ impl Vault {
 
     pub fn sync_hash(&self, origin: [u8; 16], counter: u64) -> Result<[u8; 32]> {
         self.with_sync(false, |_, _, _, _, log| {
+            if counter > log.history.admitted_tip(origin).0 {
+                return Err(Error::NotFound);
+            }
             Ok((
                 log.history
                     .known_hash(origin, counter)
@@ -63,6 +114,9 @@ impl Vault {
 
     pub fn sync_entry(&self, origin: [u8; 16], counter: u64) -> Result<Vec<u8>> {
         self.with_sync(false, |db, op, _, package, log| {
+            if counter > log.history.admitted_tip(origin).0 {
+                return Err(Error::NotFound);
+            }
             Ok((log.entry(db, op, package, (origin, counter))?, false))
         })
     }
@@ -76,7 +130,7 @@ impl Vault {
                 first
                     .checked_add(u64::from(count) - 1)
                     .ok_or(Error::InvalidFormat)?,
-                log.history.tip(origin).0,
+                log.history.admitted_tip(origin).0,
             );
             let mut entries = Vec::new();
             let mut size = 0;
@@ -95,22 +149,40 @@ impl Vault {
     /// Commit the eligible contiguous prefix. A missing dependency leaves the
     /// remaining entries unacknowledged so the session can fetch their parents.
     pub fn sync_receive(&self, entries: &[Vec<u8>]) -> Result<usize> {
-        if entries.len() > 64
-            || entries.iter().any(|entry| entry.len() > 2 * 1024 * 1024)
-            || entries.iter().map(Vec::len).sum::<usize>() > 2 * 1024 * 1024
-        {
-            return Err(Error::ResourceLimit);
-        }
+        check_batch(entries)?;
         let session = self.session.as_ref().ok_or(Error::Locked)?;
         self.with_sync(true, |db, op, snapshot, package, log| {
             let mut touched = BTreeSet::new();
             let mut accepted = 0;
+            let mut proven = BTreeSet::new();
+            let mut reproject = false;
             for entry in entries {
                 op.check()?;
+                let info = inspect_change(entry).map_err(|_| Error::IntegrityFailed)?;
+                let mut finishes_cutoff = false;
+                if let Some(cutoff) = log.history.membership().revocation(info.id.0) {
+                    if info.id.1 > cutoff.cutoff_counter {
+                        return Err(Error::IntegrityFailed);
+                    }
+                    if log.history.admitted_tip(info.id.0).0 != cutoff.cutoff_counter {
+                        proven.insert(info.id.0);
+                        if !log.verified_stages.contains(&info.id.0) {
+                            stage::check_cutoff_proof(db, op, &log.history, cutoff)?;
+                            log.verified_stages.insert(info.id.0);
+                        }
+                        if stage::read_staged(db, op, info.id.0, info.id.1)?.as_deref()
+                            != Some(entry)
+                        {
+                            return Err(Error::IntegrityFailed);
+                        }
+                        finishes_cutoff = info.id.1 == cutoff.cutoff_counter;
+                    }
+                }
                 let before = log.history.len();
                 match log.history.replay(entry) {
                     Ok(record) => {
                         if log.history.len() != before {
+                            reproject |= finishes_cutoff;
                             if let Some((nonce, ciphertext)) = record.payload {
                                 session.open_row((&record.id, &nonce, ciphertext))?;
                             }
@@ -123,9 +195,16 @@ impl Vault {
                     Err(_) => return Err(Error::IntegrityFailed),
                 }
             }
-            for id in &touched {
-                rewrite_projection(db, op, snapshot, package, log, *id)?;
+            if reproject {
+                touched.extend(log.record_ids());
+                for origin in proven {
+                    if log.history.admitted_tip(origin).0 != 0 {
+                        stage::clear_staged(db, op, origin)?;
+                        log.verified_stages.remove(&origin);
+                    }
+                }
             }
+            refresh_projection(db, op, snapshot, package, log, touched.iter().copied())?;
             if !touched.is_empty() {
                 self.seal_projection(db, op, snapshot)?;
             }
@@ -190,7 +269,10 @@ impl Vault {
             let (tip, _) = log.history.tip(origin);
             let mut acknowledged = 0;
             let mut last_success = 0;
-            for peer in peers(log.history.membership()).filter(|peer| *peer != origin) {
+            let membership = log.history.membership();
+            for peer in peers(membership)
+                .filter(|peer| *peer != origin && membership.revocation(*peer).is_none())
+            {
                 if let Some(receipt) = self.read_receipt(db, op, origin, peer, log)? {
                     acknowledged = acknowledged.max(receipt.counter);
                     last_success = last_success.max(receipt.last_success);
@@ -201,6 +283,7 @@ impl Vault {
                     pending: tip - acknowledged,
                     conflicts: log.conflicts().collect(),
                     last_success: (last_success != 0).then_some(last_success),
+                    recovery_required: log.history.has_quarantine(),
                 },
                 false,
             ))
@@ -234,7 +317,9 @@ impl Vault {
     ) -> Result<()> {
         let origin = self.tracking.as_ref().ok_or(Error::Locked)?.origin();
         self.with_sync(true, |db, op, _, _, log| {
-            if peer == origin || !peers(log.history.membership()).any(|candidate| candidate == peer)
+            if peer == origin
+                || log.history.membership().revocation(peer).is_some()
+                || !peers(log.history.membership()).any(|candidate| candidate == peer)
             {
                 return Err(Error::IntegrityFailed);
             }
@@ -391,9 +476,42 @@ struct Receipt {
     last_success: u64,
 }
 
+fn check_batch(entries: &[Vec<u8>]) -> Result<()> {
+    if entries.is_empty()
+        || entries.len() > 64
+        || entries.iter().any(|entry| entry.len() > 2 * 1024 * 1024)
+        || entries.iter().map(Vec::len).sum::<usize>() > 2 * 1024 * 1024
+    {
+        return Err(Error::ResourceLimit);
+    }
+    Ok(())
+}
+
+fn check_membership_extension(current: &Membership, membership: &Membership) -> Result<()> {
+    if current.group() != membership.group() || !membership.contains_tip(current.tip()) {
+        return Err(Error::IntegrityFailed);
+    }
+    Ok(())
+}
+
 fn peers(membership: &Membership) -> impl Iterator<Item = [u8; 16]> + '_ {
     std::iter::once(membership.group().administrator.id)
         .chain(membership.grants().map(|grant| grant.peer.id))
+}
+
+fn refresh_projection(
+    db: &Connection,
+    op: &storage::Operation,
+    snapshot: &mut Snapshot,
+    package: &[u8],
+    log: &VerifiedHistory,
+    ids: impl Iterator<Item = [u8; 16]>,
+) -> Result<()> {
+    let (live, removed): (Vec<_>, Vec<_>) = ids.partition(|id| log.live_record(id));
+    for id in removed.into_iter().chain(live) {
+        rewrite_projection(db, op, snapshot, package, log, id)?;
+    }
+    Ok(())
 }
 
 fn rewrite_projection(
@@ -409,6 +527,12 @@ fn rewrite_projection(
         let bytes = log.entry(db, op, package, *head)?;
         let info = inspect_change(&bytes).map_err(|_| Error::IntegrityFailed)?;
         if let Some((nonce, ciphertext)) = info.record.payload {
+            if position.is_ok_and(|index| {
+                let row = &snapshot.rows[index];
+                row.nonce == nonce && row.ciphertext == ciphertext
+            }) {
+                return Ok(());
+            }
             let row = EncryptedRecord::parse(&id, &nonce, ciphertext)?;
             db.execute(
                 "INSERT INTO vault_records VALUES (?1,?2,?3)

@@ -335,11 +335,14 @@ test('foreground sync reviews masked edits and deletion, then refreshes stale ch
     tags: [],
   };
   Object.assign(vault, {
-    syncStatus: jest
-      .fn()
-      .mockResolvedValue(
-        JSON.stringify({ pending: 2, conflicts: ['doc'], lastSuccess: null }),
-      ),
+    syncStatus: jest.fn().mockResolvedValue(
+      JSON.stringify({
+        pending: 2,
+        conflicts: ['doc'],
+        lastSuccess: null,
+        recoveryRequired: true,
+      }),
+    ),
     syncNow: jest.fn().mockResolvedValue('OFFLINE'),
     syncConflict: jest.fn().mockResolvedValue(
       JSON.stringify([
@@ -370,6 +373,11 @@ test('foreground sync reviews masked edits and deletion, then refreshes stale ch
     };
     await press('Vault actions');
     await press('Wi-Fi sync');
+    expect(
+      renderer!.root.findAllByProps({
+        children: 'Some changes need recovery. They are saved on this device.',
+      }).length,
+    ).toBeGreaterThan(0);
     await press('Sync now');
     expect(vault.syncNow).toHaveBeenCalledTimes(3);
     await press('Review conflict 1');
@@ -390,6 +398,152 @@ test('foreground sync reviews masked edits and deletion, then refreshes stale ch
     expect(vault.syncNow).toHaveBeenCalledTimes(3);
   } finally {
     await act(async () => renderer?.unmount());
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  }
+});
+
+test('authenticated removal leaves a read-only copy and a persistent sync status', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest.mocked(vault.status).mockResolvedValue('UNLOCKED');
+  const syncNow = jest
+    .fn()
+    .mockResolvedValueOnce('OFFLINE')
+    .mockImplementation(async () => {
+      jest.mocked(vault.status).mockResolvedValue('UNLOCKED_DISCONNECTED');
+      return 'REMOVED';
+    });
+  const removalNotice = jest.fn().mockResolvedValue(true);
+  const acknowledgeRemovalNotice = jest.fn().mockImplementation(async () => {
+    removalNotice.mockResolvedValue(false);
+    return true;
+  });
+  Object.assign(vault, {
+    syncStatus: jest
+      .fn()
+      .mockResolvedValue(
+        JSON.stringify({ pending: 1, conflicts: [], lastSuccess: null }),
+      ),
+    syncNow,
+    removalNotice,
+    acknowledgeRemovalNotice,
+  });
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  const byLabel = (accessibilityLabel: string) =>
+    renderer!.root.findAllByProps({ accessibilityLabel });
+  const press = async (name: string) => {
+    expect(byLabel(name)[0]).toBeDefined();
+    await act(async () => byLabel(name)[0].props.onPress());
+  };
+  const hasText = (value: string) =>
+    renderer!.root.findAllByProps({ children: value }).length > 0;
+
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    expect(syncNow).toHaveBeenCalledTimes(1);
+    expect(hasText('Sync disconnected')).toBe(false);
+    expect(byLabel('New record').length).toBeGreaterThan(0);
+
+    await act(async () => jest.advanceTimersByTime(30_000));
+    expect(hasText('This phone was removed from Wi-Fi sync.')).toBe(true);
+    expect(byLabel('New record')).toHaveLength(0);
+    await press('Dismiss removal notice');
+    expect(acknowledgeRemovalNotice).toHaveBeenCalledTimes(1);
+    expect(hasText('This phone was removed from Wi-Fi sync.')).toBe(false);
+    await press('Vault actions');
+    await press('Wi-Fi sync');
+    expect(hasText('Sync disconnected')).toBe(true);
+    expect(byLabel('Sync now')).toHaveLength(0);
+    await act(async () => jest.advanceTimersByTime(60_000));
+    expect(syncNow).toHaveBeenCalledTimes(2);
+
+    await act(async () => renderer?.unmount());
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    expect(hasText('This phone was removed from Wi-Fi sync.')).toBe(false);
+    expect(byLabel('New record')).toHaveLength(0);
+    await press('Vault actions');
+    await press('Wi-Fi sync');
+    expect(hasText('Sync disconnected')).toBe(true);
+    expect(syncNow).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.mocked(vault.status).mockResolvedValue('MISSING');
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  }
+});
+
+test('duplicate enrollment tells Android the saved pairing was kept', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest
+    .mocked(vault.scanPairingInvitation)
+    .mockResolvedValueOnce('ALREADY_PAIRED');
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(
+        <PairingScreen back={jest.fn()} installed={jest.fn()} />,
+      );
+    });
+    const scan = renderer!.root.findAll(
+      node =>
+        node.props.accessibilityRole === 'button' &&
+        node.findAllByProps({ children: 'Scan pairing QR' }).length > 0,
+    )[0];
+    await act(async () => scan.props.onPress());
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Already paired');
+  } finally {
+    await act(async () => renderer?.unmount());
+    AppState.currentState = previous;
+  }
+});
+
+test('the removal notice waits for local storage to save verified evidence', async () => {
+  const previous = AppState.currentState;
+  AppState.currentState = 'active';
+  jest.useFakeTimers();
+  jest.mocked(vault.status).mockResolvedValue('UNLOCKED');
+  const syncNow = jest.fn().mockResolvedValue('REMOVAL_STORAGE_UNAVAILABLE');
+  const retryRemovalEvidence = jest
+    .fn()
+    .mockResolvedValue('UNLOCKED_DISCONNECTED');
+  const removalNotice = jest.fn().mockResolvedValue(true);
+  Object.assign(vault, {
+    syncStatus: jest
+      .fn()
+      .mockResolvedValue(
+        JSON.stringify({ pending: 1, conflicts: [], lastSuccess: null }),
+      ),
+    syncNow,
+    retryRemovalEvidence,
+    removalNotice,
+  });
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  const byLabel = (accessibilityLabel: string) =>
+    renderer!.root.findAllByProps({ accessibilityLabel });
+
+  try {
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    expect(byLabel('New record')).toHaveLength(0);
+    expect(removalNotice).not.toHaveBeenCalled();
+    expect(retryRemovalEvidence).not.toHaveBeenCalled();
+    await act(async () => jest.advanceTimersByTime(30_000));
+    expect(retryRemovalEvidence).toHaveBeenCalledTimes(1);
+    expect(removalNotice).toHaveBeenCalledTimes(1);
+    expect(byLabel('Dismiss removal notice').length).toBeGreaterThan(0);
+    expect(syncNow).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    jest.mocked(vault.status).mockResolvedValue('MISSING');
     jest.useRealTimers();
     AppState.currentState = previous;
   }

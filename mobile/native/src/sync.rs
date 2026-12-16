@@ -1,5 +1,5 @@
 use super::{
-    pairing::{MobilePairing, PairingStage, ProtectedPairingStorage},
+    pairing::{removal_stage, MobilePairing, PairingStage, ProtectedPairingStorage},
     records::{decode_id, encode_id},
     MobileVault, RecordFailure, RecordInput,
 };
@@ -13,6 +13,7 @@ pub struct MobileSyncStatus {
     pub pending: u64,
     pub conflicts: Vec<String>,
     pub last_success: Option<u64>,
+    pub recovery_required: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -47,6 +48,7 @@ impl MobileVault {
                 pending: status.pending,
                 conflicts: status.conflicts.into_iter().map(encode_id).collect(),
                 last_success: status.last_success,
+                recovery_required: status.recovery_required,
             })),
             Err(Error::UnsupportedFormat) => Ok(None),
             Err(error) => Err(error.into()),
@@ -136,11 +138,24 @@ impl SyncBackend for Backend<'_> {
     fn acknowledge(&mut self, cursor: Cursor) -> Result<(), PairingError> {
         self.transact(|vault| vault.sync_ack(self.peer, cursor))
     }
+    fn revoked_offset(&mut self, origin: [u8; 16]) -> Result<u64, PairingError> {
+        self.transact(|vault| vault.sync_revoked_offset(origin))
+    }
+    fn stage_revoked(
+        &mut self,
+        origin: [u8; 16],
+        first: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<(), PairingError> {
+        self.transact(|vault| vault.sync_stage_revoked(origin, first, entries))
+    }
 }
 
 #[derive(uniffi::Enum)]
 pub enum SyncOutcome {
     Ok,
+    Removed,
+    RemovalStorageUnavailable,
     Offline,
     Busy,
     Review,
@@ -161,7 +176,19 @@ impl MobilePairing {
             return SyncOutcome::Busy;
         }
         let result = (|| {
-            let mut state = PhoneState::decode(&bytes)?;
+            let (mut state, evidence) = PhoneState::decode_with_removal(&bytes)?;
+            let vault_id = state.group.vault;
+            if evidence.is_some() {
+                vault.disconnect(vault_id, true);
+                return Err(PairingError::Removed);
+            }
+            if let Some(saved) = vault.seen_removal(vault_id) {
+                return Err(if saved {
+                    PairingError::Removed
+                } else {
+                    PairingError::RemovalStorageUnavailable
+                });
+            }
             if !state.verified || state.tip.is_none() {
                 return Err(PairingError::Unauthorized);
             }
@@ -173,7 +200,9 @@ impl MobilePairing {
             };
             backend.transact(|vault| vault.sync_status().map(|_| ()))?;
             let (mut channel, membership) =
-                self.authorized_channel(generation, &mut state, &*storage)?;
+                self.authorized_channel(generation, &mut state, &*storage, |saved| {
+                    vault.disconnect(vault_id, saved);
+                })?;
             backend.transact(|vault| vault.sync_membership(&membership))?;
             sync_on_phone(&mut channel, &membership, &mut backend)?;
             backend.transact(|vault| vault.sync_finished(peer))
@@ -182,11 +211,13 @@ impl MobilePairing {
             generation,
             result.is_ok(),
             PairingStage::Connected,
-            PairingStage::Failed,
+            removal_stage(&result).unwrap_or(PairingStage::Failed),
         ) {
             return SyncOutcome::Ok;
         }
         match result {
+            Err(PairingError::Removed) => SyncOutcome::Removed,
+            Err(PairingError::RemovalStorageUnavailable) => SyncOutcome::RemovalStorageUnavailable,
             Err(PairingError::Transport | PairingError::Expired) => SyncOutcome::Offline,
             Err(PairingError::Busy) => SyncOutcome::Busy,
             _ => SyncOutcome::Review,

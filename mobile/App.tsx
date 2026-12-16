@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppState,
   Pressable,
@@ -11,7 +11,7 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import vault from './specs/NativeVault';
 import { SyncScreen, useLanSync } from './SyncScreen';
-import RecordsScreen from './RecordsScreen';
+import RecordsScreen, { Action } from './RecordsScreen';
 import PairingScreen from './PairingScreen';
 import BackupScreen, { backupError } from './BackupScreen';
 import { VaultShield } from './RecordIcon';
@@ -37,9 +37,61 @@ function VaultScreen() {
   >('records');
   const [exporting, setExporting] = useState(false);
   const [backupNotice, setBackupNotice] = useState('');
+  const [removalNotice, setRemovalNotice] = useState(false);
   const creating = status === 'MISSING';
+  const disconnected = status === 'UNLOCKED_DISCONNECTED';
+  const removalPending = status === 'UNLOCKED_REMOVAL_PENDING';
+  const syncStopped = disconnected || removalPending;
   const epoch = useRef(0);
-  const sync = useLanSync(status === 'UNLOCKED');
+  const onRemoved = useCallback((saved: boolean) => {
+    setStatus(saved ? 'UNLOCKED_DISCONNECTED' : 'UNLOCKED_REMOVAL_PENDING');
+  }, []);
+  const sync = useLanSync(status === 'UNLOCKED', onRemoved);
+
+  const retryRemoval = useCallback(async () => {
+    const generation = epoch.current;
+    try {
+      const result = await vault.retryRemovalEvidence();
+      if (
+        result === 'UNLOCKED_DISCONNECTED' &&
+        generation === epoch.current &&
+        AppState.currentState === 'active'
+      ) {
+        setStatus(result);
+      }
+    } catch {
+      // Keep the vault read-only and retry local storage again later.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!removalPending) return;
+    const timer = setInterval(retryRemoval, 30_000);
+    return () => clearInterval(timer);
+  }, [removalPending, retryRemoval]);
+
+  useEffect(() => {
+    if (!disconnected) {
+      setRemovalNotice(false);
+      return;
+    }
+    const generation = epoch.current;
+    vault.removalNotice().then(
+      show => {
+        if (generation === epoch.current && AppState.currentState === 'active')
+          setRemovalNotice(show);
+      },
+      () => {},
+    );
+  }, [disconnected]);
+
+  async function dismissRemovalNotice() {
+    try {
+      if (await vault.acknowledgeRemovalNotice()) setRemovalNotice(false);
+    } catch {
+      // Leave the notice visible so the user can retry acknowledging it.
+    }
+  }
 
   useEffect(() => {
     let mounted = true;
@@ -122,7 +174,9 @@ function VaultScreen() {
     const generation = epoch.current;
     const result = await vault.status();
     if (
-      result === 'UNLOCKED_READ_ONLY' &&
+      (result === 'UNLOCKED_READ_ONLY' ||
+        result === 'UNLOCKED_DISCONNECTED' ||
+        result === 'UNLOCKED_REMOVAL_PENDING') &&
       generation === epoch.current &&
       AppState.currentState === 'active'
     ) {
@@ -182,27 +236,57 @@ function VaultScreen() {
   if (
     status === 'UNLOCKED' ||
     status === 'UNLOCKED_READ_ONLY' ||
+    syncStopped ||
     page === 'restore'
   ) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
         {feedback}
-        {page === 'sync' && sync.status ? (
-          <SyncScreen sync={sync} lock={lock} back={() => setPage('records')} />
+        {disconnected && removalNotice && (
+          <View style={styles.removalNotice}>
+            <Text accessibilityLiveRegion="polite" style={styles.backupNotice}>
+              This phone was removed from Wi-Fi sync.
+            </Text>
+            <Text style={styles.backupNotice}>
+              Your local copy, including offline edits, is available to view.
+            </Text>
+            <Action
+              label="Dismiss removal notice"
+              caption="Dismiss"
+              onPress={dismissRemovalNotice}
+            />
+          </View>
+        )}
+        {removalPending && page !== 'sync' && (
+          <Text accessibilityLiveRegion="polite" style={styles.backupNotice}>
+            Wi-Fi sync stopped. This phone could not save the removal yet.
+          </Text>
+        )}
+        {page === 'sync' && (sync.status || syncStopped) ? (
+          <SyncScreen
+            key={syncStopped ? 'stopped' : 'connected'}
+            sync={sync}
+            disconnected={disconnected}
+            removalPending={removalPending}
+            retryRemoval={retryRemoval}
+            lock={lock}
+            back={() => setPage('records')}
+          />
         ) : page === 'records' || page === 'sync' ? (
           <RecordsScreen
             syncRevision={sync.revision}
             conflictCount={sync.status?.conflicts.length}
             openSync={
-              sync.status
+              sync.status || syncStopped
                 ? () => {
                     setPage('sync');
-                    sync.refresh();
+                    if (!syncStopped) sync.refresh();
                   }
                 : undefined
             }
-            readOnly={status === 'UNLOCKED_READ_ONLY'}
+            readOnly={status === 'UNLOCKED_READ_ONLY' || syncStopped}
+            disconnected={syncStopped}
             refreshWriteAccess={refreshWriteAccess}
             lock={lock}
             openBackup={() => {
@@ -424,6 +508,7 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.55 },
   error: { color: '#922a24' },
   backupNotice: { padding: 12, color: '#24562e', backgroundColor: '#e8eee4' },
+  removalNotice: { paddingHorizontal: 12, backgroundColor: '#e8eee4' },
   setupActions: { marginTop: -8 },
   setupLink: { minHeight: 44, paddingVertical: 4 },
   firstSetupLink: { justifyContent: 'flex-end' },

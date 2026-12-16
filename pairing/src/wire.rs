@@ -1,6 +1,6 @@
 use crate::{
     membership::{array, bytes, invalid, read_name, read_peer, write_peer},
-    Entry, PairingError, PeerIdentity, Transcript, MAX_DEVICES,
+    Entry, PairingError, PeerIdentity, Transcript, MAX_LIFETIME_DEVICES, MAX_MEMBERSHIP_ENTRIES,
 };
 use minicbor::{Decoder, Encoder};
 use std::io::{Read, Write};
@@ -9,6 +9,8 @@ use zeroize::Zeroizing;
 pub(crate) const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BATCH: u8 = 64;
 pub(crate) const MAX_CHUNK: usize = 65536;
+pub(crate) const MAX_MEMBERSHIP_BATCH: usize = 64;
+pub(crate) const ALREADY_PAIRED: u8 = 10;
 
 pub struct PairHello {
     pub invitation: [u8; 16],
@@ -43,6 +45,10 @@ pub struct TransferOffer {
 
 pub enum Message {
     PairHello(PairHello),
+    ProvenPairHello {
+        hello: PairHello,
+        proof: [u8; 64],
+    },
     Challenge {
         body: Vec<u8>,
         signature: [u8; 64],
@@ -134,17 +140,13 @@ impl Message {
         writer.array(3).unwrap().u8(1).unwrap();
         match self {
             Self::PairHello(hello) => {
-                writer
-                    .u8(1)
-                    .unwrap()
-                    .array(6)
-                    .unwrap()
-                    .bytes(&hello.invitation)
-                    .unwrap()
-                    .bytes(hello.secret.as_ref())
-                    .unwrap();
-                write_peer(&mut writer, &hello.peer);
-                writer.str(&hello.name).unwrap();
+                writer.u8(1).unwrap().array(6).unwrap();
+                write_pair_hello(&mut writer, hello);
+            }
+            Self::ProvenPairHello { hello, proof } => {
+                writer.u8(5).unwrap().array(7).unwrap();
+                write_pair_hello(&mut writer, hello);
+                writer.bytes(proof).unwrap();
             }
             Self::Challenge { body, signature } => {
                 writer.u8(2).unwrap().array(2).unwrap();
@@ -311,12 +313,7 @@ impl Message {
         let message = match reader.u8().map_err(invalid)? {
             1 => {
                 array(&mut reader, 6)?;
-                Self::PairHello(PairHello {
-                    invitation: bytes(&mut reader)?,
-                    secret: Zeroizing::new(bytes(&mut reader)?),
-                    peer: read_peer(&mut reader)?,
-                    name: read_name(&mut reader)?.to_owned(),
-                })
+                Self::PairHello(read_pair_hello(&mut reader)?)
             }
             2 => {
                 array(&mut reader, 2)?;
@@ -364,6 +361,13 @@ impl Message {
                     grant: Entry::decode(&mut reader)?,
                 }
             }
+            5 => {
+                array(&mut reader, 7)?;
+                Self::ProvenPairHello {
+                    hello: read_pair_hello(&mut reader)?,
+                    proof: bytes(&mut reader)?,
+                }
+            }
             10 => {
                 array(&mut reader, 6)?;
                 let hello = SyncHello {
@@ -374,6 +378,9 @@ impl Message {
                     envelope_hash: bytes(&mut reader)?,
                     cursors: read_cursors(&mut reader)?,
                 };
+                if usize::from(hello.index) >= MAX_MEMBERSHIP_ENTRIES {
+                    return Err(PairingError::Invalid);
+                }
                 Self::SyncHello(hello)
             }
             11 => {
@@ -384,7 +391,9 @@ impl Message {
                     .map_err(invalid)?
                     .and_then(|count| usize::try_from(count).ok())
                     .ok_or(PairingError::Invalid)?;
-                if !(1..=MAX_DEVICES).contains(&count) {
+                if !(1..=MAX_MEMBERSHIP_BATCH).contains(&count)
+                    || count > MAX_MEMBERSHIP_ENTRIES.saturating_sub(usize::from(first_index))
+                {
                     return Err(PairingError::Invalid);
                 }
                 let entries = (0..count)
@@ -488,7 +497,7 @@ impl Message {
             19 => {
                 array(&mut reader, 1)?;
                 let code = reader.u8().map_err(invalid)?;
-                if !(1..=9).contains(&code) {
+                if !(1..=ALREADY_PAIRED).contains(&code) {
                     return Err(PairingError::Invalid);
                 }
                 Self::Error(code)
@@ -500,6 +509,25 @@ impl Message {
         }
         Ok(message)
     }
+}
+
+fn write_pair_hello(writer: &mut Encoder<Vec<u8>>, hello: &PairHello) {
+    writer
+        .bytes(&hello.invitation)
+        .unwrap()
+        .bytes(hello.secret.as_ref())
+        .unwrap();
+    write_peer(writer, &hello.peer);
+    writer.str(&hello.name).unwrap();
+}
+
+fn read_pair_hello(reader: &mut Decoder<'_>) -> Result<PairHello, PairingError> {
+    Ok(PairHello {
+        invitation: bytes(reader)?,
+        secret: Zeroizing::new(bytes(reader)?),
+        peer: read_peer(reader)?,
+        name: read_name(reader)?.to_owned(),
+    })
 }
 
 fn write_cursor(writer: &mut Encoder<Vec<u8>>, cursor: &Cursor) {
@@ -536,7 +564,7 @@ fn read_cursors(reader: &mut Decoder<'_>) -> Result<Vec<Cursor>, PairingError> {
         .array()
         .map_err(invalid)?
         .ok_or(PairingError::Invalid)?;
-    if count > 64 {
+    if count > MAX_LIFETIME_DEVICES as u64 {
         return Err(PairingError::Invalid);
     }
     let mut cursors = Vec::with_capacity(count as usize);

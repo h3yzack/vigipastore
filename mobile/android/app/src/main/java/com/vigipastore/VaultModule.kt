@@ -1,6 +1,7 @@
 package com.vigipastore
 
 import android.os.Build
+import android.content.Context
 
 import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.WindowFocusChangeListener
@@ -25,7 +26,8 @@ class VaultModule(context: ReactApplicationContext) :
     private val vaultDirectory = context.noBackupFilesDir.absolutePath
     private val vault = MobileVault(vaultDirectory)
     private val pairing = MobilePairing()
-    private val pairingStorage = PairingStorage(context)
+    private val pairingStorage = PairingStorage(context, pairing::isDisconnected)
+    private val notices = context.getSharedPreferences("pairing-notices", Context.MODE_PRIVATE)
     private val checkpointStorage = CheckpointStorage(context)
     private val pairingWorker = Executors.newSingleThreadExecutor()
     private var pairingBusy = false
@@ -61,10 +63,13 @@ class VaultModule(context: ReactApplicationContext) :
     override fun status(promise: Promise) {
         UiThreadUtil.runOnUiThread {
             synchronized(lifecycle) {
+                val current = vault.status()
                 promise.resolve(when {
                     !foreground -> "LOCKED"
+                    current == Outcome.UNLOCKED_DISCONNECTED ||
+                        current == Outcome.UNLOCKED_REMOVAL_PENDING -> current.name
                     vault.isReadOnly() -> "UNLOCKED_READ_ONLY"
-                    else -> vault.status().name
+                    else -> current.name
                 })
             }
         }
@@ -81,8 +86,9 @@ class VaultModule(context: ReactApplicationContext) :
         }
 
     private fun startPairingScan(qr: String, promise: Promise) = pairingTask(promise) { generation ->
-        check(!hasSavedPairing())
-        if (pairing.pair(generation, qr, Build.MODEL.orEmpty(), pairingStorage)) "PAIRED" else "INCOMPLETE"
+        withPairingState { bytes ->
+            pairing.pair(generation, qr, Build.MODEL.orEmpty(), bytes, pairingStorage).name
+        }
     }
 
     override fun scanPairingInvitation(promise: Promise) {
@@ -107,7 +113,12 @@ class VaultModule(context: ReactApplicationContext) :
             worker.execute {
                 try {
                     val running = pairing.stage(null)
-                    val stage = if (running == PairingStage.Idle || running == PairingStage.Failed) {
+                    val stage = if (running == PairingStage.RemovalPending || pairingStorage.hasPendingRemoval()) {
+                        val saved = runCatching {
+                            withPairingState { bytes -> bytes != null && pairing.isDisconnected(bytes) }
+                        }.getOrDefault(false)
+                        if (saved) PairingStage.Disconnected else PairingStage.RemovalPending
+                    } else if (running == PairingStage.Idle || running == PairingStage.Failed) {
                         withPairingState { bytes ->
                             if (bytes == null) running else pairing.stage(bytes)
                         }
@@ -120,6 +131,8 @@ class VaultModule(context: ReactApplicationContext) :
                         PairingStage.Pending -> "pending"
                         PairingStage.Paired -> "paired"
                         PairingStage.Connected -> "connected"
+                        PairingStage.Disconnected -> "disconnected"
+                        PairingStage.RemovalPending -> "removalPending"
                         PairingStage.Failed -> "failed"
                         is PairingStage.Downloading -> "downloading"
                         PairingStage.TransferReady -> "transferReady"
@@ -184,8 +197,6 @@ class VaultModule(context: ReactApplicationContext) :
     }
 
     private fun canPair() = foreground && !pending && vault.status() == Outcome.MISSING
-
-    private fun hasSavedPairing() = withPairingState { it != null }
 
     private fun <T> withPairingState(action: (ByteArray?) -> T): T {
         val data = pairingStorage.read()
@@ -333,13 +344,23 @@ class VaultModule(context: ReactApplicationContext) :
         vault.syncStatus()?.let { state ->
             JSONObject().put("pending", state.pending.toLong())
                 .put("conflicts", JSONArray(state.conflicts))
+                .put("recoveryRequired", state.recoveryRequired)
                 .put("lastSuccess", state.lastSuccess?.toLong() ?: JSONObject.NULL).toString()
         } ?: "null"
     }
 
     override fun syncNow(promise: Promise) {
         synchronized(lifecycle) {
-            if (!foreground || pending || pairingBusy || syncing || vault.status() != Outcome.UNLOCKED) {
+            val current = vault.status()
+            if (foreground && current == Outcome.UNLOCKED_DISCONNECTED) {
+                promise.resolve("REMOVED")
+                return
+            }
+            if (foreground && current == Outcome.UNLOCKED_REMOVAL_PENDING) {
+                promise.resolve("REMOVAL_STORAGE_UNAVAILABLE")
+                return
+            }
+            if (!foreground || pending || pairingBusy || syncing || current != Outcome.UNLOCKED) {
                 promise.resolve("BUSY")
                 return
             }
@@ -360,6 +381,32 @@ class VaultModule(context: ReactApplicationContext) :
                     if (foreground && admitted == epoch) promise.resolve(result)
                     else promise.reject("INTERRUPTED", "Vault session ended.")
                 }
+            }
+        }
+    }
+
+    override fun retryRemovalEvidence(promise: Promise) = recordRequest(promise) {
+        if (vault.status() == Outcome.UNLOCKED_REMOVAL_PENDING) {
+            withPairingState { bytes -> bytes?.let(vault::confirmSavedRemoval) }
+        }
+        vault.status().name
+    }
+
+    override fun removalNotice(promise: Promise) {
+        synchronized(lifecycle) {
+            promise.resolve(foreground && vault.status() == Outcome.UNLOCKED_DISCONNECTED &&
+                !notices.getBoolean("removal-acknowledged", false))
+        }
+    }
+
+    override fun acknowledgeRemovalNotice(promise: Promise) {
+        synchronized(lifecycle) {
+            if (!foreground || vault.status() != Outcome.UNLOCKED_DISCONNECTED) {
+                promise.resolve(false)
+                return
+            }
+            worker.execute {
+                promise.resolve(notices.edit().putBoolean("removal-acknowledged", true).commit())
             }
         }
     }

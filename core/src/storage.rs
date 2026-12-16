@@ -32,10 +32,14 @@ pub(crate) const LOCAL_CHANGES: &str =
 pub(crate) const SYNC_RECEIPTS: &str =
     "CREATE TABLE vault_sync_receipts (peer BLOB PRIMARY KEY NOT NULL CHECK (length(peer) = 16), counter INTEGER NOT NULL CHECK (counter BETWEEN 0 AND 100000), hash BLOB NOT NULL CHECK (length(hash) = 32), last_success INTEGER NOT NULL CHECK (last_success >= 0), tag BLOB NOT NULL CHECK (length(tag) = 32)) WITHOUT ROWID";
 
+pub(crate) const REVOCATION_STAGE: &str =
+    "CREATE TABLE vault_revocation_stage (origin BLOB NOT NULL CHECK (length(origin) = 16), counter INTEGER NOT NULL CHECK (counter BETWEEN 1 AND 100000), entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 2097152), PRIMARY KEY(origin,counter)) WITHOUT ROWID";
+
 struct Layout {
     transfer: bool,
     tracking: bool,
     sync: bool,
+    revocation_stage: bool,
 }
 
 /// Cooperative cancellation is sticky until explicitly reset by the owner.
@@ -104,6 +108,7 @@ pub(crate) struct Snapshot {
     pub(crate) bootstrap: Option<([u8; 32], [u8; 32])>,
     pub(crate) tracking: bool,
     pub(crate) sync: bool,
+    pub(crate) revocation_stage: bool,
 }
 
 impl Storage {
@@ -345,7 +350,7 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<Layout> {
         .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 33")
         .map_err(|e| op.sql_error(e))?;
     let mut entries = stmt.query([]).map_err(|e| op.sql_error(e))?;
-    let mut seen = [false; 7];
+    let mut seen = [false; 8];
     while let Some(row) = entries.next().map_err(|e| op.sql_error(e))? {
         op.check()?;
         let typ: &str = row
@@ -394,6 +399,7 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<Layout> {
             "vault_bootstrap_auth" if version == 3 => 4,
             "vault_local_changes" if version == 3 => 5,
             "vault_sync_receipts" if version == 3 => 6,
+            "vault_revocation_stage" if version == 3 => 7,
             _ => return Err(Error::InvalidFormat),
         };
         let sql: &str = row
@@ -412,6 +418,8 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<Layout> {
                     LOCAL_CHANGES
                 } else if index == 6 {
                     SYNC_RECEIPTS
+                } else if index == 7 {
+                    REVOCATION_STAGE
                 } else {
                     TRANSFER_TABLES[index - TABLES.len()]
                 })
@@ -427,13 +435,14 @@ fn validate_schema(db: &Connection, op: &Operation) -> Result<Layout> {
             Error::InvalidFormat
         });
     }
-    if seen[6] && !seen[5] {
+    if (seen[7] && !seen[6]) || (seen[6] && !seen[5]) {
         return Err(Error::InvalidFormat);
     }
     Ok(Layout {
         transfer: version == 3,
         tracking: seen[5],
         sync: seen[6],
+        revocation_stage: seen[7],
     })
 }
 
@@ -493,6 +502,7 @@ pub(crate) fn snapshot(db: &Connection, op: &Operation) -> Result<Snapshot> {
         },
         tracking: layout.tracking,
         sync: layout.sync,
+        revocation_stage: layout.revocation_stage,
     })
 }
 pub(crate) fn read_records(db: &Connection, op: &Operation) -> Result<Vec<EncryptedRecord>> {
@@ -549,7 +559,7 @@ pub(crate) fn visit_local_changes(
     mut visit: impl FnMut(u64, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut statement = db
-        .prepare("SELECT sequence,entry FROM vault_local_changes ORDER BY sequence LIMIT 100066")
+        .prepare("SELECT sequence,entry FROM vault_local_changes ORDER BY sequence LIMIT 100128")
         .map_err(|e| op.sql_error(e))?;
     let mut rows = statement.query([]).map_err(|e| op.sql_error(e))?;
     let mut sequence = 0i64;
@@ -562,10 +572,10 @@ pub(crate) fn visit_local_changes(
             return Err(Error::IntegrityFailed);
         }
         total += entry.len();
-        if sequence > 100_065
+        if sequence > 100_127
             || entry.is_empty()
             || entry.len() > 2 * 1024 * 1024
-            || total > 249 * 1024 * 1024
+            || total > 252 * 1024 * 1024
         {
             return Err(Error::ResourceLimit);
         }
