@@ -2,7 +2,7 @@ use crate::{membership::invalid, DeviceKeys, Membership, PairingError};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const MAX_CHANGES: usize = 100_000;
 pub(crate) const MAX_HISTORY_BYTES: usize = 248 * 1024 * 1024;
@@ -69,6 +69,8 @@ struct Node {
     hash: [u8; 32],
     record: [u8; 16],
     vector: Vector,
+    parents: Vec<ChangeId>,
+    eligible: bool,
 }
 
 /// Verifies causal record histories and independent hash chains per origin.
@@ -77,6 +79,10 @@ pub struct History {
     origins: HashMap<[u8; 16], Vec<Node>>,
     heads: HashMap<[u8; 16], Vec<ChangeId>>,
     latest: HashMap<([u8; 16], [u8; 16]), u64>,
+    eligible_latest: HashMap<([u8; 16], [u8; 16]), u64>,
+    order: Vec<ChangeId>,
+    record_ids: HashSet<[u8; 16]>,
+    quarantined: usize,
     count: usize,
     encoded_bytes: usize,
 }
@@ -88,6 +94,10 @@ impl History {
             origins: HashMap::new(),
             heads: HashMap::new(),
             latest: HashMap::new(),
+            eligible_latest: HashMap::new(),
+            order: Vec::new(),
+            record_ids: HashSet::new(),
+            quarantined: 0,
             count: 0,
             encoded_bytes: 0,
         }
@@ -107,7 +117,7 @@ impl History {
 
     /// Includes records whose current change is a tombstone.
     pub fn contains_record(&self, id: &[u8; 16]) -> bool {
-        self.heads.contains_key(id)
+        self.record_ids.contains(id)
     }
 
     pub fn tip(&self, origin: [u8; 16]) -> (u64, [u8; 32]) {
@@ -129,8 +139,106 @@ impl History {
         {
             return Err(PairingError::Unauthorized);
         }
+        let changed = self.membership.revocations().count() != next.revocations().count();
         self.membership = next;
+        if changed {
+            self.reproject();
+        }
         Ok(())
+    }
+
+    pub fn has_quarantine(&self) -> bool {
+        self.quarantined != 0
+            || self.membership.revocations().any(|cutoff| {
+                self.tip(cutoff.device).0 >= cutoff.cutoff_counter
+                    && self.known_hash(cutoff.device, cutoff.cutoff_counter)
+                        != Some(cutoff.cutoff_hash)
+            })
+    }
+
+    /// Authenticate origin-chain proof before any record is applied.
+    pub fn verify_prefix_link(
+        &self,
+        entry: &[u8],
+        origin: [u8; 16],
+        counter: u64,
+        previous: [u8; 32],
+    ) -> Result<[u8; 32], PairingError> {
+        let signed = parse(entry)?;
+        let change = &signed.change;
+        let group = self.membership.group();
+        if change.group != group.id
+            || change.vault != group.vault
+            || change.origin != origin
+            || change.counter != counter
+            || change.previous_hash != previous
+        {
+            return Err(PairingError::Invalid);
+        }
+        let peer = self
+            .membership
+            .authorized_peer(origin, change.membership_index)
+            .ok_or(PairingError::Unauthorized)?;
+        VerifyingKey::from_bytes(&peer.signing_key)
+            .and_then(|key| {
+                key.verify_strict(
+                    &signing_input(signed.body),
+                    &Signature::from_bytes(&signed.signature),
+                )
+            })
+            .map_err(|_| PairingError::Unauthorized)?;
+        Ok(change_hash(entry))
+    }
+
+    /// The available prefix for a revoked origin is usable only after its
+    /// final signed hash matches the administrator's cutoff.
+    pub fn admitted_tip(&self, origin: [u8; 16]) -> (u64, [u8; 32]) {
+        if let Some(cutoff) = self.membership.revocation(origin) {
+            if self.known_hash(origin, cutoff.cutoff_counter) == Some(cutoff.cutoff_hash) {
+                return (cutoff.cutoff_counter, cutoff.cutoff_hash);
+            }
+            return (0, [0; 32]);
+        }
+        self.tip(origin)
+    }
+
+    pub fn eligible(&self, id: ChangeId) -> bool {
+        self.node(id).is_some_and(|node| node.eligible)
+    }
+
+    pub fn known_parent_or_revoked(&self, id: ChangeId) -> bool {
+        self.node(id).is_some() || self.parent_is_above_cutoff(id)
+    }
+
+    fn parent_is_above_cutoff(&self, (device, counter): ChangeId) -> bool {
+        self.membership
+            .revocation(device)
+            .is_some_and(|cutoff| counter > cutoff.cutoff_counter)
+    }
+
+    fn can_project(&self, id: ChangeId, parents: &[ChangeId]) -> bool {
+        self.membership.revocation(id.0).is_none_or(|cutoff| {
+            id.1 <= cutoff.cutoff_counter && self.admitted_tip(id.0).0 == cutoff.cutoff_counter
+        }) && parents.iter().all(|parent| self.eligible(*parent))
+    }
+
+    fn reproject(&mut self) {
+        self.heads.clear();
+        self.eligible_latest.clear();
+        self.quarantined = 0;
+        for index in 0..self.order.len() {
+            let id = self.order[index];
+            let node = &self.origins[&id.0][(id.1 - 1) as usize];
+            let eligible = self.can_project(id, &node.parents);
+            let node = &mut self.origins.get_mut(&id.0).expect("known origin")[(id.1 - 1) as usize];
+            node.eligible = eligible;
+            if eligible {
+                self.eligible_latest.insert((node.record, id.0), id.1);
+                update_heads(&mut self.heads, node.record, id, &node.parents);
+            } else {
+                self.quarantined += 1;
+            }
+        }
     }
 
     pub fn heads(&self, id: &[u8; 16]) -> &[ChangeId] {
@@ -249,14 +357,41 @@ impl History {
             VerifyingKey::from_bytes(&peer.signing_key).map_err(|_| PairingError::Unauthorized)?;
         key.verify_strict(&signing_input(body), &Signature::from_bytes(&signature))
             .map_err(|_| PairingError::Unauthorized)?;
-        if (change.parents.is_empty() && change.record.payload.is_none())
-            || change.vector
-                != self.derive_vector(
-                    change.record.id,
-                    &change.parents,
-                    change.origin,
-                    change.counter,
-                )?
+        if change.parents.is_empty() && change.record.payload.is_none() {
+            return Err(PairingError::Invalid);
+        }
+        let mut absent_quarantined_parent = false;
+        for &parent in &change.parents {
+            if parent.1 == 0 || (parent.0 == change.origin && parent.1 >= change.counter) {
+                return Err(PairingError::Invalid);
+            }
+            match self.node(parent) {
+                Some(node) if node.record == change.record.id => {}
+                Some(_) => return Err(PairingError::Invalid),
+                None if self.parent_is_above_cutoff(parent) => absent_quarantined_parent = true,
+                None => return Err(PairingError::MissingDependency),
+            }
+        }
+        if absent_quarantined_parent {
+            // The cutoff forbids retrieving that parent's bytes. The signed
+            // entry is retained only as origin chain proof; it cannot project.
+            if !change.vector.contains(&(change.origin, change.counter))
+                || change.parents.iter().any(|(origin, counter)| {
+                    !change
+                        .vector
+                        .iter()
+                        .any(|(peer, value)| peer == origin && value >= counter)
+                })
+            {
+                return Err(PairingError::Invalid);
+            }
+        } else if change.vector
+            != self.derive_vector(
+                change.record.id,
+                &change.parents,
+                change.origin,
+                change.counter,
+            )?
         {
             return Err(PairingError::Invalid);
         }
@@ -267,19 +402,31 @@ impl History {
 
     fn advance(&mut self, change: Change<'_>, len: usize, hash: [u8; 32]) {
         let id = (change.origin, change.counter);
+        let record = change.record.id;
+        let cutoff = self.membership.revocation(change.origin).cloned();
+        let eligible = self.can_project(id, &change.parents);
+        if eligible {
+            self.eligible_latest
+                .insert((record, change.origin), change.counter);
+            update_heads(&mut self.heads, record, id, &change.parents);
+        } else {
+            self.quarantined += 1;
+        }
         self.origins.entry(change.origin).or_default().push(Node {
             hash,
-            record: change.record.id,
+            record,
             vector: change.vector,
+            parents: change.parents,
+            eligible,
         });
-        self.latest
-            .insert((change.record.id, change.origin), change.counter);
-        let heads = self.heads.entry(change.record.id).or_default();
-        heads.retain(|head| change.parents.binary_search(head).is_err());
-        heads.push(id);
-        heads.sort_unstable();
+        self.order.push(id);
+        self.record_ids.insert(record);
+        self.latest.insert((record, change.origin), change.counter);
         self.count += 1;
         self.encoded_bytes += len;
+        if cutoff.is_some_and(|cutoff| cutoff.cutoff_counter == id.1) {
+            self.reproject();
+        }
     }
 
     fn derive_vector(
@@ -305,7 +452,12 @@ impl History {
         }
         // Every accepted author version descends from its previous version of
         // this record. Only parent-derived (never supplied) clocks prove that.
-        if merged.get(&origin) != self.latest.get(&(record, origin)) {
+        let key = (record, origin);
+        let previous = self.latest.get(&key);
+        let previous_is_quarantined = previous.is_some_and(|n| !self.eligible((origin, *n)));
+        if merged.get(&origin) != previous
+            && !(previous_is_quarantined && merged.get(&origin) == self.eligible_latest.get(&key))
+        {
             return Err(PairingError::Invalid);
         }
         merged.insert(origin, counter);
@@ -314,6 +466,18 @@ impl History {
         }
         Ok(merged.into_iter().collect())
     }
+}
+
+fn update_heads(
+    records: &mut HashMap<[u8; 16], Vec<ChangeId>>,
+    record: [u8; 16],
+    id: ChangeId,
+    parents: &[ChangeId],
+) {
+    let heads = records.entry(record).or_default();
+    heads.retain(|head| parents.binary_search(head).is_err());
+    heads.push(id);
+    heads.sort_unstable();
 }
 
 struct Change<'a> {

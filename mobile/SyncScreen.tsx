@@ -7,6 +7,7 @@ type Status = {
   pending: number;
   conflicts: string[];
   lastSuccess: number | null;
+  recoveryRequired: boolean;
 };
 type Version = {
   head: string;
@@ -28,7 +29,10 @@ const errors: Record<string, string> = {
   BUSY: 'Sync is busy. Try again shortly.',
 };
 
-export function useLanSync(enabled: boolean) {
+export function useLanSync(
+  enabled: boolean,
+  onRemoved: (saved: boolean) => void,
+) {
   const [status, setStatus] = useState<Status | null>(null);
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -66,6 +70,11 @@ export function useLanSync(enabled: boolean) {
         const result = await vault.syncNow();
         if (session !== epoch.current || AppState.currentState !== 'active')
           return;
+        if (result === 'REMOVED' || result === 'REMOVAL_STORAGE_UNAVAILABLE') {
+          setStatus(null);
+          onRemoved(result === 'REMOVED');
+          return;
+        }
         paused.current = result === 'REVIEW';
         setError(result === 'OK' ? '' : errors[result] ?? errors.REVIEW);
         // A disconnected peer may already have sent durable changes.
@@ -83,7 +92,7 @@ export function useLanSync(enabled: boolean) {
         }
       }
     },
-    [enabled, refresh],
+    [enabled, onRemoved, refresh],
   );
   useEffect(() => {
     if (!enabled) {
@@ -107,10 +116,16 @@ export function useLanSync(enabled: boolean) {
 
 export function SyncScreen({
   sync,
+  disconnected = false,
+  removalPending = false,
+  retryRemoval,
   back,
   lock,
 }: {
   sync: ReturnType<typeof useLanSync>;
+  disconnected?: boolean;
+  removalPending?: boolean;
+  retryRemoval: () => void;
   back: () => void;
   lock: () => void;
 }) {
@@ -225,7 +240,27 @@ export function SyncScreen({
             {message}
           </Text>
         )}
-        {review ? (
+        {removalPending ? (
+          <View style={styles.field}>
+            <Text accessibilityRole="header" style={styles.recordTitle}>
+              Sync paused
+            </Text>
+            <Text accessibilityLiveRegion="polite" style={styles.value}>
+              This phone could not save the removal yet. Your local vault is
+              available to view.
+            </Text>
+            <Action label="Retry saving removal" onPress={retryRemoval} />
+          </View>
+        ) : disconnected ? (
+          <View style={styles.field}>
+            <Text accessibilityRole="header" style={styles.recordTitle}>
+              Sync disconnected
+            </Text>
+            <Text style={styles.value}>
+              Your local vault is available to view, including offline edits.
+            </Text>
+          </View>
+        ) : review ? (
           <>
             <Text style={styles.value}>
               These changes were made independently. Choose which version to
@@ -327,6 +362,11 @@ export function SyncScreen({
             {!!sync.error && (
               <Text accessibilityLiveRegion="polite" style={styles.error}>
                 {sync.error}
+              </Text>
+            )}
+            {status.recoveryRequired && (
+              <Text accessibilityLiveRegion="polite" style={styles.notice}>
+                Some changes need recovery. They are saved on this device.
               </Text>
             )}
             <Action

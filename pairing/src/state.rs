@@ -1,14 +1,15 @@
 use crate::{
     invitation::is_local_endpoint,
     membership::{array, bytes, invalid, read_name, read_peer, write_peer},
-    Entry, Grant, Group, Membership, PairingError, PeerIdentity, TlsIdentity, MAX_DEVICES,
+    Entry, Grant, Group, Membership, PairingError, PeerIdentity, TlsIdentity,
+    MAX_MEMBERSHIP_ENTRIES,
 };
 use ed25519_dalek::SigningKey;
 use minicbor::{Decoder, Encoder};
 use std::net::SocketAddr;
 use zeroize::Zeroizing;
 
-const MAX_STATE_BYTES: usize = 24 * 1024;
+const MAX_STATE_BYTES: usize = 48 * 1024;
 const MAX_DATE_MS: u64 = 8_640_000_000_000_000;
 type Writer = Encoder<Vec<u8>>;
 
@@ -153,7 +154,7 @@ impl AdministratorState {
         if membership.group() != self.membership.group()
             || !membership.entries().starts_with(self.membership.entries())
             || (transfer_pending && membership.grants().next().is_none())
-            || paired_at.len() != membership.entries().len() - 1
+            || paired_at.len() != membership.grants().count()
             || !paired_at.starts_with(&self.paired_at)
             || paired_at.iter().flatten().any(|date| *date > MAX_DATE_MS)
         {
@@ -235,7 +236,7 @@ impl AdministratorState {
             .array()
             .map_err(invalid)?
             .ok_or(PairingError::Invalid)?;
-        if !(1..=MAX_DEVICES as u64).contains(&count)
+        if !(1..=MAX_MEMBERSHIP_ENTRIES as u64).contains(&count)
             || group.vault != vault
             || group.administrator != keys.peer()
         {
@@ -248,11 +249,12 @@ impl AdministratorState {
         if membership.envelope_hash() != envelope {
             return Err(PairingError::Unauthorized);
         }
+        let grant_count = membership.grants().count();
         let paired_at = if version == 1 {
-            vec![None; count as usize - 1]
+            vec![None; grant_count]
         } else {
-            array(&mut reader, count - 1)?;
-            (1..count)
+            array(&mut reader, grant_count as u64)?;
+            (0..grant_count)
                 .map(|_| {
                     if reader.datatype().map_err(invalid)? == minicbor::data::Type::Null {
                         reader.null().map_err(invalid)?;
@@ -363,6 +365,54 @@ impl PhoneState {
     }
 
     pub fn decode(protected: &[u8]) -> Result<Self, PairingError> {
+        let (state, removal) = Self::decode_with_removal(protected)?;
+        if removal.is_some() {
+            return Err(PairingError::Removed);
+        }
+        Ok(state)
+    }
+
+    /// Persist the signed removal proof together with the exact local pairing.
+    pub fn encode_removed(
+        &self,
+        membership: &Membership,
+    ) -> Result<Zeroizing<Vec<u8>>, PairingError> {
+        if membership.group() != &self.group
+            || !membership.grants().any(|grant| grant == &self.grant)
+            || membership.revocation(self.grant.peer.id).is_none()
+            || self.tip.is_some_and(|tip| !membership.contains_tip(tip))
+        {
+            return Err(PairingError::Unauthorized);
+        }
+        let mut writer = Encoder::new(Vec::new());
+        writer.array(4).unwrap().u8(2).unwrap().u8(1).unwrap();
+        writer.bytes(&self.encode()?).unwrap();
+        writer.bytes(&membership.encode_chain()).unwrap();
+        Ok(Zeroizing::new(writer.into_writer()))
+    }
+
+    pub fn decode_with_removal(
+        protected: &[u8],
+    ) -> Result<(Self, Option<Membership>), PairingError> {
+        if protected.len() > MAX_STATE_BYTES {
+            return Err(PairingError::Invalid);
+        }
+        let mut reader = Decoder::new(protected);
+        if reader.array().map_err(invalid)? != Some(4) {
+            return Ok((Self::decode_pairing(protected)?, None));
+        }
+        if reader.u8().map_err(invalid)? != 2 || reader.u8().map_err(invalid)? != 1 {
+            return Err(PairingError::Invalid);
+        }
+        let state = Self::decode_pairing(reader.bytes().map_err(invalid)?)?;
+        let membership = Membership::decode_chain(&state.group, reader.bytes().map_err(invalid)?)?;
+        if state.encode_removed(&membership)?.as_slice() != protected {
+            return Err(PairingError::Invalid);
+        }
+        Ok((state, Some(membership)))
+    }
+
+    fn decode_pairing(protected: &[u8]) -> Result<Self, PairingError> {
         let mut reader = state_reader(protected, 1, 9)?;
         let endpoint = read_endpoint(&mut reader)?;
         let keys = DeviceKeys::decode(&mut reader)?;
@@ -376,7 +426,7 @@ impl PhoneState {
         } else {
             array(&mut reader, 2)?;
             let index = reader.u8().map_err(invalid)?;
-            if !verified || index == 0 || usize::from(index) >= MAX_DEVICES {
+            if !verified || index == 0 || usize::from(index) >= MAX_MEMBERSHIP_ENTRIES {
                 return Err(PairingError::Invalid);
             }
             Some((index, bytes(&mut reader)?))

@@ -4,7 +4,8 @@ use crate::{
         change_dependencies, read_change_bytes, MAX_CHANGES, MAX_CHANGE_BYTES, MAX_HISTORY_BYTES,
     },
     membership::{array, bytes, invalid},
-    Entry, Group, History, Membership, PairingError, SeedRow, MAX_DEVICES,
+    Entry, Group, History, Membership, PairingError, SeedRow, MAX_LIFETIME_DEVICES,
+    MAX_MEMBERSHIP_ENTRIES,
 };
 use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
@@ -99,7 +100,7 @@ pub fn decode_bootstrap_checked<'a>(
     if package[..reader.position()] != *prefix.writer() {
         return Err(PairingError::Invalid);
     }
-    let count = bounded_array(&mut reader, MAX_DEVICES)?;
+    let count = bounded_array(&mut reader, MAX_MEMBERSHIP_ENTRIES)?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let start = reader.position();
@@ -122,7 +123,7 @@ pub fn decode_bootstrap_checked<'a>(
     if membership.envelope_hash() != envelope_hash(&header, &wrapped_key) {
         return Err(PairingError::Unauthorized);
     }
-    let mut rows = BTreeMap::new();
+    let mut variants = BTreeMap::new();
     let mut payloads = Vec::new();
     payloads.try_reserve_exact(count).map_err(invalid)?;
     let mut changes = Vec::new();
@@ -137,7 +138,7 @@ pub fn decode_bootstrap_checked<'a>(
         let entry = read_change_bytes(&mut reader)?;
         let (id, parents) = change_dependencies(entry)?;
         if previous.is_some_and(|last| last >= id)
-            || queues.len() == MAX_DEVICES && !queues.contains_key(&id.0)
+            || queues.len() == MAX_LIFETIME_DEVICES && !queues.contains_key(&id.0)
         {
             return Err(PairingError::Invalid);
         }
@@ -156,11 +157,19 @@ pub fn decode_bootstrap_checked<'a>(
             while let Some((entry, parents)) = queue.front() {
                 if parents
                     .iter()
-                    .any(|&(peer, n)| history.known_hash(peer, n).is_none())
+                    .any(|&parent| !history.known_parent_or_revoked(parent))
                 {
                     break;
                 }
                 check()?;
+                let info = crate::inspect_change(entry)?;
+                if history
+                    .membership()
+                    .revocation(info.id.0)
+                    .is_some_and(|cutoff| info.id.1 > cutoff.cutoff_counter)
+                {
+                    return Err(PairingError::Unauthorized);
+                }
                 let record = history.replay(entry)?;
                 changes.push(*entry);
                 if let Some((nonce, ciphertext)) = record.payload {
@@ -170,13 +179,7 @@ pub fn decode_bootstrap_checked<'a>(
                         ciphertext,
                     };
                     payloads.push(row);
-                    if history.heads(&record.id).len() == 1 {
-                        rows.insert(record.id, row);
-                    } else {
-                        rows.remove(&record.id);
-                    }
-                } else {
-                    rows.remove(&record.id);
+                    variants.insert((record.id, info.id), row);
                 }
                 queue.pop_front();
             }
@@ -185,11 +188,23 @@ pub fn decode_bootstrap_checked<'a>(
             return Err(PairingError::Invalid);
         }
     }
+    if history.has_quarantine()
+        || history
+            .membership()
+            .revocations()
+            .any(|cutoff| history.admitted_tip(cutoff.device).0 != cutoff.cutoff_counter)
+    {
+        return Err(PairingError::Reconciliation);
+    }
+    let rows = variants
+        .into_iter()
+        .filter_map(|((record, id), row)| (history.heads(&record) == [id]).then_some(row))
+        .collect();
     Ok(BootstrapPackage {
         header,
         wrapped_key,
         membership: history.membership().clone(),
-        rows: rows.into_values().collect(),
+        rows,
         payloads,
         changes,
         history,

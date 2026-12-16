@@ -333,6 +333,7 @@ export default function RecordsScreen({
   syncRevision,
   conflictCount,
   readOnly = false,
+  disconnected = false,
   refreshWriteAccess,
 }: {
   lock: () => void;
@@ -341,6 +342,7 @@ export default function RecordsScreen({
   conflictCount?: number;
   openBackup?: () => void;
   readOnly?: boolean;
+  disconnected?: boolean;
   refreshWriteAccess?: () => Promise<void>;
 }) {
   const [rows, setRows] = useState<Summary[]>([]);
@@ -612,7 +614,9 @@ export default function RecordsScreen({
       )}
       {readOnly && (
         <Text accessibilityLiveRegion="polite" style={styles.notice}>
-          Offline edits are unavailable. Lock and unlock the vault to retry.
+          {disconnected
+            ? 'This local vault is read-only.'
+            : 'Offline edits are unavailable. Lock and unlock the vault to retry.'}
         </Text>
       )}
       {!!error && (

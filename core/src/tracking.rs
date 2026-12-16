@@ -108,6 +108,7 @@ impl LocalTracking {
             history: bootstrap.history,
             indexed: BTreeMap::new(),
             records: BTreeSet::new(),
+            verified_stages: BTreeSet::new(),
             needs_checkpoint: false,
             mark,
         };
@@ -218,6 +219,16 @@ impl LocalTracking {
         self.keys.peer().id
     }
 
+    pub(crate) fn propose_revoke(
+        &self,
+        membership: &Membership,
+        revoke: vigipastore_pairing::Revoke,
+    ) -> Result<Membership> {
+        membership
+            .propose_revoke(revoke, self.keys.signing())
+            .map_err(|_| Error::IntegrityFailed)
+    }
+
     pub(crate) fn has_checkpoint(&self) -> Result<bool> {
         self.checkpoint.load().map(|mark| mark.is_some())
     }
@@ -284,6 +295,7 @@ pub(crate) struct VerifiedHistory {
     pub(crate) history: History,
     indexed: BTreeMap<ChangeId, IndexedChange>,
     records: BTreeSet<[u8; 16]>,
+    pub(crate) verified_stages: BTreeSet<[u8; 16]>,
     pub(crate) needs_checkpoint: bool,
     mark: Mark,
 }
@@ -292,6 +304,17 @@ impl VerifiedHistory {
     // Tombstoned IDs remain reserved.
     pub(crate) fn contains(&self, id: &[u8; 16]) -> bool {
         self.history.contains_record(id)
+    }
+
+    pub(crate) fn live_record(&self, id: &[u8; 16]) -> bool {
+        let [head] = self.history.heads(id) else {
+            return false;
+        };
+        self.indexed[head].row_hash.is_some()
+    }
+
+    pub(crate) fn record_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
+        self.records.iter().copied()
     }
 
     pub(crate) fn conflicts(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
@@ -447,7 +470,7 @@ impl Mark {
             return Err(Error::IntegrityFailed);
         }
         let count = u64::from_be_bytes(input[81..89].try_into().unwrap());
-        if count > 100_065 {
+        if count > 100_127 {
             return Err(Error::IntegrityFailed);
         }
         Ok(Self {

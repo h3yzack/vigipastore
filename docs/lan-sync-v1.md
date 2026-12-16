@@ -65,6 +65,7 @@ and version. Compare cryptographic values as byte sequences.
 | 2 | Pair challenge | `[transcriptBody, macSignature]` |
 | 3 | Phone approval | `[transcriptHash, phoneSignature]` |
 | 4 | Enrollment result | `[transcriptHash, signedGrant]` |
+| 5 | Pair hello with identity proof | `[invitationID, secret, phoneID, phoneSPKI, phoneSigningKey, phoneName, phoneProof]` |
 | 10 | Sync hello | `[groupID, vaultID, membershipIndex, membershipHash, envelopeHash, cursors]` |
 | 11 | Membership batch | `[firstIndex, orderedSignedEntries]` |
 | 12 | Change request | `[originID, firstCounter, maxCount]` |
@@ -78,10 +79,11 @@ and version. Compare cryptographic values as byte sequences.
 
 Error codes are fixed integers: 1 unsupported, 2 invalid, 3 unauthorized,
 4 expired, 5 busy, 6 interrupted, 7 resource limit, 8 reconciliation required,
-9 destination exists. Do not send provider text or diagnostic data to a peer.
+9 destination exists, 10 already paired. Do not send provider text or diagnostic data to a peer.
 Malformed or unauthenticated messages terminate the connection. Authorization
 errors do not reveal invitation existence to a peer without a valid secret.
-Pairing allows only types 1–4 in order and type 19. Sync starts with type 10
+Pairing allows a type 1 or type 5 hello followed by types 2–4 in order, or
+type 19 to terminate the exchange. Sync starts with type 10
 from both sides, then allows only types 10, 11 and 19 until membership agrees.
 After agreement, an enrolled but uninitialized device may use bootstrap
 types 15–18 with the administrator. Initialized devices use types 12–14.
@@ -99,7 +101,7 @@ gaps. Missing receipt cursors mean counter zero and a zero-filled hash.
    is selected on the receiving interface). Limit QR text to 1024 bytes.
    Expire after 120 seconds on the Mac's monotonic clock, including while an
    attempt is pending. Lock, cancellation and process restart invalidate it.
-2. Android validates the scan and pins the Mac before sending type 1. The Mac
+2. Android validates the scan and pins the Mac before sending type 5. The Mac
    matches the phone SPKI to the TLS certificate. A valid invitation reserves
    exactly one active connection and phone identity. Close other attempts and
    rate-limit new handshakes to four per minute per endpoint, with a global
@@ -108,7 +110,11 @@ gaps. Missing receipt cursors mean counter zero and a zero-filled hash.
 3. The transcript body is
    `[groupID, vaultID, invitationID, macID, macSPKI, macSigningKey, phoneID, phoneSPKI, phoneSigningKey, phoneName, exporter]`.
    Derive the 32-byte exporter from this TLS connection using
-   `EXPORTER-VigiPastore-Pair-v1` and empty context. The Mac signs the transcript
+   `EXPORTER-VigiPastore-Pair-v1` and empty context. For type 5 the phone signs
+   the transcript under `vpg-pair-identity-1`. After validating the secret,
+   TLS pin and this proof, the Mac returns error 10 for an exact active
+   identity without prompting for approval or changing membership.
+   The Mac signs the transcript
    under `vpg-pair-challenge-1`. Both sides check it against their known QR,
    connection and device values. Compute the transcript hash with domain
    `vpg-pair-transcript-1`. Show its first four bytes as an unsigned
@@ -137,6 +143,11 @@ gaps. Missing receipt cursors mean counter zero and a zero-filled hash.
    peer must first catch up from the administrator or another peer it knows. Cancel or timeout if no handshake completes within 10 seconds.
    Use 30-second I/O idle and 10-minute session deadlines. Close connections
    and cancel unfinished operations on explicit lock or loss of foreground.
+   The administrator accepts a historically pinned removed identity only to
+   deliver the full signed chain, using empty-cursor hellos. The phone
+   verifies the matching grant, any stored prior tip, and the signed removal,
+   saves the proof in protected state, and ends the connection. The Mac ends
+   this exchange before any cursor, bootstrap or change-history traffic.
 
 ## 4. Membership and authorization
 
@@ -151,7 +162,10 @@ array `["vpg-envelope-1", header, wrappedKey]` for the v2 envelope. Entry
 hashes cover the complete signed entry in the `vpg-membership-hash-1` domain.
 
 Validate the full signed chain, monotonic indices, continuity, immutable
-identities, the administrator pin, and the five-active-member limit. The
+identities, the administrator pin, and the five-active-member limit. Cap the
+chain at 127 entries including genesis and admit at most 64 lifetime
+identities including the administrator. A revoke frees an active slot and the
+revoked ID and keys remain reserved. The
 administrator cannot remove itself or transfer its role in v1. A failed or
 lost administrator does not block editing or synchronization among peers with
 the current chain. For enrollment or revocation after losing it, recover
@@ -163,9 +177,11 @@ there is none. Cancel the device's sessions immediately. Other peers reject
 that TLS identity as soon as they receive the signed revoke. Peers forward
 only origin-signed changes. A forwarded revoked-origin change is eligible
 only if it belongs to the exact hash-chain prefix ending at the signed cutoff.
-Stage an incomplete prefix under the history byte limit without applying or
-acknowledging it. Request successive batches using a separate durable
-verification offset until the signed cutoff hash matches. A failed match
+Before exchanging ordinary changes in each direction, request missing revoked
+prefixes advertised at their exact signed cutoffs. Request successive batches
+using a separate durable verification offset without applying or acknowledging
+them. After the signed cutoff hash matches, exchange the eligible entries through
+the regular change and receipt flow. A failed match
 discards the stage and pauses that origin. If a peer already applied a later change, quarantine it and dependent
 edits, recompute visible heads from eligible history, and show recovery
 required. Keep the quarantined ciphertext for explicit reconciliation. A revocation

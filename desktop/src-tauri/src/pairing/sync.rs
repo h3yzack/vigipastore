@@ -12,7 +12,7 @@ pub(super) fn status(controller: &Controller, epoch: u64, state: &str) -> Result
     let summary = controller.with_sync(epoch, Vault::sync_status)?;
     let conflicts: Vec<_> = summary.conflicts.iter().map(hex).collect();
     Ok(
-        json!({"state":state,"pending":summary.pending,"lastSuccess":summary.last_success,"conflicts":conflicts}),
+        json!({"state":state,"pending":summary.pending,"lastSuccess":summary.last_success,"conflicts":conflicts,"recoveryRequired":summary.recovery_required}),
     )
 }
 
@@ -55,9 +55,10 @@ impl Run {
         mut channel: Channel,
         membership: Membership,
         hello: SyncHello,
+        generation: u64,
     ) -> Result<(), PairingError> {
         let peer = membership
-            .grants()
+            .active_grants()
             .find(|grant| grant.peer.tls_spki == channel.peer_spki())
             .ok_or(PairingError::Unauthorized)?
             .peer
@@ -65,6 +66,7 @@ impl Run {
         {
             let mut control = self.control.lock().map_err(|_| PairingError::Transport)?;
             if !self.active(&control)
+                || !self.valid_generation(generation)
                 || !control.transfer_ready
                 || control.syncing.contains_key(&peer)
                 || control.syncing.len() >= 4
@@ -77,12 +79,19 @@ impl Run {
         }
         let run = Arc::clone(self);
         std::thread::spawn(move || {
-            let mut backend = Backend { run: &run, peer };
+            let mut backend = Backend {
+                run: &run,
+                peer,
+                generation,
+            };
             let result = backend
                 .access(|v| v.sync_membership(&membership))
                 .and_then(|_| sync_on_mac(&mut channel, &membership, hello, &mut backend))
                 .and_then(|_| backend.access(|v| v.sync_finished(peer)));
             let mut control = run.control.lock().unwrap();
+            if !run.valid_generation(generation) {
+                return;
+            }
             control.syncing.remove(&peer);
             control.sync_error = match result {
                 Ok(()) => None,
@@ -97,24 +106,23 @@ impl Run {
 struct Backend<'a> {
     run: &'a Run,
     peer: [u8; 16],
+    generation: u64,
 }
 impl Backend<'_> {
     fn access<T>(
         &self,
         op: impl FnOnce(&Vault) -> vigipastore_core::Result<T>,
     ) -> Result<T, PairingError> {
-        if !self
-            .run
-            .control
-            .lock()
-            .is_ok_and(|control| self.run.active(&control))
-        {
-            return Err(PairingError::Unauthorized);
-        }
         self.run
             .controller
-            .with_sync(self.run.epoch, op)
+            .with_sync(self.run.epoch, |vault| {
+                if !self.run.valid_generation(self.generation) {
+                    return Err(vigipastore_core::Error::Cancelled);
+                }
+                op(vault)
+            })
             .map_err(|e| match e.as_str() {
+                "Cancelled" | "Locked" => PairingError::Unauthorized,
                 "IntegrityFailed" => PairingError::Reconciliation,
                 _ => PairingError::Transport,
             })
@@ -122,6 +130,17 @@ impl Backend<'_> {
 }
 
 impl SyncBackend for Backend<'_> {
+    fn revoked_offset(&mut self, origin: [u8; 16]) -> Result<u64, PairingError> {
+        self.access(|v| v.sync_revoked_offset(origin))
+    }
+    fn stage_revoked(
+        &mut self,
+        origin: [u8; 16],
+        first: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<(), PairingError> {
+        self.access(|v| v.sync_stage_revoked(origin, first, entries))
+    }
     fn cursors(&mut self) -> Result<Vec<Cursor>, PairingError> {
         self.access(Vault::sync_cursors)
     }

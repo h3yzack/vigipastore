@@ -64,6 +64,22 @@ impl Transcript {
         )
     }
 
+    pub(crate) fn prove_identity(&self, key: &SigningKey) -> Result<[u8; 64], PairingError> {
+        sign(
+            key,
+            self.phone.signing_key,
+            &self.challenge_bytes("vpg-pair-identity-1"),
+        )
+    }
+
+    pub(crate) fn verify_identity(&self, signature: [u8; 64]) -> Result<(), PairingError> {
+        verify(
+            self.phone.signing_key,
+            &self.challenge_bytes("vpg-pair-identity-1"),
+            signature,
+        )
+    }
+
     pub fn approve(&self, key: &SigningKey) -> Result<[u8; 64], PairingError> {
         sign(key, self.phone.signing_key, &self.approval_bytes())
     }
@@ -158,12 +174,16 @@ mod tests {
         let original = Transcript::new(&invitation, phone, "Test phone", [5; 32]).unwrap();
         let challenge = original.challenge(&mac_key).unwrap();
         let approval = original.approve(&phone_key).unwrap();
+        let proof = original.prove_identity(&phone_key).unwrap();
         original.verify_challenge(challenge).unwrap();
         original.verify_approval(approval).unwrap();
+        original.verify_identity(proof).unwrap();
+        assert!(original.verify_approval(proof).is_err());
         assert_eq!(original.display_code().len(), 8);
         assert!(original.approve(&mac_key).is_err());
         let reconnect = Transcript::new(&invitation, phone, "Test phone", [6; 32]).unwrap();
         assert!(reconnect.verify_challenge(challenge).is_err());
+        assert!(reconnect.verify_identity(proof).is_err());
         assert!(reconnect.verify_approval(approval).is_err());
         phone.tls_spki = [9; 32];
         let changed_phone = Transcript::new(&invitation, phone, "Test phone", [5; 32]).unwrap();

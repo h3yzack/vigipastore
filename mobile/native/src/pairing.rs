@@ -23,11 +23,20 @@ pub enum PairingStage {
     Pending,
     Paired,
     Connected,
+    Disconnected,
+    RemovalPending,
     Failed,
     Downloading { received: u64, total: u64 },
     TransferReady,
     TransferWaiting,
     TransferFailed,
+}
+
+#[derive(uniffi::Enum)]
+pub enum EnrollmentOutcome {
+    Paired,
+    AlreadyPaired,
+    Incomplete,
 }
 
 #[derive(Default)]
@@ -65,6 +74,7 @@ impl MobilePairing {
             Some(bytes) => match PhoneState::decode(&bytes) {
                 Ok(state) if state.verified => PairingStage::Paired,
                 Ok(_) => PairingStage::Pending,
+                Err(PairingError::Removed) => PairingStage::Disconnected,
                 Err(_) => PairingStage::Failed,
             },
         }
@@ -103,21 +113,39 @@ impl MobilePairing {
         generation: u64,
         qr: String,
         model: String,
+        saved: Option<Vec<u8>>,
         storage: Box<dyn ProtectedPairingStorage>,
-    ) -> bool {
+    ) -> EnrollmentOutcome {
         let qr = Zeroizing::new(qr);
+        let saved = saved.map(Zeroizing::new);
         if !self.begin(generation) {
-            return false;
+            return EnrollmentOutcome::Incomplete;
         };
         let mut pending = false;
+        let mut already_paired = false;
         let result = (|| {
+            let previous = match saved {
+                Some(bytes) => match PhoneState::decode(&bytes) {
+                    Ok(state) => {
+                        already_paired = true;
+                        Some(state)
+                    }
+                    Err(PairingError::Removed) => return Err(PairingError::AlreadyPaired),
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
             let invite = Invitation::parse(&qr)?;
             let group = Group {
                 id: invite.group,
                 vault: invite.vault,
                 administrator: invite.mac,
             };
-            let keys = DeviceKeys::generate()?;
+            let (keys, name) = match previous {
+                Some(state) if state.group == group => (state.keys, state.grant.name),
+                Some(_) => return Err(PairingError::AlreadyPaired),
+                None => (DeviceKeys::generate()?, pairing_device_name(model)),
+            };
             let mut channel = Channel::connect(
                 invite.endpoint,
                 TlsMode::Pair,
@@ -129,9 +157,12 @@ impl MobilePairing {
                 &mut channel,
                 &invite,
                 keys.peer(),
-                pairing_device_name(model),
+                name,
                 keys.signing(),
                 |code, grant| {
+                    if already_paired {
+                        return Err(PairingError::AlreadyPaired);
+                    }
                     self.confirm(generation, code)?;
                     let encoded =
                         PhoneState::encode_approval(&keys, invite.endpoint, &group, grant)?;
@@ -150,7 +181,7 @@ impl MobilePairing {
             };
             self.persist(generation, &*storage, verified.encode()?)
         })();
-        self.finish(
+        if self.finish(
             generation,
             result.is_ok(),
             PairingStage::Paired,
@@ -159,7 +190,13 @@ impl MobilePairing {
             } else {
                 PairingStage::Failed
             },
-        )
+        ) {
+            EnrollmentOutcome::Paired
+        } else if already_paired || result == Err(PairingError::AlreadyPaired) {
+            EnrollmentOutcome::AlreadyPaired
+        } else {
+            EnrollmentOutcome::Incomplete
+        }
     }
 
     pub fn reconnect(
@@ -174,20 +211,25 @@ impl MobilePairing {
         };
         let result = (|| {
             let mut state = PhoneState::decode(&bytes)?;
-            self.authorized_channel(generation, &mut state, &*storage)?;
+            self.authorized_channel(generation, &mut state, &*storage, |_| {})?;
             Ok::<_, PairingError>(())
         })();
         self.finish(
             generation,
             result.is_ok(),
             PairingStage::Connected,
-            PairingStage::Failed,
+            removal_stage(&result).unwrap_or(PairingStage::Failed),
         )
     }
 
     pub fn is_verified(&self, bytes: Vec<u8>) -> bool {
         let bytes = Zeroizing::new(bytes);
-        PhoneState::decode(&bytes).is_ok_and(|state| state.verified)
+        PhoneState::decode_with_removal(&bytes).is_ok_and(|(state, _)| state.verified)
+    }
+
+    pub fn is_disconnected(&self, bytes: Vec<u8>) -> bool {
+        let bytes = Zeroizing::new(bytes);
+        matches!(PhoneState::decode(&bytes), Err(PairingError::Removed))
     }
 }
 
@@ -197,6 +239,7 @@ impl MobilePairing {
         generation: u64,
         state: &mut PhoneState,
         storage: &dyn ProtectedPairingStorage,
+        on_removed: impl Fn(bool),
     ) -> Result<(Channel, vigipastore_pairing::Membership), PairingError> {
         let mut channel = Channel::connect(
             state.endpoint,
@@ -206,6 +249,17 @@ impl MobilePairing {
         )?;
         self.admit(generation, &channel)?;
         let current = verify_membership(&mut channel, &state.group, &state.grant, state.tip)?;
+        if current.revocation(state.grant.peer.id).is_some() {
+            let evidence = state.encode_removed(&current)?;
+            on_removed(false);
+            // A valid signed removal remains authoritative if the app was
+            // backgrounded after receiving it. Never proceed with data sync.
+            if !storage.save(evidence.to_vec()) {
+                return Err(PairingError::RemovalStorageUnavailable);
+            }
+            on_removed(true);
+            return Err(PairingError::Removed);
+        }
         if state.tip != Some(current.tip()) {
             state.verified = true;
             state.tip = Some(current.tip());
@@ -286,6 +340,14 @@ impl MobilePairing {
         }
         attempt.stage = Some(if success { completed } else { failed });
         success
+    }
+}
+
+pub(crate) fn removal_stage<T>(result: &Result<T, PairingError>) -> Option<PairingStage> {
+    match result {
+        Err(PairingError::Removed) => Some(PairingStage::Disconnected),
+        Err(PairingError::RemovalStorageUnavailable) => Some(PairingStage::RemovalPending),
+        _ => None,
     }
 }
 

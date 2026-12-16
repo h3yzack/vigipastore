@@ -516,8 +516,12 @@ test("Devices shows the paired model, local pairing time, and missing legacy dat
   );
   vi.mocked(pairingRequest).mockResolvedValue({
     devices: [
-      { name: "Example Phone", pairedAt: Date.parse("2026-12-14T03:00:00Z") },
-      { name: "Android phone", pairedAt: null },
+      {
+        id: "first",
+        name: "Example Phone",
+        pairedAt: Date.parse("2026-12-14T03:00:00Z"),
+      },
+      { id: "second", name: "Android phone", pairedAt: null },
     ],
     interfaces: [],
     ready: true,
@@ -539,7 +543,7 @@ test("pairing confirmation discloses automatic backup and preparation takes no p
     operation.kind === "status" ? { ...status, locked: false } : [],
   );
   const pairing = {
-    devices: [{ name: "Example Phone", pairedAt: null }],
+    devices: [{ id: "first", name: "Example Phone", pairedAt: null }],
     interfaces: [],
     ready: true,
   };

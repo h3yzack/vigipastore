@@ -23,6 +23,17 @@ pub trait SyncBackend {
     fn commit(&mut self, entries: &[Vec<u8>]) -> Result<usize, PairingError>;
     /// Record a verified peer receipt idempotently, without pruning.
     fn acknowledge(&mut self, cursor: Cursor) -> Result<(), PairingError>;
+    fn revoked_offset(&mut self, _origin: [u8; 16]) -> Result<u64, PairingError> {
+        Err(PairingError::Reconciliation)
+    }
+    fn stage_revoked(
+        &mut self,
+        _origin: [u8; 16],
+        _first: u64,
+        _entries: &[Vec<u8>],
+    ) -> Result<(), PairingError> {
+        Err(PairingError::Reconciliation)
+    }
 }
 
 /// Call after verify_membership on an initialized phone.
@@ -49,7 +60,7 @@ pub fn sync_on_mac(
 ) -> Result<(), PairingError> {
     if channel.mode() != TlsMode::Reconnect
         || !membership
-            .grants()
+            .active_grants()
             .any(|grant| grant.peer.tls_spki == channel.peer_spki())
     {
         return Err(PairingError::Unauthorized);
@@ -91,9 +102,15 @@ fn exchange(
         };
         let remote = std::mem::take(&mut peer.cursors);
         if peer != current_hello(membership)
-            || remote
-                .iter()
-                .any(|c| membership.authorized_peer(c.origin, peer.index).is_none())
+            || local.iter().chain(&remote).any(|cursor| {
+                if let Some(cutoff) = membership.revocation(cursor.origin) {
+                    cursor.counter != cutoff.cutoff_counter || cursor.hash != cutoff.cutoff_hash
+                } else {
+                    membership
+                        .authorized_peer(cursor.origin, peer.index)
+                        .is_none()
+                }
+            })
         {
             return Err(PairingError::Unauthorized);
         }
@@ -124,10 +141,14 @@ fn exchange(
         // received changes or race a new edit into the second direction.
         if mac {
             send_hello(channel)?;
+            stage_cutoffs(channel, backend, membership, &remote, &local, true)?;
             transfer(channel, backend, &remote, &local, true)?;
+            stage_cutoffs(channel, backend, membership, &local, &remote, false)?;
             transfer(channel, backend, &local, &remote, false)
         } else {
+            stage_cutoffs(channel, backend, membership, &local, &remote, false)?;
             transfer(channel, backend, &local, &remote, false)?;
+            stage_cutoffs(channel, backend, membership, &remote, &local, true)?;
             transfer(channel, backend, &remote, &local, true)
         }
     })();
@@ -154,11 +175,7 @@ impl Range {
         (self.target.counter + 1 - self.first).min(u64::from(MAX_BATCH)) as u8
     }
 
-    fn receive(
-        &self,
-        channel: &mut (impl Read + Write),
-        backend: &mut impl SyncBackend,
-    ) -> Result<usize, PairingError> {
+    fn pull(&self, channel: &mut (impl Read + Write)) -> Result<Vec<Vec<u8>>, PairingError> {
         Message::ChangeRequest {
             origin: self.target.origin,
             first: self.first,
@@ -184,6 +201,17 @@ impl Range {
         {
             return Err(PairingError::Reconciliation);
         }
+        Ok(entries)
+    }
+
+    fn receive(
+        &self,
+        channel: &mut (impl Read + Write),
+        backend: &mut impl SyncBackend,
+    ) -> Result<usize, PairingError> {
+        let entries = self.pull(channel)?;
+        let origin = self.target.origin;
+        let first = self.first;
         let committed = match backend.commit(&entries) {
             Err(PairingError::MissingDependency) => 0,
             result => result?,
@@ -221,30 +249,7 @@ impl Range {
         if origin != self.target.origin || first != self.first || max_count > self.limit() {
             return Err(PairingError::Invalid);
         }
-        let mut entries = backend.read_range(origin, first, max_count)?;
-        if entries.is_empty() || entries.len() > usize::from(max_count) {
-            return Err(PairingError::Invalid);
-        }
-        let mut size = entries.iter().map(Vec::len).sum::<usize>();
-        // CBOR [1,13,[origin,first,entries]] including the two array headers,
-        // the byte-string origin and shortest integer/array encodings.
-        while !entries.is_empty()
-            && size + 21 + minicbor::len(first) + minicbor::len(entries.len()) > MAX_FRAME
-        {
-            size -= entries.pop().unwrap().len();
-        }
-        if entries.is_empty() {
-            return Err(PairingError::Invalid);
-        }
-        let batch = Message::ChangeBatch {
-            origin,
-            first,
-            entries,
-        };
-        batch.write(channel)?;
-        let Message::ChangeBatch { entries, .. } = batch else {
-            unreachable!()
-        };
+        let entries = send_batch(channel, backend, origin, first, max_count)?;
         match read(channel)? {
             Message::DurableAck(cursor) => {
                 if cursor.origin != origin
@@ -265,6 +270,90 @@ impl Range {
             _ => Err(PairingError::Invalid),
         }
     }
+}
+
+fn send_batch(
+    channel: &mut (impl Read + Write),
+    backend: &mut impl SyncBackend,
+    origin: [u8; 16],
+    first: u64,
+    max_count: u8,
+) -> Result<Vec<Vec<u8>>, PairingError> {
+    let mut entries = backend.read_range(origin, first, max_count)?;
+    if entries.is_empty() || entries.len() > usize::from(max_count) {
+        return Err(PairingError::Invalid);
+    }
+    let mut size = entries.iter().map(Vec::len).sum::<usize>();
+    // CBOR [1,13,[origin,first,entries]] including the two array headers,
+    // the byte-string origin and shortest integer/array encodings.
+    while !entries.is_empty()
+        && size + 21 + minicbor::len(first) + minicbor::len(entries.len()) > MAX_FRAME
+    {
+        size -= entries.pop().unwrap().len();
+    }
+    if entries.is_empty() {
+        return Err(PairingError::Invalid);
+    }
+    let batch = Message::ChangeBatch {
+        origin,
+        first,
+        entries,
+    };
+    batch.write(channel)?;
+    let Message::ChangeBatch { entries, .. } = batch else {
+        unreachable!()
+    };
+    Ok(entries)
+}
+
+// Both endpoints derive this preflight from their frozen cursors. It moves
+// signed proof into staging without acknowledging or applying record changes.
+fn stage_cutoffs(
+    channel: &mut (impl Read + Write),
+    backend: &mut impl SyncBackend,
+    membership: &Membership,
+    source: &[Cursor],
+    destination: &[Cursor],
+    receiving: bool,
+) -> Result<(), PairingError> {
+    for &target in source.iter().filter(|cursor| {
+        membership.revocation(cursor.origin).is_some() && tip(destination, cursor) < cursor.counter
+    }) {
+        if receiving {
+            let offset = backend.revoked_offset(target.origin)?;
+            let mut first = (offset + 1).min(target.counter);
+            while first <= target.counter {
+                let entries = Range { target, first }.pull(channel)?;
+                backend.stage_revoked(target.origin, first, &entries)?;
+                first += entries.len() as u64;
+            }
+        } else {
+            let mut expected = None;
+            loop {
+                let Message::ChangeRequest {
+                    origin,
+                    first,
+                    max_count,
+                } = read(channel)?
+                else {
+                    return Err(PairingError::Invalid);
+                };
+                if origin != target.origin
+                    || first > target.counter
+                    || expected.is_some_and(|previous| previous != first)
+                    || max_count > (Range { target, first }).limit()
+                {
+                    return Err(PairingError::Invalid);
+                }
+                let count = send_batch(channel, backend, origin, first, max_count)?.len() as u64;
+                if first + count > target.counter {
+                    break;
+                }
+                expected = Some(first + count);
+            }
+        }
+    }
+    Ok(())
 }
 
 // Both peers walk the same sorted ranges. One batch per origin per pass
@@ -318,6 +407,7 @@ mod tests {
         history: History,
         rows: BTreeMap<[u8; 16], Vec<Vec<u8>>>,
         receipts: Vec<Cursor>,
+        staged: Vec<Vec<u8>>,
         blocked: bool,
     }
 
@@ -327,6 +417,7 @@ mod tests {
                 history: History::new(membership.clone()),
                 rows: BTreeMap::new(),
                 receipts: Vec::new(),
+                staged: Vec::new(),
                 blocked: false,
             }
         }
@@ -389,6 +480,21 @@ mod tests {
                     .push(entry.clone());
             }
             Ok(entries.len())
+        }
+        fn revoked_offset(&mut self, _origin: [u8; 16]) -> Result<u64, PairingError> {
+            Ok(self.staged.len() as u64)
+        }
+        fn stage_revoked(
+            &mut self,
+            _origin: [u8; 16],
+            first: u64,
+            entries: &[Vec<u8>],
+        ) -> Result<(), PairingError> {
+            if first != self.staged.len() as u64 + 1 {
+                return Err(PairingError::Invalid);
+            }
+            self.staged.extend_from_slice(entries);
+            Ok(())
         }
         fn acknowledge(&mut self, cursor: Cursor) -> Result<(), PairingError> {
             self.receipts.push(cursor);
@@ -524,6 +630,65 @@ mod tests {
             Ok(Message::ChangeRequest { first: 2, .. })
         ));
         assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn cutoff_preflight_resumes_staging_without_sending_a_receipt() {
+        let (admin, phone, _, membership) = setup();
+        let origin = phone.peer().id;
+        let mut sender = Store::new(&membership);
+        sender.sign(&phone, 1);
+        sender.sign(&phone, 2);
+        let target = sender.cursors().unwrap()[0];
+        let updated = membership
+            .propose_revoke(
+                crate::Revoke {
+                    device: origin,
+                    cutoff_counter: target.counter,
+                    cutoff_hash: target.hash,
+                },
+                admin.signing(),
+            )
+            .unwrap();
+        sender.history.extend_membership(updated.clone()).unwrap();
+        let mut receiver = Store::new(&updated);
+        let bytes = &sender.rows[&origin];
+        receiver.staged.push(bytes[0].clone());
+        let mut script = Script::default();
+        Message::ChangeBatch {
+            origin,
+            first: 2,
+            entries: vec![bytes[1].clone()],
+        }
+        .write(script.input.get_mut())
+        .unwrap();
+
+        stage_cutoffs(&mut script, &mut receiver, &updated, &[target], &[], true).unwrap();
+        assert_eq!(receiver.staged, *bytes);
+        assert_eq!(receiver.history.tip(origin).0, 0);
+        let mut sent = script.output.as_slice();
+        assert!(matches!(
+            Message::read(&mut sent),
+            Ok(Message::ChangeRequest { first: 2, .. })
+        ));
+        assert!(sent.is_empty());
+
+        let mut script = Script::default();
+        Message::ChangeRequest {
+            origin,
+            first: 2,
+            max_count: 1,
+        }
+        .write(script.input.get_mut())
+        .unwrap();
+        stage_cutoffs(&mut script, &mut sender, &updated, &[target], &[], false).unwrap();
+        let mut sent = script.output.as_slice();
+        assert!(matches!(
+            Message::read(&mut sent),
+            Ok(Message::ChangeBatch { first: 2, .. })
+        ));
+        assert!(sent.is_empty());
+        assert!(sender.receipts.is_empty());
     }
 
     #[test]

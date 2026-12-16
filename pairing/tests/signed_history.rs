@@ -356,3 +356,98 @@ fn a_third_offline_edit_remains_concurrent_with_a_resolution_in_either_order() {
     assert!(restored.rows.is_empty());
     assert_eq!(restored.history.heads(&id), a.heads(&id));
 }
+
+#[test]
+fn removal_keeps_the_cutoff_and_quarantines_only_record_dependencies() {
+    let (admin, phone, _, admitted) = setup();
+    let remaining = DeviceKeys::generate().unwrap();
+    let membership = admitted
+        .propose_grant(
+            Grant {
+                peer: remaining.peer(),
+                name: "Second phone".into(),
+                transcript_hash: [13; 32],
+            },
+            admin.signing(),
+        )
+        .unwrap();
+    let removed = phone.peer().id;
+    let mut history = History::new(membership.clone());
+    let record = [11; 16];
+    let other = [12; 16];
+    let payload = Some(([6; 24], &[7; 32][..]));
+    let first = history.sign(record, payload, &phone).unwrap();
+    let cutoff_hash = history.tip(removed).1;
+    let excluded = history.sign(record, payload, &phone).unwrap();
+    let dependent = history.sign(record, payload, &remaining).unwrap();
+    let independent = history.sign(other, payload, &remaining).unwrap();
+    let removed_membership = membership
+        .propose_revoke(
+            vigipastore_pairing::Revoke {
+                device: removed,
+                cutoff_counter: 1,
+                cutoff_hash,
+            },
+            admin.signing(),
+        )
+        .unwrap();
+
+    history
+        .extend_membership(removed_membership.clone())
+        .unwrap();
+    assert_eq!(history.tip(removed).0, 2);
+    assert_eq!(history.admitted_tip(removed), (1, cutoff_hash));
+    assert_eq!(history.heads(&record), &[(removed, 1)]);
+    assert_eq!(history.heads(&other), &[(remaining.peer().id, 2)]);
+    assert!(!history.eligible((removed, 2)));
+    assert!(!history.eligible((remaining.peer().id, 1)));
+    assert!(history.has_quarantine());
+    assert!(history.sign(record, payload, &phone).is_err());
+
+    let mut fresh = History::new(removed_membership);
+    fresh.replay(&first).unwrap();
+    fresh.replay(&dependent).unwrap();
+    fresh.replay(&independent).unwrap();
+    assert_eq!(fresh.heads(&record), history.heads(&record));
+    assert_eq!(fresh.heads(&other), history.heads(&other));
+    assert_eq!(
+        fresh.tip(remaining.peer().id),
+        history.tip(remaining.peer().id)
+    );
+    assert!(fresh.known_hash(removed, 2).is_none());
+    history.replay(&excluded).unwrap();
+    assert_eq!(history.heads(&record), &[(removed, 1)]);
+    // After learning the removal, the remaining device can edit the eligible
+    // version of the affected record without depending on its quarantined edit.
+    let repair = history.sign(record, payload, &remaining).unwrap();
+    fresh.replay(&repair).unwrap();
+    assert_eq!(fresh.heads(&record), &[(remaining.peer().id, 3)]);
+}
+
+#[test]
+fn bootstrap_requires_the_exact_administrator_signed_cutoff() {
+    let (admin, phone, _, membership) = setup();
+    let mut history = History::new(membership.clone());
+    let origin = phone.peer().id;
+    let payload = Some(([7; 24], &[9; 32][..]));
+    let records = [[21; 16], [22; 16]];
+    let first = history.sign(records[0], payload, &phone).unwrap();
+    let second = history.sign(records[1], payload, &phone).unwrap();
+    let cutoff = history.tip(origin);
+    let membership = membership
+        .propose_revoke(
+            vigipastore_pairing::Revoke {
+                device: origin,
+                cutoff_counter: cutoff.0,
+                cutoff_hash: cutoff.1,
+            },
+            admin.signing(),
+        )
+        .unwrap();
+    let full = encode_bootstrap(&membership, &HEADER, &WRAPPED, &[&first, &second]).unwrap();
+    let package = decode_bootstrap(&full, membership.group()).unwrap();
+    assert_eq!(package.rows.len(), 2);
+    assert_eq!(package.history.admitted_tip(origin), cutoff);
+    let truncated = encode_bootstrap(&membership, &HEADER, &WRAPPED, &[&first]).unwrap();
+    assert!(decode_bootstrap(&truncated, membership.group()).is_err());
+}

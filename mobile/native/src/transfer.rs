@@ -12,7 +12,7 @@ use vigipastore_pairing::{
 use zeroize::Zeroizing;
 
 use crate::{
-    pairing::{MobilePairing, PairingStage, ProtectedPairingStorage},
+    pairing::{removal_stage, MobilePairing, PairingStage, ProtectedPairingStorage},
     tracking::{enable_local_edits, ProtectedCheckpoint},
     MobileVault,
 };
@@ -24,6 +24,8 @@ type Tip = (u8, [u8; 32]);
 pub enum TransferOutcome {
     Ready,
     Installed,
+    Removed,
+    RemovalStorageUnavailable,
     WrongPassword,
     Retry,
 }
@@ -135,7 +137,8 @@ impl MobilePairing {
                 return Err(PairingError::Unauthorized);
             }
             let mut state = PhoneState::decode(&bytes)?;
-            let (mut channel, _) = self.authorized_channel(generation, &mut state, &*storage)?;
+            let (mut channel, _) =
+                self.authorized_channel(generation, &mut state, &*storage, |_| {})?;
             let tip = state.tip.ok_or(PairingError::Unauthorized)?;
             let resume = stage.load(state.group.id, tip);
             if resume.is_none() {
@@ -165,19 +168,19 @@ impl MobilePairing {
             }
             Ok(())
         })();
-        if self.generation() == generation
-            && matches!(
-                result,
-                Err(PairingError::Unauthorized | PairingError::Invalid | PairingError::Expired)
-            )
+        if removal_stage(&result).is_some()
+            || self.generation() == generation
+                && matches!(
+                    result,
+                    Err(PairingError::Unauthorized | PairingError::Invalid | PairingError::Expired)
+                )
         {
             stage.clear();
         }
-        let failure = if result == Err(PairingError::Busy) {
-            PairingStage::TransferWaiting
-        } else {
-            PairingStage::TransferFailed
-        };
+        let failure = removal_stage(&result).unwrap_or(match result {
+            Err(PairingError::Busy) => PairingStage::TransferWaiting,
+            _ => PairingStage::TransferFailed,
+        });
         if self.finish(
             generation,
             result.is_ok(),
@@ -185,6 +188,10 @@ impl MobilePairing {
             failure,
         ) {
             TransferOutcome::Ready
+        } else if result == Err(PairingError::Removed) {
+            TransferOutcome::Removed
+        } else if result == Err(PairingError::RemovalStorageUnavailable) {
+            TransferOutcome::RemovalStorageUnavailable
         } else {
             TransferOutcome::Retry
         }
@@ -208,7 +215,14 @@ impl MobilePairing {
         let stage = Stage::new(directory);
         stage.clear_if_expired();
         let result = (|| {
-            let mut state = PhoneState::decode(&bytes).map_err(|_| TransferOutcome::Retry)?;
+            let mut state = PhoneState::decode(&bytes).map_err(|error| {
+                if error == PairingError::Removed {
+                    stage.clear();
+                    TransferOutcome::Removed
+                } else {
+                    TransferOutcome::Retry
+                }
+            })?;
             let tip = state.tip.ok_or(TransferOutcome::Retry)?;
             let (offer, offset) = stage
                 .load(state.group.id, tip)
@@ -270,8 +284,19 @@ impl MobilePairing {
                 Err(_) => return Err(TransferOutcome::Retry),
             };
             let (mut channel, _) = self
-                .authorized_channel(generation, &mut state, &*storage)
+                .authorized_channel(generation, &mut state, &*storage, |_| {})
                 .map_err(|error| {
+                    if matches!(
+                        error,
+                        PairingError::Removed | PairingError::RemovalStorageUnavailable
+                    ) {
+                        stage.clear();
+                        return if error == PairingError::Removed {
+                            TransferOutcome::Removed
+                        } else {
+                            TransferOutcome::RemovalStorageUnavailable
+                        };
+                    }
                     if error == PairingError::Unauthorized && self.generation() == generation {
                         stage.clear();
                     }
@@ -319,10 +344,11 @@ impl MobilePairing {
             }
             Ok(())
         })();
-        let failure = if result == Err(TransferOutcome::WrongPassword) {
-            PairingStage::TransferReady
-        } else {
-            PairingStage::TransferFailed
+        let failure = match result {
+            Err(TransferOutcome::WrongPassword) => PairingStage::TransferReady,
+            Err(TransferOutcome::Removed) => PairingStage::Disconnected,
+            Err(TransferOutcome::RemovalStorageUnavailable) => PairingStage::RemovalPending,
+            _ => PairingStage::TransferFailed,
         };
         self.finish(generation, result.is_ok(), PairingStage::Connected, failure);
         result.map_or_else(|error| error, |()| TransferOutcome::Installed)
@@ -351,15 +377,18 @@ impl MobilePairing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sync::SyncOutcome, tests::TestCheckpoint, Outcome, RecordInput};
+    use crate::{
+        pairing::EnrollmentOutcome, sync::SyncOutcome, tests::TestCheckpoint, Outcome, RecordInput,
+    };
     use std::{
         net::{TcpListener, UdpSocket},
         sync::{Arc, Mutex},
     };
     use vigipastore_core::{KdfParams, Record, RecoveredVault, Vault};
     use vigipastore_pairing::{
-        envelope_hash, send_requested_transfer, serve_membership, sync_on_mac, AdministratorState,
-        Channel, Cursor, DeviceKeys, Grant, SyncBackend,
+        enroll_on_mac, envelope_hash, send_requested_transfer, serve_membership, sync_on_mac,
+        AdministratorState, Channel, Cursor, DeviceKeys, Enrollment, Grant, Invitation, Revoke,
+        SyncBackend,
     };
 
     #[derive(Clone, Default)]
@@ -375,6 +404,15 @@ mod tests {
     impl ProtectedState {
         fn read(&self) -> Vec<u8> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct InterruptedRemoval(Arc<Mutex<Vec<u8>>>);
+
+    impl ProtectedPairingStorage for InterruptedRemoval {
+        fn save(&self, bytes: Vec<u8>) -> bool {
+            *self.0.lock().unwrap() = bytes;
+            false
         }
     }
 
@@ -407,6 +445,21 @@ mod tests {
         fn acknowledge(&mut self, cursor: Cursor) -> Result<(), PairingError> {
             self.0
                 .sync_ack(self.1, cursor)
+                .map_err(|_| PairingError::Invalid)
+        }
+        fn revoked_offset(&mut self, origin: [u8; 16]) -> Result<u64, PairingError> {
+            self.0
+                .sync_revoked_offset(origin)
+                .map_err(|_| PairingError::Invalid)
+        }
+        fn stage_revoked(
+            &mut self,
+            origin: [u8; 16],
+            first: u64,
+            entries: &[Vec<u8>],
+        ) -> Result<(), PairingError> {
+            self.0
+                .sync_stage_revoked(origin, first, entries)
                 .map_err(|_| PairingError::Invalid)
         }
     }
@@ -522,6 +575,50 @@ mod tests {
             .to_vec()
         ));
         let pairing = MobilePairing::new();
+        let invitation = Invitation::new(
+            membership.group().id,
+            membership.group().vault,
+            membership.group().administrator,
+            endpoint,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let qr = invitation.qr().unwrap().to_string();
+        let saved = protected.read();
+        std::thread::scope(|threads| {
+            let mut enrollment = Enrollment::new(invitation);
+            let mut unchanged = membership.clone();
+            let listener = &listener;
+            let admin = &admin;
+            let server = threads.spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let mut channel =
+                    Channel::accept(socket, admin.keys().tls(), true, vec![]).unwrap();
+                assert_eq!(
+                    enroll_on_mac(
+                        &mut channel,
+                        &mut enrollment,
+                        admin.keys().signing(),
+                        &mut unchanged,
+                        |_, _| panic!("duplicate asked the Mac for approval"),
+                        |_| panic!("duplicate wrote Mac membership"),
+                    ),
+                    Err(PairingError::AlreadyPaired)
+                );
+            });
+            assert!(matches!(
+                pairing.pair(
+                    pairing.generation(),
+                    qr,
+                    "Test phone".into(),
+                    Some(protected.read()),
+                    Box::new(protected.clone()),
+                ),
+                EnrollmentOutcome::AlreadyPaired
+            ));
+            server.join().unwrap();
+        });
+        assert_eq!(protected.read(), saved);
         std::thread::scope(|threads| {
             let server = threads.spawn(|| {
                 for _ in 0..2 {
@@ -706,5 +803,149 @@ mod tests {
         );
         assert!(vault.sync_status().unwrap().conflicts.is_empty());
         assert_eq!(imported.sync_status().unwrap().unwrap().pending, 0);
+
+        let active_pairing = protected.read();
+        std::thread::scope(|threads| {
+            let server = threads.spawn(|| drop(listener.accept().unwrap()));
+            assert!(matches!(
+                pairing.sync_now(
+                    pairing.generation(),
+                    Arc::clone(&imported),
+                    protected.read(),
+                    Box::new(protected.clone())
+                ),
+                SyncOutcome::Offline
+            ));
+            server.join().unwrap();
+        });
+        assert_eq!(protected.read(), active_pairing);
+        assert!(matches!(imported.status(), Outcome::Unlocked));
+
+        let pending = imported.read_record(id.clone()).unwrap();
+        imported
+            .save_record(
+                Some(id.clone()),
+                RecordInput {
+                    title: "Local edit after last sync".into(),
+                    ..pending.fields
+                },
+            )
+            .unwrap();
+        let cutoff = vault
+            .sync_cursors()
+            .unwrap()
+            .into_iter()
+            .find(|cursor| cursor.origin == grant.peer.id)
+            .unwrap();
+        let removed = membership
+            .propose_revoke(
+                Revoke {
+                    device: grant.peer.id,
+                    cutoff_counter: cutoff.counter,
+                    cutoff_hash: cutoff.hash,
+                },
+                admin.keys().signing(),
+            )
+            .unwrap();
+        let pending_evidence = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|threads| {
+            let server = threads.spawn(|| {
+                let (socket, _) = listener.accept().unwrap();
+                let mut channel =
+                    Channel::accept(socket, admin.keys().tls(), false, vec![grant.peer.tls_spki])
+                        .unwrap();
+                assert_eq!(
+                    serve_membership(&mut channel, &removed),
+                    Err(PairingError::Removed)
+                );
+                assert!(Message::read(&mut channel).is_err());
+            });
+            assert!(matches!(
+                pairing.sync_now(
+                    pairing.generation(),
+                    Arc::clone(&imported),
+                    protected.read(),
+                    Box::new(InterruptedRemoval(Arc::clone(&pending_evidence)))
+                ),
+                SyncOutcome::RemovalStorageUnavailable
+            ));
+            server.join().unwrap();
+        });
+        assert!(matches!(imported.status(), Outcome::UnlockedRemovalPending));
+        assert!(imported.is_read_only());
+        assert!(imported.delete_record(id.clone()).is_err());
+        assert_eq!(protected.read(), active_pairing);
+        assert!(matches!(
+            pairing.sync_now(
+                pairing.generation(),
+                Arc::clone(&imported),
+                protected.read(),
+                Box::new(protected.clone())
+            ),
+            SyncOutcome::RemovalStorageUnavailable
+        ));
+        let evidence = std::mem::take(&mut *pending_evidence.lock().unwrap());
+        assert!(protected.save(evidence));
+        imported.confirm_saved_removal(protected.read());
+        assert!(pairing.is_disconnected(protected.read()));
+        assert!(pairing.is_verified(protected.read()));
+        assert!(matches!(imported.status(), Outcome::UnlockedDisconnected));
+        assert!(imported.is_read_only());
+        assert!(imported.delete_record(id.clone()).is_err());
+        assert!(matches!(
+            pairing.sync_now(
+                pairing.generation(),
+                Arc::clone(&imported),
+                active_pairing,
+                Box::new(protected.clone())
+            ),
+            SyncOutcome::Removed
+        ));
+        let disconnected = MobilePairing::new();
+        assert!(matches!(
+            disconnected.stage(Some(protected.read())),
+            PairingStage::Disconnected
+        ));
+        imported.lock();
+        let restarted = MobileVault::new(directory.into());
+        assert!(matches!(
+            restarted.unlock(
+                password.into(),
+                Some(protected.read()),
+                Box::new(checkpoint.clone())
+            ),
+            Outcome::UnlockedDisconnected
+        ));
+        assert_eq!(
+            restarted.read_record(id.clone()).unwrap().fields.title,
+            "Local edit after last sync"
+        );
+        assert!(restarted.delete_record(id).is_err());
+        assert_eq!(
+            vault.record(record_id).unwrap().record.title,
+            "Edited offline"
+        );
+
+        let recovery = tempfile::tempdir().unwrap();
+        let restored = MobileVault::new(recovery.path().to_str().unwrap().into());
+        restored
+            .restore_backup(
+                backup_path.to_str().unwrap().into(),
+                password.into(),
+                restored.backup_generation(),
+            )
+            .unwrap();
+        assert!(matches!(
+            restored.unlock(
+                password.into(),
+                Some(protected.read()),
+                Box::new(checkpoint),
+            ),
+            Outcome::UnlockedDisconnected
+        ));
+        assert_eq!(
+            restored.list_records(String::new()).unwrap()[0].title,
+            "Example record"
+        );
     }
 }

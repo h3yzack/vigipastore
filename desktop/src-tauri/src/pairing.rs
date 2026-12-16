@@ -1,19 +1,19 @@
 mod sync;
 use crate::{
-    controller::{Controller, Gate},
+    controller::{hex, id, Controller, Gate},
     protected::{account_id, load_administrator, ADMINISTRATOR_SERVICE},
 };
 use qrcode::{render::svg, QrCode};
 use security_framework::os::macos::keychain::SecKeychain;
 use security_framework::passwords::set_generic_password;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
@@ -22,8 +22,8 @@ use std::{
 use tauri::Emitter;
 use vigipastore_pairing::{
     bootstrap_with_membership, enroll_on_mac, send_requested_transfer, serve_membership,
-    AdministratorState, Channel, Enrollment, Invitation, Membership, Message, PairingError,
-    TlsMode, TransferOffer, MAX_DEVICES,
+    AdministratorState, Channel, Enrollment, Invitation, Membership, Message, PairingError, Revoke,
+    TlsMode, TransferOffer, MAX_DEVICES, MAX_LIFETIME_DEVICES,
 };
 use zeroize::Zeroizing;
 
@@ -48,6 +48,9 @@ pub(crate) enum Action {
     Approve {
         code: String,
     },
+    Remove {
+        id: String,
+    },
     Cancel,
     PrepareTransfer,
     RevealRecoveryBackup,
@@ -58,6 +61,7 @@ pub(crate) struct Pairing {
     running: Mutex<Option<Arc<Run>>>,
     foreground: AtomicBool,
     transfer_offer: Arc<Mutex<Option<TransferOffer>>>,
+    membership_transition: Arc<Mutex<()>>,
 }
 
 struct Run {
@@ -68,6 +72,8 @@ struct Run {
     control: Mutex<Control>,
     wake: Condvar,
     transfer_offer: Arc<Mutex<Option<TransferOffer>>>,
+    membership_transition: Arc<Mutex<()>>,
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -77,31 +83,46 @@ struct Control {
     socket: Option<TcpStream>,
     syncing: HashMap<[u8; 16], TcpStream>,
     sync_error: Option<&'static str>,
+    network_ready: bool,
     waiting: bool,
     invitation: Option<Invite>,
     devices: Vec<PairedDevice>,
+    lifetime_full: bool,
     transfer_ready: bool,
     prepare_requested: bool,
     transfer_preparing: bool,
+    removal: Option<Removal>,
     error: Option<&'static str>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct PairedDevice {
+    id: [u8; 16],
     name: String,
     paired_at: Option<u64>,
+}
+
+impl PairedDevice {
+    fn status(&self) -> Value {
+        json!({"id":hex(&self.id),"name":self.name,"pairedAt":self.paired_at})
+    }
 }
 
 fn paired_devices(membership: &Membership, paired_at: &[Option<u64>]) -> Vec<PairedDevice> {
     membership
         .grants()
         .zip(paired_at)
+        .filter(|(grant, _)| membership.revocation(grant.peer.id).is_none())
         .map(|(grant, date)| PairedDevice {
+            id: grant.peer.id,
             name: grant.name.clone(),
             paired_at: *date,
         })
         .collect()
+}
+
+struct Removal {
+    device: [u8; 16],
+    done: mpsc::Sender<Result<(), String>>,
 }
 
 struct Invite {
@@ -131,6 +152,7 @@ impl Pairing {
             running: Mutex::default(),
             foreground: AtomicBool::default(),
             transfer_offer: Arc::default(),
+            membership_transition: Arc::default(),
         }
     }
 
@@ -143,32 +165,14 @@ impl Pairing {
 
     pub(crate) fn stop(&self) {
         if let Some(run) = self.running.lock().unwrap().take() {
-            let mut control = run.control.lock().unwrap();
-            control.stopped = true;
-            for socket in control.syncing.values() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            run.cancel_invitation(&mut control);
+            run.stop();
         }
     }
 
     pub(crate) fn resume(&self, controller: &Arc<Controller>) {
         let epoch = controller.gate.epoch();
         if controller.gate.is_unlocked() {
-            // A previous foreground worker can still own the port for a
-            // moment while its cancelled socket unwinds.
-            for _ in 0..5 {
-                if !self.foreground.load(Ordering::SeqCst) || !controller.gate.valid(epoch) {
-                    break;
-                }
-                if !self
-                    .open(controller, epoch, None)
-                    .is_err_and(|error| error == "NetworkUnavailable")
-                {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
+            let _ = self.open(controller, epoch, None);
         }
     }
 
@@ -192,19 +196,12 @@ impl Pairing {
         }
         let run = match action {
             Action::Start { ref interface } => self.open(controller, epoch, Some(interface))?,
-            Action::Status => match self.open(controller, epoch, None) {
-                Err(e) if e == "NetworkUnavailable" => {
-                    let mut status = json!({"devices":[],"interfaces":[],"error":e});
-                    if controller.transfer_ready(epoch)? {
-                        status["sync"] = sync::status(controller, epoch, "offline")?;
-                    }
-                    return Ok(status);
-                }
-                other => other?,
-            },
             _ => self.open(controller, epoch, None)?,
         };
         let Some(run) = run else {
+            if matches!(action, Action::Remove { .. }) {
+                return Err("DeviceNotFound".into());
+            }
             return Ok(json!({"devices":[],"interfaces":interfaces()}));
         };
         let mut control = run.control.lock().map_err(|_| "PairingUnavailable")?;
@@ -212,6 +209,24 @@ impl Pairing {
             return Err("Locked".into());
         }
         match action {
+            Action::Remove { id: device } => {
+                let device = id(&device)?;
+                if !control.devices.iter().any(|listed| listed.id == device) {
+                    return Err("DeviceNotFound".into());
+                }
+                if control.removal.is_some() {
+                    return Err("PairingBusy".into());
+                }
+                let (done, result) = mpsc::channel();
+                control.removal = Some(Removal { device, done });
+                run.invalidate_sessions(&mut control);
+                drop(control);
+                result.recv().map_err(|_| "PairingUnavailable")??;
+                control = run.control.lock().map_err(|_| "PairingUnavailable")?;
+                if !run.active(&control) {
+                    return Err("Locked".into());
+                }
+            }
             Action::Start { .. } => {}
             Action::Approve { code } => {
                 let invite = control.invitation.as_mut().ok_or("PairingExpired")?;
@@ -230,7 +245,10 @@ impl Pairing {
             Action::Status => {}
             Action::Conflict { .. } | Action::Resolve { .. } => unreachable!(),
             Action::SyncNow => {
-                if !control.transfer_ready {
+                if !control.network_ready {
+                    return Err("NetworkUnavailable".into());
+                }
+                if !control.transfer_ready || control.devices.is_empty() {
                     return Err("PairingUnavailable".into());
                 }
                 control.waiting = true;
@@ -257,7 +275,9 @@ impl Pairing {
         }
         let mut status = control.status();
         if control.transfer_ready {
-            let state = if !control.syncing.is_empty() {
+            let state = if !control.network_ready {
+                "offline"
+            } else if !control.syncing.is_empty() {
                 "syncing"
             } else if let Some(error) = control.sync_error {
                 error
@@ -288,27 +308,33 @@ impl Pairing {
         if controller.tracking_issue().is_some() {
             return Err("TrackingUnavailable".into());
         }
-        if let Some(run) = running.as_ref().filter(|run| run.epoch == epoch) {
+        if let Some(run) = running.as_ref().filter(|run| {
+            run.epoch == epoch && run.control.lock().is_ok_and(|control| run.active(&control))
+        }) {
             if selected.is_some() {
                 run.request_invitation()?;
             }
             return Ok(Some(Arc::clone(run)));
         }
+        let _transition = self
+            .membership_transition
+            .lock()
+            .map_err(|_| "PairingUnavailable")?;
         let (vault, envelope) = controller.pairing_descriptor(epoch)?;
         let account = account_id(&vault);
         let saved = load_administrator(vault, envelope).map_err(|error| match error {
             vigipastore_core::Error::Io => "SecureStorageUnavailable",
             _ => "PairingUnavailable",
         })?;
-        let (state, listener) = if let Some(state) = saved {
-            if !interfaces()
-                .iter()
-                .any(|addr| addr == &state.endpoint().ip().to_string())
-            {
+        let transfer_ready = controller.transfer_ready(epoch)?;
+        let (state, membership, paired_at, listener) = if let Some(state) = saved {
+            let (membership, paired_at) =
+                reconcile_membership(controller, epoch, &state, &account, transfer_ready)?;
+            let listener = listen_on_saved_network(state.endpoint());
+            if listener.is_none() && selected.is_some() {
                 return Err("NetworkUnavailable".into());
             }
-            let listener = bind(state.endpoint())?;
-            (state, listener)
+            (state, membership, paired_at, listener)
         } else {
             let Some(selected) = selected else {
                 return Ok(None);
@@ -329,7 +355,8 @@ impl Pairing {
                     keychain.add_generic_password(ADMINISTRATOR_SERVICE, &account, &bytes)
                 })
                 .map_err(|_| "SecureStorageUnavailable")?;
-            (state, listener)
+            let membership = state.membership().clone();
+            (state, membership, Vec::new(), Some(listener))
         };
         if !self.foreground.load(Ordering::SeqCst)
             || !controller.gate.valid(epoch)
@@ -338,11 +365,13 @@ impl Pairing {
             return Err("Locked".into());
         }
         let mut control = Control {
-            transfer_ready: controller.transfer_ready(epoch)?,
-            devices: paired_devices(state.membership(), state.paired_at()),
+            transfer_ready,
+            network_ready: listener.is_some(),
+            lifetime_full: membership.grants().count() + 1 >= MAX_LIFETIME_DEVICES,
+            devices: paired_devices(&membership, &paired_at),
             ..Control::default()
         };
-        if state.transfer_pending() && !control.transfer_ready {
+        if state.transfer_pending() && !control.transfer_ready && !control.devices.is_empty() {
             control.queue_transfer();
         } else if selected.is_some() {
             control.prepare_invitation(&state)?;
@@ -355,10 +384,15 @@ impl Pairing {
             control: Mutex::new(control),
             wake: Condvar::new(),
             transfer_offer: Arc::clone(&self.transfer_offer),
+            membership_transition: Arc::clone(&self.membership_transition),
+            generation: AtomicU64::new(0),
         });
         *running = Some(Arc::clone(&run));
         let worker = Arc::clone(&run);
-        thread::spawn(move || worker.listen(state, listener, account));
+        thread::spawn(move || {
+            worker.listen(state, membership, paired_at, listener, account);
+            worker.stop();
+        });
         Ok(Some(run))
     }
 }
@@ -369,9 +403,78 @@ fn clear_transfer_intent(
     dates: &[Option<u64>],
     account: &str,
 ) -> bool {
-    state
-        .encode_with_transfer_intent(membership, dates, false)
-        .is_ok_and(|bytes| set_generic_password(ADMINISTRATOR_SERVICE, account, &bytes).is_ok())
+    save_administrator(state, membership, dates, false, account).is_ok()
+}
+
+fn save_administrator(
+    state: &AdministratorState,
+    membership: &Membership,
+    dates: &[Option<u64>],
+    transfer_pending: bool,
+    account: &str,
+) -> Result<(), String> {
+    let bytes = state
+        .encode_with_transfer_intent(membership, dates, transfer_pending)
+        .map_err(|_| "PairingUnavailable")?;
+    set_generic_password(ADMINISTRATOR_SERVICE, account, &bytes)
+        .map_err(|_| "SecureStorageUnavailable".into())
+}
+
+fn reconcile_membership(
+    controller: &Controller,
+    epoch: u64,
+    state: &AdministratorState,
+    account: &str,
+    transfer_ready: bool,
+) -> Result<(Membership, Vec<Option<u64>>), String> {
+    let protected = state.membership();
+    let mut dates = state.paired_at().to_vec();
+    if !transfer_ready {
+        return Ok((protected.clone(), dates));
+    }
+    let durable = controller.with_sync(epoch, |vault| vault.sync_current_membership())?;
+    match membership_source(protected, &durable)? {
+        MembershipSource::Identical => Ok((durable, dates)),
+        MembershipSource::Database => {
+            dates.resize(durable.grants().count(), None);
+            save_administrator(state, &durable, &dates, false, account)?;
+            Ok((durable, dates))
+        }
+        MembershipSource::Keychain => {
+            controller.with_sync(epoch, |vault| vault.sync_membership(protected))?;
+            Ok((protected.clone(), dates))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MembershipSource {
+    Identical,
+    Database,
+    Keychain,
+}
+
+fn membership_source(
+    protected: &Membership,
+    durable: &Membership,
+) -> Result<MembershipSource, String> {
+    if durable.group() != protected.group() {
+        return Err("TrackingUnavailable".into());
+    }
+    if durable.tip() == protected.tip() {
+        return Ok(MembershipSource::Identical);
+    }
+    if durable.contains_tip(protected.tip()) {
+        return Ok(MembershipSource::Database);
+    }
+    // Older versions persist grants in the Keychain before the first sync.
+    // A removal must already be durable before it can appear in the Keychain.
+    if protected.contains_tip(durable.tip())
+        && protected.revocations().count() == durable.revocations().count()
+    {
+        return Ok(MembershipSource::Keychain);
+    }
+    Err("TrackingUnavailable".into())
 }
 
 impl Control {
@@ -387,9 +490,7 @@ impl Control {
         if self.invitation.is_some() {
             return Err("PairingBusy".into());
         }
-        if self.devices.len() + 1 >= MAX_DEVICES {
-            return Err("DeviceLimit".into());
-        }
+        self.check_enrollment_capacity()?;
         let group = state.membership().group();
         let now = Instant::now();
         let invitation = Invitation::new(
@@ -414,7 +515,18 @@ impl Control {
         Ok(())
     }
 
+    fn check_enrollment_capacity(&self) -> Result<(), String> {
+        if self.devices.len() + 1 >= MAX_DEVICES {
+            return Err("DeviceLimit".into());
+        }
+        if self.lifetime_full {
+            return Err("DeviceHistoryLimit".into());
+        }
+        Ok(())
+    }
+
     fn status(&self) -> Value {
+        let devices: Vec<_> = self.devices.iter().map(PairedDevice::status).collect();
         let invitation = self.invitation.as_ref().map(|invite| {
             let seconds = invite
                 .expires
@@ -430,13 +542,45 @@ impl Control {
                 Phase::Approved => json!({"phase":"approved","seconds":seconds}),
             }
         });
-        json!({"devices":self.devices,"interfaces":[],"ready":true,"transferReady":self.transfer_ready,"transferPreparing":self.transfer_preparing,"invitation":invitation,"error":self.error})
+        let error = self
+            .error
+            .or((!self.network_ready).then_some("NetworkUnavailable"));
+        json!({"devices":devices,"interfaces":[],"ready":self.network_ready,"transferReady":self.transfer_ready,"transferPreparing":self.transfer_preparing,"invitation":invitation,"error":error})
     }
 }
 
 impl Run {
     fn active(&self, control: &Control) -> bool {
         !control.stopped && self.gate.valid(self.epoch) && self.gate.is_unlocked()
+    }
+
+    fn valid_generation(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == generation
+            && self.gate.valid(self.epoch)
+            && self.gate.is_unlocked()
+    }
+
+    fn invalidate_sessions(&self, control: &mut Control) {
+        // Closing sockets interrupts network I/O. The generation also
+        // prevents cancelled workers waiting on the vault lock from writing.
+        self.cancel_invitation(control);
+        self.invalidate_sync_sessions(control);
+    }
+
+    fn invalidate_sync_sessions(&self, control: &mut Control) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        for socket in control.syncing.drain().map(|(_, socket)| socket) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        control.sync_error = None;
+        control.waiting = false;
+    }
+
+    fn stop(&self) {
+        let mut control = self.control.lock().unwrap();
+        control.stopped = true;
+        control.removal = None;
+        self.invalidate_sessions(&mut control);
     }
 
     fn cancel_invitation(&self, control: &mut Control) {
@@ -453,38 +597,141 @@ impl Run {
         if !self.active(&control) {
             return Err("Locked".into());
         }
-        if control.invitation.is_some() || control.start_requested || control.transfer_preparing {
+        if !control.network_ready {
+            return Err("NetworkUnavailable".into());
+        }
+        if control.invitation.is_some()
+            || control.start_requested
+            || control.transfer_preparing
+            || control.removal.is_some()
+        {
             return Err("PairingBusy".into());
         }
-        if control.devices.len() + 1 >= MAX_DEVICES {
-            return Err("DeviceLimit".into());
-        }
+        control.check_enrollment_capacity()?;
         control.start_requested = true;
         control.error = None;
         self.wake.notify_all();
         Ok(())
     }
 
-    fn listen(self: &Arc<Self>, state: AdministratorState, listener: TcpListener, account: String) {
+    fn remove_device(
+        &self,
+        administrator: &AdministratorState,
+        membership: &Membership,
+        dates: &[Option<u64>],
+        account: &str,
+        device: [u8; 16],
+        transfer_pending: bool,
+    ) -> Result<(Membership, bool), String> {
+        let _transition = self
+            .membership_transition
+            .lock()
+            .map_err(|_| "PairingUnavailable")?;
+        if !self
+            .control
+            .lock()
+            .is_ok_and(|control| self.active(&control))
+        {
+            return Err("Locked".into());
+        }
+        *self
+            .transfer_offer
+            .lock()
+            .map_err(|_| "PairingUnavailable")? = None;
+        // Preparation may have committed as the removal request cancelled
+        // its worker. Read the actual database state under the vault lock.
+        let ready = self.controller.transfer_ready(self.epoch)?;
+        if membership.revocation(device).is_some() {
+            return Ok((membership.clone(), ready));
+        }
+        let next = if ready {
+            self.controller
+                .with_sync(self.epoch, |vault| vault.sync_revoke(membership, device))?
+        } else {
+            membership
+                .propose_revoke(
+                    Revoke {
+                        device,
+                        cutoff_counter: 0,
+                        cutoff_hash: [0; 32],
+                    },
+                    administrator.keys().signing(),
+                )
+                .map_err(|_| "RemovalFailed")?
+        };
+        let pending = transfer_pending && !ready && next.active_grants().next().is_some();
+        save_administrator(administrator, &next, dates, pending, account)?;
+        Ok((next, ready))
+    }
+
+    fn listen(
+        self: &Arc<Self>,
+        state: AdministratorState,
+        mut membership: Membership,
+        mut paired_at: Vec<Option<u64>>,
+        listener: Option<TcpListener>,
+        account: String,
+    ) {
         let state = Arc::new(state);
         let mut preparation = None;
         let mut offer = None;
-        let Some(network) = local_networks()
-            .into_iter()
-            .find(|network| IpAddr::V4(network.ip) == state.endpoint().ip())
-        else {
-            return;
-        };
-        let mut membership = state.membership().clone();
-        let mut paired_at = state.paired_at().to_vec();
+        let mut listener = listener.zip(saved_network(state.endpoint()));
+        let mut next_bind = Instant::now();
         let mut transfer_pending = state.transfer_pending();
         let mut enrollment = None;
         let mut handshakes: VecDeque<(Instant, IpAddr)> = VecDeque::new();
         loop {
+            let removal = {
+                let mut control = self.control.lock().unwrap();
+                if !self.active(&control) {
+                    return;
+                }
+                control.removal.take()
+            };
+            if let Some(Removal { device, done }) = removal {
+                offer = None;
+                let result = self.remove_device(
+                    &state,
+                    &membership,
+                    &paired_at,
+                    &account,
+                    device,
+                    transfer_pending,
+                );
+                let mut control = self.control.lock().unwrap();
+                match result {
+                    Ok((next, ready)) => {
+                        membership = next;
+                        transfer_pending &= !ready && membership.active_grants().next().is_some();
+                        control.transfer_ready = ready;
+                        control.devices = paired_devices(&membership, &paired_at);
+                        if !transfer_pending {
+                            control.prepare_requested = false;
+                            control.transfer_preparing = preparation.is_some();
+                        }
+                        control.error = None;
+                        drop(control);
+                        if ready {
+                            let _ = self.app.emit("vault-synced", ());
+                        }
+                        let _ = done.send(Ok(()));
+                    }
+                    Err(error) => {
+                        // SQLite may have committed before a checkpoint or
+                        // Keychain write failed. Reopen from durable state.
+                        control.stopped = true;
+                        let _ = done.send(Err(error));
+                        return;
+                    }
+                }
+            }
             {
                 let mut control = self.control.lock().unwrap();
                 if !self.active(&control) {
                     return;
+                }
+                if control.removal.is_some() {
+                    continue;
                 }
                 if let Some(receive) = &preparation {
                     match mpsc::Receiver::<Result<(), String>>::try_recv(receive) {
@@ -498,6 +745,9 @@ impl Run {
                         Ok(Err(error)) if error == "Cancelled" || error == "Locked" => {
                             control.transfer_preparing = false;
                             preparation = None;
+                            if transfer_pending && !control.devices.is_empty() {
+                                control.queue_transfer();
+                            }
                         }
                         Ok(Err(error)) if error == "UnresolvedConflicts" => {
                             transfer_pending =
@@ -534,12 +784,13 @@ impl Run {
                     let run = Arc::clone(self);
                     let state = Arc::clone(&state);
                     let membership = membership.clone();
+                    let generation = self.generation.load(Ordering::SeqCst);
                     thread::spawn(move || {
                         let prepared = run.controller.prepare_transfer(
                             run.epoch,
                             &membership,
                             state.keys(),
-                            || run.control.lock().is_ok_and(|control| run.active(&control)),
+                            || run.valid_generation(generation),
                         );
                         if prepared.is_ok() {
                             let _ = run.app.emit("vault-prepared", ());
@@ -572,7 +823,23 @@ impl Run {
             if self.controller.tracking_issue().is_some() {
                 return;
             }
-            let (tcp, from) = match listener.accept() {
+            if next_bind <= Instant::now() {
+                let network = saved_network(state.endpoint());
+                listener = match (listener, network) {
+                    (Some((socket, _)), Some(network)) => Some((socket, network)),
+                    (None, Some(network)) => {
+                        bind(state.endpoint()).ok().map(|socket| (socket, network))
+                    }
+                    (_, None) => None,
+                };
+                self.control.lock().unwrap().network_ready = listener.is_some();
+                next_bind = Instant::now() + Duration::from_secs(1);
+            }
+            let Some((socket, network)) = listener.as_ref() else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let (tcp, from) = match socket.accept() {
                 Ok(connection) => connection,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(50));
@@ -592,13 +859,20 @@ impl Run {
                 continue;
             }
             handshakes.push_back((now, from.ip()));
-            {
+            let generation = {
                 let mut control = self.control.lock().unwrap();
                 if !self.active(&control) {
                     return;
                 }
-                control.socket = tcp.try_clone().ok();
-            }
+                if control.removal.is_some() {
+                    continue;
+                }
+                let Ok(socket) = tcp.try_clone() else {
+                    continue;
+                };
+                control.socket = Some(socket);
+                self.generation.load(Ordering::SeqCst)
+            };
             let pins = membership
                 .grants()
                 .map(|grant| grant.peer.tls_spki)
@@ -616,9 +890,14 @@ impl Run {
                                 &mut membership,
                                 |name, code| self.confirm(name, code),
                                 |candidate| {
-                                    let control =
+                                    let _transition = self
+                                        .membership_transition
+                                        .lock()
+                                        .map_err(|_| PairingError::Transport)?;
+                                    let mut control =
                                         self.control.lock().map_err(|_| PairingError::Transport)?;
                                     if !self.active(&control)
+                                        || !self.valid_generation(generation)
                                         || self.controller.tracking_issue().is_some()
                                         || !control.invitation.as_ref().is_some_and(|invite| {
                                             matches!(invite.phase, Phase::Approved)
@@ -633,16 +912,15 @@ impl Run {
                                             |elapsed| u64::try_from(elapsed.as_millis()).ok(),
                                         ),
                                     );
-                                    set_generic_password(
-                                        ADMINISTRATOR_SERVICE,
+                                    save_administrator(
+                                        &state,
+                                        candidate,
+                                        &dates,
+                                        !control.transfer_ready,
                                         &account,
-                                        &state.encode_with_transfer_intent(
-                                            candidate,
-                                            &dates,
-                                            !control.transfer_ready,
-                                        )?,
                                     )
                                     .map_err(|_| PairingError::Transport)?;
+                                    self.invalidate_sync_sessions(&mut control);
                                     paired_at = dates;
                                     transfer_pending = !control.transfer_ready;
                                     Ok(())
@@ -653,6 +931,7 @@ impl Run {
                             // the socket dropped before the result reached Android.
                             let devices = paired_devices(&membership, &paired_at);
                             if result.is_ok()
+                                || matches!(result, Err(PairingError::AlreadyPaired))
                                 || devices.len() != control.devices.len()
                                 || !matches!(
                                     control.invitation.as_ref().map(|i| &i.phase),
@@ -661,12 +940,17 @@ impl Run {
                             {
                                 control.invitation = None;
                                 if result.is_err() && devices.len() == control.devices.len() {
-                                    control.error = Some("PairingInterrupted");
+                                    control.error = Some(match result {
+                                        Err(PairingError::AlreadyPaired) => "AlreadyPaired",
+                                        _ => "PairingInterrupted",
+                                    });
                                 }
                                 if devices.len() != control.devices.len() {
                                     offer = None;
                                     control.queue_transfer();
                                 }
+                                control.lifetime_full =
+                                    membership.grants().count() + 1 >= MAX_LIFETIME_DEVICES;
                                 control.devices = devices;
                             }
                         }
@@ -676,7 +960,12 @@ impl Run {
                             let _ = (|| -> Result<(), PairingError> {
                                 let request = Message::read(&mut channel)?;
                                 if let Message::SyncHello(hello) = request {
-                                    return self.start_sync(channel, membership.clone(), hello);
+                                    return self.start_sync(
+                                        channel,
+                                        membership.clone(),
+                                        hello,
+                                        generation,
+                                    );
                                 }
                                 if let Message::TransferAck { id, hash } = request {
                                     return if offer.is_some_and(|current: TransferOffer| {
@@ -718,11 +1007,7 @@ impl Run {
                                     current,
                                     &package,
                                     || {
-                                        let control = self
-                                            .control
-                                            .lock()
-                                            .map_err(|_| PairingError::Transport)?;
-                                        if self.active(&control)
+                                        if self.valid_generation(generation)
                                             && self.controller.tracking_issue().is_none()
                                         {
                                             Ok(())
@@ -766,6 +1051,17 @@ impl Run {
     }
 }
 
+fn saved_network(endpoint: SocketAddr) -> Option<if_addrs::Ifv4Addr> {
+    local_networks()
+        .into_iter()
+        .find(|network| IpAddr::V4(network.ip) == endpoint.ip())
+}
+
+fn listen_on_saved_network(endpoint: SocketAddr) -> Option<TcpListener> {
+    saved_network(endpoint)?;
+    bind(endpoint).ok()
+}
+
 fn bind(endpoint: SocketAddr) -> Result<TcpListener, String> {
     (|| -> std::io::Result<TcpListener> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
@@ -807,4 +1103,57 @@ fn interfaces() -> Vec<String> {
 
 fn trusted_address(address: IpAddr) -> bool {
     matches!(address, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vigipastore_pairing::{DeviceKeys, Grant};
+
+    #[test]
+    fn reconcile_requires_durable_removals_and_preserves_peer_dates() {
+        let admin =
+            AdministratorState::create([1; 16], [2; 32], "192.168.1.2:1234".parse().unwrap())
+                .unwrap();
+        let genesis = admin.membership();
+        let sign = admin.keys().signing();
+        let grant = |tag| Grant {
+            peer: DeviceKeys::generate().unwrap().peer(),
+            name: "Same model".into(),
+            transcript_hash: [tag; 32],
+        };
+        let first = grant(3);
+        let second = grant(4);
+        let pair = genesis
+            .propose_grant(first.clone(), sign)
+            .unwrap()
+            .propose_grant(second.clone(), sign)
+            .unwrap();
+        let removed = pair
+            .propose_revoke(
+                Revoke {
+                    device: first.peer.id,
+                    cutoff_counter: 0,
+                    cutoff_hash: [0; 32],
+                },
+                sign,
+            )
+            .unwrap();
+
+        assert_eq!(
+            membership_source(&pair, genesis).unwrap(),
+            MembershipSource::Keychain
+        );
+        assert_eq!(
+            membership_source(&pair, &removed).unwrap(),
+            MembershipSource::Database
+        );
+        assert!(membership_source(&removed, &pair).is_err());
+        let fork = genesis.propose_grant(second.clone(), sign).unwrap();
+        assert!(membership_source(&pair, &fork).is_err());
+        let devices = paired_devices(&removed, &[Some(1), Some(2)]);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, second.peer.id);
+        assert_eq!(devices[0].paired_at, Some(2));
+    }
 }

@@ -4,6 +4,8 @@ use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 
 pub const MAX_DEVICES: usize = 5;
+pub const MAX_LIFETIME_DEVICES: usize = 64;
+pub const MAX_MEMBERSHIP_ENTRIES: usize = 2 * MAX_LIFETIME_DEVICES - 1;
 const MEMBERSHIP_DOMAIN: &str = "vpg-membership-1";
 const ENTRY_HASH_DOMAIN: &str = "vpg-membership-hash-1";
 
@@ -24,6 +26,13 @@ pub struct Grant {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revoke {
+    pub device: [u8; 16],
+    pub cutoff_counter: u64,
+    pub cutoff_hash: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Fields {
     Genesis {
         vault: [u8; 16],
@@ -31,6 +40,7 @@ enum Fields {
         envelope_hash: [u8; 32],
     },
     Grant(Grant),
+    Revoke(Revoke),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +88,19 @@ impl Entry {
                     .bytes(&grant.transcript_hash)
                     .unwrap();
             }
+            Fields::Revoke(revoke) => {
+                writer
+                    .u8(2)
+                    .unwrap()
+                    .array(3)
+                    .unwrap()
+                    .bytes(&revoke.device)
+                    .unwrap()
+                    .u64(revoke.cutoff_counter)
+                    .unwrap()
+                    .bytes(&revoke.cutoff_hash)
+                    .unwrap();
+            }
         }
     }
 
@@ -108,18 +131,31 @@ impl Entry {
         let index = reader.u8().map_err(invalid)?;
         let previous_hash = bytes(reader)?;
         let kind = reader.u8().map_err(invalid)?;
-        array(reader, 5)?;
         let fields = match kind {
-            0 => Fields::Genesis {
-                vault: bytes(reader)?,
-                admin: read_peer(reader)?,
-                envelope_hash: bytes(reader)?,
-            },
-            1 => Fields::Grant(Grant {
-                peer: read_peer(reader)?,
-                name: read_name(reader)?.to_owned(),
-                transcript_hash: bytes(reader)?,
-            }),
+            0 => {
+                array(reader, 5)?;
+                Fields::Genesis {
+                    vault: bytes(reader)?,
+                    admin: read_peer(reader)?,
+                    envelope_hash: bytes(reader)?,
+                }
+            }
+            1 => {
+                array(reader, 5)?;
+                Fields::Grant(Grant {
+                    peer: read_peer(reader)?,
+                    name: read_name(reader)?.to_owned(),
+                    transcript_hash: bytes(reader)?,
+                })
+            }
+            2 => {
+                array(reader, 3)?;
+                Fields::Revoke(Revoke {
+                    device: bytes(reader)?,
+                    cutoff_counter: reader.u64().map_err(invalid)?,
+                    cutoff_hash: bytes(reader)?,
+                })
+            }
             _ => return Err(PairingError::Invalid),
         };
         Ok(Self {
@@ -134,7 +170,7 @@ impl Entry {
     pub fn verify_grant(&self, group: &Group, expected: &Grant) -> Result<(), PairingError> {
         if self.group != group.id
             || self.index == 0
-            || usize::from(self.index) >= MAX_DEVICES
+            || usize::from(self.index) >= MAX_MEMBERSHIP_ENTRIES
             || self.fields != Fields::Grant(expected.clone())
         {
             return Err(PairingError::Unauthorized);
@@ -176,7 +212,7 @@ impl Membership {
             .array()
             .map_err(invalid)?
             .ok_or(PairingError::Invalid)?;
-        if count > MAX_DEVICES as u64 {
+        if count > MAX_MEMBERSHIP_ENTRIES as u64 {
             return Err(PairingError::Invalid);
         }
         let entries = (0..count)
@@ -209,7 +245,7 @@ impl Membership {
     }
 
     pub fn validate(group: Group, entries: Vec<Entry>) -> Result<Self, PairingError> {
-        if entries.is_empty() || entries.len() > MAX_DEVICES {
+        if entries.is_empty() || entries.len() > MAX_MEMBERSHIP_ENTRIES {
             return Err(PairingError::Invalid);
         }
         let mut membership = Self {
@@ -230,6 +266,7 @@ impl Membership {
                         && *vault == membership.group.vault
                         && *admin == membership.group.administrator => {}
                 Fields::Grant(grant) if entry.index > 0 => membership.check_grant(grant)?,
+                Fields::Revoke(revoke) if entry.index > 0 => membership.check_revoke(revoke)?,
                 _ => return Err(PairingError::Unauthorized),
             }
             membership.entries.push(entry);
@@ -252,15 +289,36 @@ impl Membership {
         })
     }
 
+    pub fn active_grants(&self) -> impl Iterator<Item = &Grant> {
+        self.grants()
+            .filter(|grant| self.revocation(grant.peer.id).is_none())
+    }
+
+    pub fn revocations(&self) -> impl Iterator<Item = &Revoke> {
+        self.entries.iter().filter_map(|entry| match &entry.fields {
+            Fields::Revoke(revoke) => Some(revoke),
+            _ => None,
+        })
+    }
+
+    pub fn revocation(&self, device: [u8; 16]) -> Option<&Revoke> {
+        self.revocations().find(|revoke| revoke.device == device)
+    }
+
     pub(crate) fn authorized_peer(&self, id: [u8; 16], index: u8) -> Option<PeerIdentity> {
         let entries = self.entries.get(..=usize::from(index))?;
         if self.group.administrator.id == id {
             return Some(self.group.administrator);
         }
-        entries.iter().find_map(|entry| match &entry.fields {
-            Fields::Grant(grant) if grant.peer.id == id => Some(grant.peer),
-            _ => None,
-        })
+        entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.fields {
+                Fields::Grant(grant) if grant.peer.id == id => Some(Some(grant.peer)),
+                Fields::Revoke(revoke) if revoke.device == id => Some(None),
+                _ => None,
+            })
+            .flatten()
     }
 
     pub fn tip(&self) -> (u8, [u8; 32]) {
@@ -291,23 +349,51 @@ impl Membership {
         Ok(next)
     }
 
-    fn check_grant(&self, grant: &Grant) -> Result<(), PairingError> {
-        if self.entries.len() >= MAX_DEVICES {
-            return Err(PairingError::Busy);
-        }
-        validate_name(&grant.name)?;
-        VerifyingKey::from_bytes(&grant.peer.signing_key).map_err(invalid)?;
-        let duplicate = |peer: PeerIdentity| {
-            peer.id == grant.peer.id
-                || peer.tls_spki == grant.peer.tls_spki
-                || peer.signing_key == grant.peer.signing_key
-        };
-        if duplicate(self.group.administrator)
-            || self.grants().any(|entry| {
-                duplicate(entry.peer) || entry.transcript_hash == grant.transcript_hash
-            })
+    pub fn propose_revoke(&self, revoke: Revoke, key: &SigningKey) -> Result<Self, PairingError> {
+        self.check_revoke(&revoke)?;
+        let mut next = self.clone();
+        next.entries.push(self.sign(Fields::Revoke(revoke), key)?);
+        Ok(next)
+    }
+
+    fn check_revoke(&self, revoke: &Revoke) -> Result<(), PairingError> {
+        if revoke.cutoff_counter > crate::history::MAX_CHANGES as u64
+            || (revoke.cutoff_counter == 0) != (revoke.cutoff_hash == [0; 32])
+            || !self
+                .active_grants()
+                .any(|grant| grant.peer.id == revoke.device)
         {
             return Err(PairingError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn check_grant(&self, grant: &Grant) -> Result<(), PairingError> {
+        self.check_new_peer(grant.peer)?;
+        validate_name(&grant.name)?;
+        if self
+            .grants()
+            .any(|entry| entry.transcript_hash == grant.transcript_hash)
+        {
+            return Err(PairingError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_new_peer(&self, candidate: PeerIdentity) -> Result<(), PairingError> {
+        VerifyingKey::from_bytes(&candidate.signing_key).map_err(invalid)?;
+        let matches = |peer: PeerIdentity| {
+            peer.id == candidate.id
+                || peer.tls_spki == candidate.tls_spki
+                || peer.signing_key == candidate.signing_key
+        };
+        if matches(self.group.administrator) || self.grants().any(|grant| matches(grant.peer)) {
+            return Err(PairingError::Unauthorized);
+        }
+        if self.active_grants().count() + 1 >= MAX_DEVICES
+            || self.grants().count() + 1 >= MAX_LIFETIME_DEVICES
+        {
+            return Err(PairingError::Busy);
         }
         Ok(())
     }
@@ -390,4 +476,77 @@ pub(crate) fn validate_name(name: &str) -> Result<(), PairingError> {
 
 pub(crate) fn invalid<T>(_: T) -> PairingError {
     PairingError::Invalid
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_signed_removal_and_keeps_the_historical_grant() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let group = Group {
+            id: [2; 16],
+            vault: [3; 16],
+            administrator: PeerIdentity {
+                id: [4; 16],
+                tls_spki: [5; 32],
+                signing_key: key.verifying_key().to_bytes(),
+            },
+        };
+        let peer = PeerIdentity {
+            id: [6; 16],
+            tls_spki: [7; 32],
+            signing_key: SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes(),
+        };
+        let grant = Grant {
+            peer,
+            name: "Phone".to_owned(),
+            transcript_hash: [9; 32],
+        };
+        let membership = Membership::create(group.clone(), [10; 32], &key)
+            .unwrap()
+            .propose_grant(grant.clone(), &key)
+            .unwrap();
+        let mut body = Encoder::new(Vec::new());
+        body.array(5)
+            .unwrap()
+            .bytes(&group.id)
+            .unwrap()
+            .u8(2)
+            .unwrap()
+            .bytes(&membership.tip().1)
+            .unwrap()
+            .u8(2)
+            .unwrap()
+            .array(3)
+            .unwrap()
+            .bytes(&peer.id)
+            .unwrap()
+            .u64(5)
+            .unwrap()
+            .bytes(&[11; 32])
+            .unwrap();
+        let mut signature_input = Encoder::new(Vec::new());
+        signature_input
+            .array(2)
+            .unwrap()
+            .str("vpg-membership-1")
+            .unwrap();
+        signature_input.writer_mut().extend(body.writer());
+        let signature = key.sign(signature_input.writer());
+        let mut chain = Encoder::new(Vec::new());
+        chain.array(3).unwrap();
+        for entry in membership.entries() {
+            entry.encode(&mut chain);
+        }
+        chain.array(2).unwrap();
+        chain.writer_mut().extend(body.into_writer());
+        chain.bytes(&signature.to_bytes()).unwrap();
+
+        let removed = Membership::decode_chain(&group, chain.writer()).unwrap();
+        assert_eq!(removed.grants().next(), Some(&grant));
+        assert_eq!(removed.authorized_peer(peer.id, 1), Some(peer));
+        assert_eq!(removed.authorized_peer(peer.id, 2), None);
+    }
 }

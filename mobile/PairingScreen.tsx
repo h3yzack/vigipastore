@@ -20,6 +20,8 @@ type Status = {
     | 'pending'
     | 'paired'
     | 'connected'
+    | 'disconnected'
+    | 'removalPending'
     | 'failed'
     | 'downloading'
     | 'transferReady'
@@ -90,6 +92,11 @@ export default function PairingScreen({
       // After an incomplete scan, native status tells us whether a saved
       // pairing can be recovered or the user needs a fresh invitation.
       if (result === false) setMessage(failure);
+      if (result === 'ALREADY_PAIRED') {
+        setMessage(
+          'Already paired. Your saved pairing is still on this phone.',
+        );
+      }
     } catch (error) {
       const code = (error as { code?: string }).code;
       setMessage(
@@ -190,6 +197,8 @@ export default function PairingScreen({
   const retry =
     status?.stage === 'transferWaiting' || status?.stage === 'transferFailed';
   const pending = status?.stage === 'pending';
+  const disconnected = status?.stage === 'disconnected';
+  const removalPending = status?.stage === 'removalPending';
   const confirming = status?.stage === 'confirm';
   const working =
     status?.stage === 'waiting' ||
@@ -216,7 +225,11 @@ export default function PairingScreen({
           </Pressable>
           <VaultShield size={48} />
           <Text accessibilityRole="header" style={styles.title}>
-            {transferReady
+            {removalPending
+              ? 'Sync paused'
+              : disconnected
+              ? 'Sync disconnected'
+              : transferReady
               ? 'Import your vault'
               : paired || downloading || retry
               ? 'Device paired'
@@ -228,6 +241,16 @@ export default function PairingScreen({
             <Text style={styles.body}>
               On the other device, open Settings → Devices and choose Pair a
               Device.
+            </Text>
+          )}
+          {disconnected && (
+            <Text accessibilityLiveRegion="polite" style={styles.body}>
+              This phone was removed from Wi-Fi sync.
+            </Text>
+          )}
+          {removalPending && (
+            <Text accessibilityLiveRegion="polite" style={styles.body}>
+              This phone could not save the removal yet.
             </Text>
           )}
           {confirming && (

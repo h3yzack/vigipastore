@@ -8,7 +8,7 @@ use rustls::{
 };
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ pub struct Channel {
     stream: TlsStream,
     mode: TlsMode,
     peer_spki: [u8; 32],
+    notification_finished: bool,
 }
 
 impl Channel {
@@ -107,6 +108,7 @@ impl Channel {
             },
             mode,
             peer_spki,
+            notification_finished: false,
         })
     }
 
@@ -174,6 +176,13 @@ impl Channel {
         };
         timed.stream.try_clone().map_err(transport)
     }
+
+    pub(crate) fn finish_removal_notification(&mut self) {
+        self.notification_finished = true;
+        if let Ok(socket) = self.cancellation_handle() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 enum TlsStream {
@@ -183,6 +192,9 @@ enum TlsStream {
 
 impl Read for Channel {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.notification_finished {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         match &mut self.stream {
             TlsStream::Client(stream) => stream.read(buffer),
             TlsStream::Server(stream) => stream.read(buffer),
@@ -192,6 +204,9 @@ impl Read for Channel {
 
 impl Write for Channel {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.notification_finished {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         match &mut self.stream {
             TlsStream::Client(stream) => stream.write(buffer),
             TlsStream::Server(stream) => stream.write(buffer),
@@ -199,6 +214,9 @@ impl Write for Channel {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.notification_finished {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         match &mut self.stream {
             TlsStream::Client(stream) => stream.flush(),
             TlsStream::Server(stream) => stream.flush(),

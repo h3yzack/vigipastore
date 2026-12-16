@@ -160,6 +160,12 @@ impl Vault {
         self.read_only = false;
         self.tracking = None;
     }
+    /// Freeze the current local copy after the platform verifies and records
+    /// removal. No encrypted rows or pending history are discarded.
+    pub fn preserve_disconnected_vault(&mut self) {
+        self.read_only = true;
+    }
+
     pub fn is_locked(&self) -> bool {
         self.session.is_none()
     }
@@ -237,6 +243,10 @@ impl Vault {
         }
         if !snapshot.sync {
             tx.execute_batch(storage::SYNC_RECEIPTS)
+                .map_err(|error| op.sql_error(error))?;
+        }
+        if !snapshot.revocation_stage {
+            tx.execute_batch(storage::REVOCATION_STAGE)
                 .map_err(|error| op.sql_error(error))?;
         }
         tx.commit(&op)?;
@@ -356,7 +366,7 @@ impl Vault {
             session.verify_inventory(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
             let package = storage::read_bootstrap(&tx, &op)?;
             let history = tracking.verify(&tx, &op, &snapshot, &package)?;
-            if history.conflicts().next().is_some() {
+            if history.conflicts().next().is_some() || history.history.has_quarantine() {
                 return Err(Error::UnresolvedConflicts);
             }
         }
@@ -553,7 +563,7 @@ impl Vault {
         }
         let bootstrap = vigipastore_pairing::decode_bootstrap(&package, &tracking.group)
             .map_err(|_| Error::IntegrityFailed)?;
-        if verified.conflicts().next().is_some() {
+        if verified.conflicts().next().is_some() || verified.history.has_quarantine() {
             return Err(Error::UnresolvedConflicts);
         }
         let mut appended = Vec::new();
