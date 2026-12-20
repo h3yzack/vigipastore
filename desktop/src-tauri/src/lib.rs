@@ -1,5 +1,6 @@
 mod clipboard;
 mod controller;
+mod csv_import;
 #[cfg(feature = "native")]
 mod native;
 mod vault_catalog;

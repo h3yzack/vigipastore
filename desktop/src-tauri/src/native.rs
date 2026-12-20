@@ -100,6 +100,12 @@ async fn request(
                 .set_title("Export encrypted backup")
                 .set_file_name("vigipastore-backup.vpgbackup")
                 .blocking_save_file(),
+            Operation::CsvPreview {} => app
+                .dialog()
+                .file()
+                .set_title("Choose CSV file")
+                .add_filter("CSV files", &["csv"])
+                .blocking_pick_file(),
             Operation::PickVault { .. } => app
                 .dialog()
                 .file()
@@ -144,6 +150,9 @@ async fn request(
             Operation::SwitchVault { .. } | Operation::CreateVault { .. }
         );
         let changes_password = matches!(operation, Operation::ChangeMasterPassword { .. });
+        #[cfg(target_os = "macos")]
+        let checks_membership =
+            changes_password || matches!(operation, Operation::CsvCommit { .. });
         let apply = || {
             if changes_vault {
                 state
@@ -154,7 +163,7 @@ async fn request(
             }
         };
         #[cfg(target_os = "macos")]
-        let result = if changes_password {
+        let result = if checks_membership {
             state.pairing.with_membership_transition(apply)
         } else {
             apply()

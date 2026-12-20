@@ -38,6 +38,17 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+fn record_time() -> Result<u64> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::ClockUnavailable)?
+        .as_millis();
+    u64::try_from(millis)
+        .ok()
+        .filter(|millis| *millis <= crate::format::MAX_TIMESTAMP_MS)
+        .ok_or(Error::ClockUnavailable)
+}
+
 impl Vault {
     pub fn create(path: impl AsRef<Path>, password: &[u8], params: KdfParams) -> Result<Self> {
         // Validate password/KDF and generate secrets before creating any file.
@@ -759,6 +770,66 @@ impl Vault {
         Ok(mappings)
     }
 
+    /// Add new records to a standalone vault in one transaction.
+    /// The commit guard can reject an expired desktop session before publication.
+    pub fn add_records_with_commit_guard<'a, G>(
+        &mut self,
+        records: impl ExactSizeIterator<Item = &'a Record>,
+        guard_commit: impl FnOnce() -> Result<G>,
+    ) -> Result<usize> {
+        let count = records.len();
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        if self.has_transfer_history() {
+            return Err(Error::UnsupportedFormat);
+        }
+        if count == 0 || count > crate::format::MAX_RECORDS {
+            return Err(Error::ResourceLimit);
+        }
+
+        let _tracking = self.storage.lock_tracking()?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, true)?;
+        let mut snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.tracking || snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
+        if snapshot.rows.len() + count > crate::format::MAX_RECORDS {
+            return Err(Error::ResourceLimit);
+        }
+        session.verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        snapshot
+            .rows
+            .try_reserve(count)
+            .map_err(|_| Error::ResourceLimit)?;
+
+        let timestamp = record_time()?;
+        for record in records {
+            let mut record = record.clone();
+            record.created_at = timestamp;
+            record.modified_at = timestamp;
+            let mut created = None;
+            for _ in 0..8 {
+                op.check()?;
+                let row = session.encrypt_record(&record)?;
+                if snapshot
+                    .rows
+                    .binary_search_by_key(&row.id, |existing| existing.id)
+                    .is_err()
+                {
+                    created = Some(row);
+                    break;
+                }
+            }
+            let row = created.ok_or(Error::EntropyFailed)?;
+            self.write_imported_record(&tx, &op, &mut snapshot.rows, None, row)?;
+        }
+        self.seal_import(&tx, &op, &snapshot)?;
+        let _guard = guard_commit()?;
+        tx.commit(&op)?;
+        Ok(count)
+    }
+
     fn write_imported_record(
         &self,
         db: &rusqlite::Connection,
@@ -917,13 +988,7 @@ impl Vault {
     }
 
     fn change(&mut self, change: Change<'_>) -> Result<Option<[u8; 16]>> {
-        self.change_with_clock(change, || {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::ClockUnavailable)?
-                .as_millis();
-            u64::try_from(millis).map_err(|_| Error::ClockUnavailable)
-        })
+        self.change_with_clock(change, record_time)
     }
 
     fn change_with_clock(

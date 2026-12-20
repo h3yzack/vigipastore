@@ -10,6 +10,8 @@ export interface Status {
   vaultName?: string;
   readOnly?: boolean;
   passwordChangeAvailable?: boolean;
+  csvImportAvailable?: boolean;
+  csvImportError?: string | null;
   lastBackupExport?: number | null;
   trackingIssue?:
     "StorageUnavailable" | "RecoveryRequired" | "UnsupportedPlatform" | null;

@@ -134,6 +134,30 @@ the active vault only when the destination and its SQLite sidecars are unused.
 The restored vault opens locked and uses the backup’s master password.
 See the [core backup limitations](../core/README.md#encrypted-backup-and-recovery).
 
+## Import login records from CSV
+
+In an unlocked standalone vault, open **Settings → Import** and choose a CSV
+file. The preview shows each row's title, username, and import status. Passwords
+are hidden. Select the valid rows you want and confirm the import. The rows are
+saved together as new encrypted records.
+
+Use UTF-8 with an optional byte-order mark. The file must contain these five
+headers once each, in any order.
+
+```csv
+title,username,password,website,notes
+Example email,alex@example.test,example-only,https://example.test,"Example, with a comma"
+```
+
+Only the title requires a value. Blank lines are ignored. Use double quotes
+around fields that contain commas or line breaks and double any quotation mark
+inside a quoted field. The import accepts up to 2,000 data rows and 8 MiB per file.
+Row numbers refer to the first line of each record.
+
+Cancelling the review or locking or switching vaults discards the pending import.
+The original CSV remains at its original location and can contain readable
+passwords. VigiPastore does not create a plaintext copy.
+
 ## Multiple local vaults
 
 Use the vault name in the sidebar to switch vaults, create a named vault, or
