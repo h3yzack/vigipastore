@@ -1040,7 +1040,7 @@ fn recovery_keeps_conflict_heads_and_atomically_signs_selected_versions_on_the_n
     let admin = fixture.administrator.keys().peer().id;
     let old_checkpoint = Checkpoint::default();
     let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
-        &fixture.directory.path().join("removed.sqlite"),
+        fixture.directory.path().join("removed.sqlite"),
         &package,
         &group,
         PASSWORD,
@@ -1114,7 +1114,7 @@ fn recovery_keeps_conflict_heads_and_atomically_signs_selected_versions_on_the_n
     fixture.source.sync_membership(&granted).unwrap();
     let package = fixture.source.first_transfer_package().unwrap();
     let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
-        &fixture.directory.path().join("fresh.sqlite"),
+        fixture.directory.path().join("fresh.sqlite"),
         &package,
         &group,
         PASSWORD,
