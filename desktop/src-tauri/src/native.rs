@@ -38,10 +38,17 @@ struct Desktop {
     clipboard: Mutex<Option<Clipboard>>,
 }
 fn lock(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<Arc<Desktop>>() else {
-        return;
-    };
+    if let Some(epoch) = lock_session(app) {
+        let _ = app.emit("vault-locked", epoch);
+    }
+}
+fn lock_session(app: &tauri::AppHandle) -> Option<u64> {
+    let state = app.try_state::<Arc<Desktop>>()?;
     state.controller.lock();
+    clear_locked_resources(&state);
+    Some(state.controller.gate.epoch())
+}
+fn clear_locked_resources(state: &Desktop) {
     #[cfg(target_os = "macos")]
     state.pairing.stop();
     if let Ok(mut clipboard) = state.clipboard.lock() {
@@ -49,7 +56,6 @@ fn lock(app: &tauri::AppHandle) {
             c.cleanup(true);
         }
     }
-    let _ = app.emit("vault-locked", state.controller.gate.epoch());
 }
 #[tauri::command]
 fn lock_now(app: tauri::AppHandle) {
@@ -125,7 +131,19 @@ async fn request(
             operation,
             Operation::Create { .. } | Operation::Unlock { .. }
         );
-        let result = state.controller.apply(epoch, operation, path);
+        let changes_password = matches!(operation, Operation::ChangeMasterPassword { .. });
+        let apply = || state.controller.apply(epoch, operation, path);
+        #[cfg(target_os = "macos")]
+        let result = if changes_password {
+            state.pairing.with_membership_transition(apply)
+        } else {
+            apply()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = apply();
+        if changes_password && result.is_ok() {
+            clear_locked_resources(&state);
+        }
         #[cfg(target_os = "macos")]
         if starts_session
             && result.is_ok()

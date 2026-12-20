@@ -95,8 +95,16 @@ While locked, the main navigation is hidden. The unlock/create screen provides
 “Restore vault from backup”. The restore screen explains that the backup's master
 password is required and cannot be reset, and provides “← Back”;
 both this button and the restore entry are disabled while an operation is pending.
-All records, Password generator, Backup & restore and Settings appear after unlock
-and disappear when the vault locks.
+All records, Password generator and Settings appear after unlock and disappear
+when the vault locks. Open **Settings → Backup & restore** to export a backup
+or open a recovery copy while the vault is unlocked.
+
+In **Settings → General**, configure the inactivity timeout or change the
+master password of an unlocked standalone vault. The password change requires
+the current master password and confirmation of the new one. A successful
+change locks the vault so you can unlock with the new password. Backups already
+exported still use the password they were created with. Vaults with pairing
+setup or history do not offer password changes.
 
 ## Workflows and ownership
 

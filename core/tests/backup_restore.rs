@@ -42,6 +42,82 @@ fn record(title: &str) -> Record {
         tags: vec!["家".into()],
     }
 }
+
+#[test]
+fn changing_master_password_preserves_records_and_existing_backups() {
+    let f = Fixture::new();
+    let old = b"test password";
+    let new = "new test password 秘密".as_bytes();
+    let mut vault = f.vault("vault");
+    let id = vault.create_record(&record("existing login")).unwrap();
+    let original = vault.record(id).unwrap().record.canonical_bytes().unwrap();
+    let mut other = Vault::open(f.path("vault")).unwrap();
+    other.unlock(old).unwrap();
+    let before = vault.authenticated_envelope().unwrap().header().clone();
+    vault
+        .export_backup(f.path("before"), BackupWriteMode::CreateNew)
+        .unwrap();
+    assert!(matches!(
+        vault.change_master_password(b"incorrect test password", new),
+        Err(Error::UnlockFailed)
+    ));
+    assert_eq!(
+        vault
+            .record(id)
+            .unwrap()
+            .record
+            .canonical_bytes()
+            .unwrap()
+            .as_slice(),
+        original.as_slice()
+    );
+    other
+        .with_standalone_pairing_envelope(|_| {
+            assert!(matches!(
+                vault.change_master_password(old, new),
+                Err(Error::Busy)
+            ));
+        })
+        .unwrap();
+    vault.change_master_password(old, new).unwrap();
+    assert!(matches!(
+        other.with_standalone_pairing_envelope(|_| panic!("stale pairing preparation")),
+        Err(Error::IntegrityFailed)
+    ));
+    drop(other);
+    drop(vault);
+    let mut reopened = Vault::open(f.path("vault")).unwrap();
+    assert!(matches!(reopened.unlock(old), Err(Error::UnlockFailed)));
+    reopened.unlock(new).unwrap();
+    assert_eq!(
+        reopened
+            .record(id)
+            .unwrap()
+            .record
+            .canonical_bytes()
+            .unwrap()
+            .as_slice(),
+        original.as_slice()
+    );
+    let after = reopened.authenticated_envelope().unwrap().header();
+    assert_eq!(before.vault_id(), after.vault_id());
+    assert_eq!(before.params(), after.params());
+    assert_ne!(&before.as_bytes()[32..48], &after.as_bytes()[32..48]);
+    assert_ne!(&before.as_bytes()[60..84], &after.as_bytes()[60..84]);
+    reopened
+        .export_backup(f.path("after"), BackupWriteMode::CreateNew)
+        .unwrap();
+    assert!(RecoveredVault::open(f.path("before"), old).is_ok());
+    assert!(matches!(
+        RecoveredVault::open(f.path("before"), new),
+        Err(Error::UnlockFailed)
+    ));
+    assert!(RecoveredVault::open(f.path("after"), new).is_ok());
+    assert!(matches!(
+        RecoveredVault::open(f.path("after"), old),
+        Err(Error::UnlockFailed)
+    ));
+}
 #[test]
 fn populated_backup_review_clean_restore_and_selected_import() {
     let f = Fixture::new();

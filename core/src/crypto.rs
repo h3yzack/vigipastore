@@ -57,21 +57,7 @@ impl LockedVault {
         let header = Header::parse(&bytes)?;
         let mut vault_key = Zeroizing::new([0u8; 32]);
         random(vault_key.as_mut())?;
-        let wrapping_key = derive_password(password, &header)?;
-        let mut wrapped = Zeroizing::new(Vec::new());
-        wrapped
-            .try_reserve_exact(48)
-            .map_err(|_| Error::ResourceLimit)?;
-        wrapped.extend_from_slice(vault_key.as_ref());
-        let cipher = XChaCha20Poly1305::new_from_slice(wrapping_key.as_ref())
-            .map_err(|_| Error::InvalidFormat)?;
-        cipher
-            .encrypt_in_place(XNonce::from_slice(&bytes[60..84]), &bytes, &mut *wrapped)
-            .map_err(|_| Error::InvalidFormat)?;
-        let wrapped_key = wrapped
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidFormat)?;
+        let wrapped_key = Self::wrap_key(password, &header, &vault_key)?;
         let session = UnlockedVault::from_key(header.vault_id(), vault_key)?;
         Ok((
             Self {
@@ -80,6 +66,25 @@ impl LockedVault {
             },
             session,
         ))
+    }
+
+    fn wrap_key(password: &[u8], header: &Header, vault_key: &[u8; 32]) -> Result<[u8; 48]> {
+        let wrapping_key = derive_password(password, header)?;
+        let bytes = header.as_bytes();
+        let mut wrapped = Zeroizing::new(Vec::new());
+        wrapped
+            .try_reserve_exact(48)
+            .map_err(|_| Error::ResourceLimit)?;
+        wrapped.extend_from_slice(vault_key);
+        let cipher = XChaCha20Poly1305::new_from_slice(wrapping_key.as_ref())
+            .map_err(|_| Error::InvalidFormat)?;
+        cipher
+            .encrypt_in_place(XNonce::from_slice(&bytes[60..84]), bytes, &mut *wrapped)
+            .map_err(|_| Error::InvalidFormat)?;
+        wrapped
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidFormat)
     }
 
     pub fn header(&self) -> &Header {
@@ -93,6 +98,10 @@ impl LockedVault {
     /// At most one derivation runs per process. Password bytes are borrowed and
     /// must be wiped by their owner; no password or fast verifier is retained.
     pub fn unlock(&self, password: &[u8]) -> Result<UnlockedVault> {
+        UnlockedVault::from_key(self.header.vault_id(), self.unwrap_key(password)?)
+    }
+
+    fn unwrap_key(&self, password: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         let wrapping_key = derive_password(password, &self.header)?;
         let mut bytes = Zeroizing::new(Vec::new());
         bytes
@@ -110,7 +119,24 @@ impl LockedVault {
             .map_err(|_| Error::UnlockFailed)?;
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&bytes);
-        UnlockedVault::from_key(self.header.vault_id(), key)
+        Ok(key)
+    }
+
+    pub(crate) fn rewrap(&self, current_password: &[u8], new_password: &[u8]) -> Result<Self> {
+        validate_password(new_password)?;
+        if current_password == new_password {
+            return Err(Error::InvalidFormat);
+        }
+        let key = self.unwrap_key(current_password)?;
+        let mut bytes = *self.header.as_bytes();
+        getrandom::getrandom(&mut bytes[32..48]).map_err(|_| Error::EntropyFailed)?;
+        getrandom::getrandom(&mut bytes[60..84]).map_err(|_| Error::EntropyFailed)?;
+        let header = Header::parse(&bytes)?;
+        let wrapped_key = Self::wrap_key(new_password, &header, &key)?;
+        Ok(Self {
+            header,
+            wrapped_key,
+        })
     }
 }
 

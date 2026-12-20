@@ -1,6 +1,7 @@
 import Shield from "./Shield";
 import DeleteDialog from "./DeleteDialog";
-import Settings from "./SettingsPanel";
+import Settings, { type SettingsSection } from "./SettingsPanel";
+import MasterPasswordForm from "./MasterPasswordForm";
 import Backup from "./RecoveryPanel";
 import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
@@ -26,6 +27,13 @@ const messages: Record<string, string> = {
   CreationGated: "Vault creation is unavailable in this build.",
   AlreadyExists: "That destination already exists. Choose an unused file.",
   ConfirmationMismatch: "The master passwords do not match.",
+  CurrentPasswordIncorrect: "The current master password is incorrect.",
+  PasswordUnchanged: "Choose a different new master password.",
+  InvalidMasterPassword: "Enter a valid master password.",
+  PasswordChangeUnavailable:
+    "Master password changes are available for standalone vaults only.",
+  SecureStorageUnavailable:
+    "Secure storage is unavailable. Try again after unlocking it.",
   Cancelled: "Operation cancelled.",
   ResourceLimit:
     "This operation exceeds the supported resource or time limits.",
@@ -48,6 +56,8 @@ const trackingMessages: Record<NonNullable<Status["trackingIssue"]>, string> = {
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null),
     [page, setPage] = useState("records"),
+    [settingsSection, setSettingsSection] =
+      useState<SettingsSection>("general"),
     [rows, setRows] = useState<Summary[]>([]),
     [query, setQuery] = useState(""),
     [selected, setSelected] = useState<VaultRecord | null>(null),
@@ -72,6 +82,7 @@ export default function App() {
     setError("");
     setNotice("");
     setPage("records");
+    setSettingsSection("general");
     setStatus((s) => (s ? { ...s, locked: true } : s));
   }, []);
   const run = useCallback(async (operation: Operation) => {
@@ -194,14 +205,17 @@ export default function App() {
       if (selection.current === row.id) setSelected(record);
     });
   };
-  const navigate = (next: string) => {
+  const navigate = (next: string, section: SettingsSection = "general") => {
     selection.current = "";
     setPage(next);
+    setSettingsSection(section);
     setSelected(null);
     setEditing(false);
     setDeleting(false);
     setError("");
     setNotice("");
+    if (next === "settings" && section === "general")
+      void refreshStatus().catch(report);
   };
   if (!status)
     return (
@@ -211,6 +225,31 @@ export default function App() {
         {error && <p role="alert">{error}</p>}
       </main>
     );
+  const backup = (
+    <Backup
+      readOnly={status.readOnly}
+      trackingMessage={
+        status.trackingIssue
+          ? trackingMessages[status.trackingIssue]
+          : undefined
+      }
+      key={revision.current}
+      unlocked={!status.locked}
+      embedded={!status.locked}
+      exists={status.exists}
+      onBack={status.locked ? () => navigate("records") : undefined}
+      onActivate={async () => {
+        await run({ kind: "recovery_activate" });
+        await refreshStatus();
+        navigate("records");
+      }}
+      busy={busy}
+      run={run}
+      perform={perform}
+      notify={setNotice}
+      onRefresh={reload}
+    />
+  );
   return (
     <div className="shell">
       <div className="experimental">
@@ -227,7 +266,6 @@ export default function App() {
             {[
               ["records", "All records"],
               ["generator", "Password generator"],
-              ["backup", "Backup & restore"],
               ["settings", "Settings"],
             ].map(([key, label]) => (
               <button
@@ -279,7 +317,7 @@ export default function App() {
             {notice}
           </div>
         )}
-        {status.locked && page !== "backup" && page !== "settings" ? (
+        {status.locked && page !== "backup" ? (
           <Unlock
             key={revision.current}
             status={status}
@@ -321,7 +359,7 @@ export default function App() {
                   {status.trackingIssue === "RecoveryRequired" && (
                     <button
                       className="secondary"
-                      onClick={() => navigate("backup")}
+                      onClick={() => navigate("settings", "backup")}
                     >
                       Open Backup &amp; Restore
                     </button>
@@ -461,32 +499,38 @@ export default function App() {
             notify={setNotice}
           />
         ) : page === "backup" ? (
-          <Backup
-            readOnly={status.readOnly}
-            trackingMessage={
-              status.trackingIssue
-                ? trackingMessages[status.trackingIssue]
-                : undefined
-            }
-            key={revision.current}
-            unlocked={!status.locked}
-            exists={status.exists}
-            onBack={status.locked ? () => navigate("records") : undefined}
-            onActivate={async () => {
-              await run({ kind: "recovery_activate" });
-              await refreshStatus();
-              navigate("records");
-            }}
-            busy={busy}
-            run={run}
-            perform={perform}
-            notify={setNotice}
-            onRefresh={reload}
-          />
+          backup
         ) : (
           <Settings
             status={status}
             busy={busy}
+            section={settingsSection}
+            select={(section) => navigate("settings", section)}
+            passwordChange={
+              status.passwordChangeAvailable && (
+                <MasterPasswordForm
+                  busy={busy}
+                  change={({ currentPassword, newPassword, confirmation }) =>
+                    void perform(async () => {
+                      if (newPassword !== confirmation)
+                        throw "ConfirmationMismatch";
+                      await request({
+                        kind: "change_master_password",
+                        currentPassword,
+                        newPassword,
+                        confirmation,
+                      });
+                      reset();
+                      setNotice(
+                        "Master password changed. Unlock with your new password.",
+                      );
+                      await refreshStatus();
+                    })
+                  }
+                />
+              )
+            }
+            backup={backup}
             save={(seconds) =>
               void perform(async () => {
                 await run({ kind: "configure", seconds });

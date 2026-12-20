@@ -95,6 +95,9 @@ impl Gate {
     }
     pub(crate) fn lock(&self) {
         let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_lock();
+    }
+    fn publish_lock(&self) {
         self.unlocked.store(false, Ordering::SeqCst);
         self.recovery.store(false, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -135,6 +138,15 @@ pub(crate) enum Operation {
     },
     Unlock {
         password: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ChangeMasterPassword {
+        #[serde(deserialize_with = "deserialize_secret")]
+        current_password: Zeroizing<String>,
+        #[serde(deserialize_with = "deserialize_secret")]
+        new_password: Zeroizing<String>,
+        #[serde(deserialize_with = "deserialize_secret")]
+        confirmation: Zeroizing<String>,
     },
     List {
         query: Option<String>,
@@ -177,6 +189,11 @@ pub(crate) enum Operation {
         field: String,
     },
 }
+fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordInput {
@@ -216,6 +233,15 @@ pub(crate) fn hex(id: &[u8; 16]) -> String {
 }
 fn error(e: vigipastore_core::Error) -> String {
     format!("{e:?}")
+}
+fn password_change_error(failure: vigipastore_core::Error) -> String {
+    use vigipastore_core::Error;
+    match failure {
+        Error::UnlockFailed => "CurrentPasswordIncorrect".into(),
+        Error::InvalidFormat => "InvalidMasterPassword".into(),
+        Error::UnsupportedFormat => "PasswordChangeUnavailable".into(),
+        failure => error(failure),
+    }
 }
 fn summary(r: vigipastore_core::StoredRecord) -> Value {
     json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login})
@@ -377,6 +403,30 @@ impl Controller {
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn with_standalone_pairing_descriptor<T>(
+        &self,
+        epoch: u64,
+        action: impl FnOnce([u8; 16], [u8; 32]) -> Result<T>,
+    ) -> Result<T> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        let vault = data.vault.as_ref().ok_or("Locked")?;
+        vault
+            .with_standalone_pairing_envelope(|envelope| {
+                if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+                    return Err("Locked".into());
+                }
+                action(
+                    envelope.header().vault_id(),
+                    vigipastore_pairing::envelope_hash(
+                        envelope.header().as_bytes(),
+                        envelope.wrapped_key(),
+                    ),
+                )
+            })
+            .map_err(error)?
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
     pub(crate) fn transfer_package(&self, epoch: u64) -> Result<Option<Vec<u8>>> {
         let data = self.data.lock().map_err(|_| "Busy")?;
         if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
@@ -461,9 +511,45 @@ impl Controller {
         Ok(())
     }
 
+    fn check_password_change(&self, vault: &Vault) -> Result<()> {
+        if vault.is_locked() {
+            return Err("Locked".into());
+        }
+        if self.tracking_issue().is_some() || vault.has_transfer_history() {
+            return Err("PasswordChangeUnavailable".into());
+        }
+        #[cfg(all(feature = "native", target_os = "macos"))]
+        self.check_pairing_setup(vault.authenticated_envelope().map_err(error)?)
+            .map_err(password_change_error)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    fn check_pairing_setup(
+        &self,
+        envelope: &vigipastore_core::LockedVault,
+    ) -> vigipastore_core::Result<()> {
+        use vigipastore_core::Error;
+        let header = envelope.header();
+        let hash = vigipastore_pairing::envelope_hash(header.as_bytes(), envelope.wrapped_key());
+        match (self.load_administrator)(header.vault_id(), hash) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(Error::UnsupportedFormat),
+            Err(_) => Err(Error::IntegrityFailed),
+        }
+    }
+
     pub(crate) fn status(&self) -> Value {
+        let data = self.data.lock().ok();
         let tracking_issue = self.tracking_issue();
-        json!({"readOnly":tracking_issue.is_some(),"trackingIssue":tracking_issue,"epoch":self.gate.epoch(),"locked":!self.gate.is_unlocked(),"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
+        let unlocked = self.gate.is_unlocked();
+        let password_change_available = unlocked
+            && data.is_some_and(|data| {
+                data.vault
+                    .as_ref()
+                    .is_some_and(|vault| self.check_password_change(vault).is_ok())
+            });
+        json!({"readOnly":tracking_issue.is_some(),"trackingIssue":tracking_issue,"passwordChangeAvailable":password_change_available,"epoch":self.gate.epoch(),"locked":!unlocked,"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
     }
     fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
         if !self.gate.valid(epoch) {
@@ -478,6 +564,9 @@ impl Controller {
         operation: Operation,
         path: Option<PathBuf>,
     ) -> Result<Value> {
+        if matches!(operation, Operation::Status {}) {
+            return Ok(self.status());
+        }
         let mut data = self.data.lock().map_err(|_| "Busy")?;
         self.ensure(epoch, &mut data)?;
         if self.tracking_issue().is_some()
@@ -493,8 +582,9 @@ impl Controller {
         if let Some(v) = &data.vault {
             v.cancellation_token().reset();
         }
+        let mut password_changed = false;
         let result = (|| match operation {
-            Operation::Status {} => Ok(self.status()),
+            Operation::Status {} => unreachable!("status handled before taking the data lock"),
             Operation::Create {
                 password,
                 confirmation,
@@ -532,6 +622,43 @@ impl Controller {
                 if vault.has_transfer_history() {
                     self.set_tracking_issue(Some(TrackingIssue::UnsupportedPlatform));
                 }
+                Ok(Value::Null)
+            }
+            Operation::ChangeMasterPassword {
+                current_password,
+                new_password,
+                confirmation,
+            } => {
+                let vault = data.vault.as_mut().ok_or("Locked")?;
+                self.check_password_change(vault)?;
+                if new_password.as_str() != confirmation.as_str() {
+                    return Err("ConfirmationMismatch".into());
+                }
+                if new_password.as_str() == current_password.as_str() {
+                    return Err("PasswordUnchanged".into());
+                }
+                let _transition = vault
+                    .change_master_password_with_commit_guard(
+                        current_password.as_bytes(),
+                        new_password.as_bytes(),
+                        |_envelope| {
+                            #[cfg(all(feature = "native", target_os = "macos"))]
+                            self.check_pairing_setup(_envelope)?;
+                            let transition = self
+                                .gate
+                                .transition
+                                .lock()
+                                .map_err(|_| vigipastore_core::Error::Busy)?;
+                            self.gate
+                                .valid(epoch)
+                                .then_some(transition)
+                                .ok_or(vigipastore_core::Error::Cancelled)
+                        },
+                    )
+                    .map_err(password_change_error)?;
+                data.lock();
+                self.gate.publish_lock();
+                password_changed = true;
                 Ok(Value::Null)
             }
             Operation::List { query } => {
@@ -677,6 +804,9 @@ impl Controller {
             }
             Operation::Copy { .. } => Err("InvalidFormat".into()),
         })();
+        if password_changed {
+            return result;
+        }
         if data.vault.as_ref().is_some_and(Vault::tracking_blocked) {
             self.set_tracking_issue(Some(TrackingIssue::StorageUnavailable));
         }
@@ -907,6 +1037,86 @@ mod workflow_tests {
             website: "https://example.test".into(),
             tags: vec!["tag".into()],
         }
+    }
+
+    #[test]
+    fn change_master_password_requires_confirmation_and_locks_on_success() {
+        let fixture = Fixture::new();
+        drop(fixture.source());
+        let controller = fixture.controller("source");
+        let unlock = |password: &str| {
+            controller.apply(
+                controller.gate.epoch(),
+                op(json!({"kind":"unlock","password":password})),
+                None,
+            )
+        };
+        let change = |current: &str, confirmation: &str| {
+            controller.apply(
+                0,
+                op(
+                    json!({"kind":"change_master_password","currentPassword":current,
+                    "newPassword":"replacement password","confirmation":confirmation}),
+                ),
+                None,
+            )
+        };
+        unlock("test password").unwrap();
+        assert_eq!(controller.status()["passwordChangeAvailable"], true);
+        assert_eq!(
+            change("test password", "different").unwrap_err(),
+            "ConfirmationMismatch"
+        );
+        assert_eq!(
+            change("wrong", "replacement password").unwrap_err(),
+            "CurrentPasswordIncorrect"
+        );
+        assert!(controller.gate.is_unlocked());
+        change("test password", "replacement password").unwrap();
+        assert!(!controller.gate.is_unlocked());
+        assert_eq!(controller.gate.epoch(), 1);
+        assert_eq!(controller.status()["passwordChangeAvailable"], false);
+        assert_eq!(unlock("test password").unwrap_err(), "UnlockFailed");
+        unlock("replacement password").unwrap();
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    #[test]
+    fn saved_pairing_setup_blocks_password_change_before_transfer() {
+        let fixture = Fixture::new();
+        drop(fixture.source());
+        let mut controller = fixture.controller("source");
+        controller
+            .apply(
+                0,
+                op(json!({"kind":"unlock","password":"test password"})),
+                None,
+            )
+            .unwrap();
+        controller.load_administrator = |vault, hash| {
+            vigipastore_pairing::AdministratorState::create(
+                vault,
+                hash,
+                "192.168.1.2:12345".parse().unwrap(),
+            )
+            .map(Some)
+            .map_err(|_| vigipastore_core::Error::Io)
+        };
+        assert_eq!(controller.status()["passwordChangeAvailable"], false);
+        assert_eq!(
+            controller
+                .apply(
+                    0,
+                    op(
+                        json!({"kind":"change_master_password","currentPassword":"test password",
+                    "newPassword":"new password","confirmation":"new password"})
+                    ),
+                    None,
+                )
+                .unwrap_err(),
+            "PasswordChangeUnavailable"
+        );
+        assert!(controller.gate.is_unlocked());
     }
     #[cfg(all(feature = "native", target_os = "macos"))]
     #[test]

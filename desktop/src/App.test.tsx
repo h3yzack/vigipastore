@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from "@testing-library/react";
+import { render, screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi, test, expect } from "vitest";
 import App from "./App";
@@ -80,8 +80,13 @@ test("main navigation appears after unlock and disappears on a native lock event
   await userEvent.click(screen.getByRole("button", { name: "Unlock vault" }));
   await screen.findByRole("navigation", { name: "Main navigation" });
   expect(screen.getByRole("button", { name: /^All records/ })).toBeEnabled();
-  for (const name of ["Password generator", "Backup & restore", "Settings"])
+  for (const name of ["Password generator", "Settings"])
     expect(screen.getByRole("button", { name })).toBeEnabled();
+  expect(
+    within(
+      screen.getByRole("navigation", { name: "Main navigation" }),
+    ).queryByRole("button", { name: "Backup & restore" }),
+  ).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Settings" }));
   locked = true;
   await act(async () => lock());
@@ -420,6 +425,9 @@ test("backup replacement is optional permission and exports report success", asy
   });
   render(<App />);
   await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  await userEvent.click(
     await screen.findByRole("button", { name: "Backup & restore" }),
   );
   const permission = screen.getByRole("checkbox", {
@@ -486,6 +494,71 @@ test("unlocked Settings contains Devices alongside General", async () => {
   ).toBeEnabled();
 });
 
+test("changing the master password validates confirmation and returns to unlock", async () => {
+  let locked = false;
+  call.mockClear();
+  call.mockImplementation(async (operation) => {
+    if (operation.kind === "status")
+      return { ...status, locked, passwordChangeAvailable: !locked };
+    if (operation.kind === "change_master_password") locked = true;
+    if (operation.kind === "list") return [];
+    return null;
+  });
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  await userEvent.type(
+    screen.getByLabelText("Current master password"),
+    "old sample",
+  );
+  await userEvent.type(
+    screen.getByLabelText("New master password", { exact: true }),
+    "new sample",
+  );
+  const confirmation = screen.getByLabelText("Confirm new master password");
+  await userEvent.type(confirmation, "mismatched sample");
+  await userEvent.click(
+    screen.getByRole("button", { name: "Change master password" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The master passwords do not match.",
+  );
+  expect(
+    call.mock.calls.some(
+      ([operation]) => operation.kind === "change_master_password",
+    ),
+  ).toBe(false);
+  await userEvent.type(
+    screen.getByLabelText("Current master password"),
+    "old sample",
+  );
+  await userEvent.type(
+    screen.getByLabelText("New master password", { exact: true }),
+    "new sample",
+  );
+  await userEvent.type(
+    screen.getByLabelText("Confirm new master password"),
+    "new sample",
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Change master password" }),
+  );
+  expect(call).toHaveBeenCalledWith({
+    kind: "change_master_password",
+    currentPassword: "old sample",
+    newPassword: "new sample",
+    confirmation: "new sample",
+  });
+  await screen.findByRole("button", { name: "Unlock vault" });
+  expect(
+    screen.getByRole("button", { name: "Restore vault from backup" }),
+  ).toBeEnabled();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Master password changed.",
+  );
+});
+
 test("checkpoint recovery leaves records available and offers a path to backup and recovery", async () => {
   call.mockImplementation(async (operation) => {
     if (operation.kind === "status") {
@@ -506,7 +579,7 @@ test("checkpoint recovery leaves records available and offers a path to backup a
     screen.getByRole("button", { name: "Open Backup & Restore" }),
   );
   expect(
-    screen.getByRole("heading", { name: "Backup & restore" }),
+    screen.getByRole("region", { name: "Backup & restore" }),
   ).toBeVisible();
 });
 

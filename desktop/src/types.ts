@@ -1,5 +1,6 @@
 export interface Status {
   readOnly?: boolean;
+  passwordChangeAvailable?: boolean;
   trackingIssue?:
     "StorageUnavailable" | "RecoveryRequired" | "UnsupportedPlatform" | null;
   epoch: number;

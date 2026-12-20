@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Summary, Work } from "./types";
 export default function Backup({
   unlocked,
+  embedded = false,
   readOnly = false,
   trackingMessage,
   exists,
@@ -14,6 +15,7 @@ export default function Backup({
   onRefresh,
 }: Work & {
   unlocked: boolean;
+  embedded?: boolean;
   readOnly?: boolean;
   trackingMessage?: string;
   exists: boolean;
@@ -26,13 +28,24 @@ export default function Backup({
     [ids, setIds] = useState<string[]>([]),
     [replace, setReplace] = useState(false);
   return (
-    <section className={unlocked ? "panel" : "panel locked-restore"}>
+    <section
+      className={
+        embedded
+          ? "settings-backup"
+          : unlocked
+            ? "panel"
+            : "panel locked-restore"
+      }
+      aria-label={embedded ? "Backup & restore" : undefined}
+    >
       {!unlocked && onBack && (
         <button className="restore-back" disabled={busy} onClick={onBack}>
           ← Back
         </button>
       )}
-      <h1>{unlocked ? "Backup & restore" : "Restore vault from backup"}</h1>
+      {!embedded && (
+        <h1>{unlocked ? "Backup & restore" : "Restore vault from backup"}</h1>
+      )}
       {unlocked && trackingMessage && <p role="status">{trackingMessage}</p>}
       <p>
         Backups are encrypted and require the master password used when they

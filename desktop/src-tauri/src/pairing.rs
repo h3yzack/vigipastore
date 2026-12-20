@@ -169,6 +169,17 @@ impl Pairing {
         }
     }
 
+    pub(crate) fn with_membership_transition<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _transition = self
+            .membership_transition
+            .lock()
+            .map_err(|_| "PairingUnavailable")?;
+        action()
+    }
+
     pub(crate) fn resume(&self, controller: &Arc<Controller>) {
         let epoch = controller.gate.epoch();
         if controller.gate.is_unlocked() {
@@ -350,11 +361,25 @@ impl Pairing {
             let state = AdministratorState::create(vault, envelope, endpoint)
                 .map_err(|_| "PairingUnavailable")?;
             let bytes = state.encode().map_err(|_| "PairingUnavailable")?;
-            SecKeychain::default()
-                .and_then(|keychain| {
-                    keychain.add_generic_password(ADMINISTRATOR_SERVICE, &account, &bytes)
-                })
-                .map_err(|_| "SecureStorageUnavailable")?;
+            controller.with_standalone_pairing_descriptor(
+                epoch,
+                |current_vault, current_envelope| {
+                    if (current_vault, current_envelope) != (vault, envelope) {
+                        return Err("PairingUnavailable".into());
+                    }
+                    if load_administrator(vault, envelope)
+                        .map_err(|_| "SecureStorageUnavailable")?
+                        .is_some()
+                    {
+                        return Err("PairingBusy".into());
+                    }
+                    SecKeychain::default()
+                        .and_then(|keychain| {
+                            keychain.add_generic_password(ADMINISTRATOR_SERVICE, &account, &bytes)
+                        })
+                        .map_err(|_| "SecureStorageUnavailable".into())
+                },
+            )?;
             let membership = state.membership().clone();
             (state, membership, Vec::new(), Some(listener))
         };

@@ -582,8 +582,8 @@ dialog::backdrop {
 }
 
 .settings-navigation {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(6rem, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   width: fit-content;
   gap: 0.25rem;
   padding: 0.25rem;
@@ -593,6 +593,7 @@ dialog::backdrop {
   background: #f7f8f4;
 }
 .settings-navigation button {
+  min-width: 6rem;
   min-height: 2.5rem;
   border: 0;
   background: transparent;
@@ -602,6 +603,48 @@ dialog::backdrop {
 .settings-navigation button[aria-pressed="true"] {
   background: #e1eddb;
   color: #1e5727;
+}
+.settings-card {
+  margin-bottom: 18px;
+  padding: 18px 20px;
+  border: 1px solid #dde2db;
+  border-radius: 9px;
+  background: #fff;
+}
+.settings-card h2,
+.settings-card > p {
+  margin: 0 0 6px;
+}
+.settings-card form {
+  max-width: 460px;
+}
+.timeout-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 9px;
+  margin-top: 14px;
+}
+.timeout-control label {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+.timeout-control input {
+  width: 88px;
+  margin: 0;
+}
+.timeout-control input,
+.timeout-control button {
+  height: 40px;
+  padding-block: 8px;
+}
+.settings-note {
+  padding: 10px 12px;
+  color: #4b5e50;
+  background: #f0f5ed;
+  border: 1px solid #e2ebe0;
+  border-radius: 6px;
 }
 .devices-panel .pairing-qr {
   display: block;
