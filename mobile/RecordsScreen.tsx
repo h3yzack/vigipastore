@@ -330,6 +330,7 @@ export default function RecordsScreen({
   lock,
   openBackup,
   openSync,
+  openRecovery,
   syncRevision,
   conflictCount,
   readOnly = false,
@@ -338,6 +339,7 @@ export default function RecordsScreen({
 }: {
   lock: () => void;
   openSync?: () => void;
+  openRecovery?: () => void;
   syncRevision?: number;
   conflictCount?: number;
   openBackup?: () => void;
@@ -592,6 +594,15 @@ export default function RecordsScreen({
                     openBackup?.();
                   }}
                 />
+                {openRecovery && (
+                  <Action
+                    label="Recovery"
+                    onPress={() => {
+                      setMenu(false);
+                      openRecovery();
+                    }}
+                  />
+                )}
               </>
             ) : (
               <Action

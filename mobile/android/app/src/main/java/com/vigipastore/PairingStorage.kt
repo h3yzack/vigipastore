@@ -19,12 +19,13 @@ import uniffi.vigipastore_mobile.ProtectedPairingStorage
 internal class PairingStorage(
     context: Context,
     private val isDisconnected: (ByteArray) -> Boolean,
+    scope: String = "",
 ) : ProtectedPairingStorage {
     private val storage = ProtectedFile(
-        context, "pairing.v1", "vigipastore-lan-pairing-v1", "com.vigipastore.lan-pairing.v1", 24 * 1024,
+        context, "pairing.v1" + scope, "vigipastore-lan-pairing-v1" + scope, "com.vigipastore.lan-pairing.v1" + scope, 24 * 1024,
     )
     private val removal = ProtectedFile(
-        context, "pairing-removal.v1", "vigipastore-lan-removal-v1", "com.vigipastore.lan-removal.v1", 48 * 1024,
+        context, "pairing-removal.v1" + scope, "vigipastore-lan-removal-v1" + scope, "com.vigipastore.lan-removal.v1" + scope, 48 * 1024,
     )
     private var pendingRemoval: ByteArray? = null
 
@@ -108,11 +109,11 @@ internal class PairingStorage(
     }
 }
 
-internal class CheckpointStorage(context: Context) : ProtectedCheckpoint {
+internal class CheckpointStorage(context: Context, scope: String = "") : ProtectedCheckpoint {
     // Rust validates the decrypted checkpoint against the vault, group and device.
     private val storage = ProtectedFile(
-        context, "origin-checkpoint.v1", "vigipastore-origin-checkpoint-v1",
-        "com.vigipastore.origin-checkpoint.v1", 4 * 1024,
+        context, "origin-checkpoint.v1" + scope, "vigipastore-origin-checkpoint-v1" + scope,
+        "com.vigipastore.origin-checkpoint.v1" + scope, 4 * 1024,
     )
 
     @Synchronized
@@ -126,7 +127,7 @@ internal class CheckpointStorage(context: Context) : ProtectedCheckpoint {
     override fun save(bytes: ByteArray) = storage.save(bytes)
 }
 
-private class ProtectedFile(
+internal class ProtectedFile(
     context: Context, name: String, private val alias: String, domain: String, private val maxBytes: Int,
 ) {
     private val file = AtomicFile(File(context.noBackupFilesDir, name))

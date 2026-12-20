@@ -14,6 +14,7 @@ import { SyncScreen, useLanSync } from './SyncScreen';
 import RecordsScreen, { Action } from './RecordsScreen';
 import PairingScreen from './PairingScreen';
 import BackupScreen, { backupError } from './BackupScreen';
+import RecoveryScreen from './RecoveryScreen';
 import { VaultShield } from './RecordIcon';
 
 const errors: Record<string, string> = {
@@ -33,20 +34,46 @@ function VaultScreen() {
   const [confirmation, setConfirmation] = useState('');
   const [message, setMessage] = useState('');
   const [page, setPage] = useState<
-    'records' | 'sync' | 'backup' | 'restore' | 'pairing'
+    | 'records'
+    | 'sync'
+    | 'backup'
+    | 'restore'
+    | 'pairing'
+    | 'rejoin'
+    | 'rejoined'
+    | 'recovery'
   >('records');
   const [exporting, setExporting] = useState(false);
   const [backupNotice, setBackupNotice] = useState('');
   const [removalNotice, setRemovalNotice] = useState(false);
+  const [hasArchive, setHasArchive] = useState(false);
   const creating = status === 'MISSING';
   const disconnected = status === 'UNLOCKED_DISCONNECTED';
   const removalPending = status === 'UNLOCKED_REMOVAL_PENDING';
   const syncStopped = disconnected || removalPending;
+  const unlocked = status === 'UNLOCKED' || status === 'UNLOCKED_READ_ONLY';
   const epoch = useRef(0);
   const onRemoved = useCallback((saved: boolean) => {
     setStatus(saved ? 'UNLOCKED_DISCONNECTED' : 'UNLOCKED_REMOVAL_PENDING');
   }, []);
   const sync = useLanSync(status === 'UNLOCKED', onRemoved);
+
+  useEffect(() => {
+    if (!unlocked) {
+      setHasArchive(false);
+      return;
+    }
+    let mounted = true;
+    vault.hasRecoveryArchive().then(
+      found => {
+        if (mounted && AppState.currentState === 'active') setHasArchive(found);
+      },
+      () => {},
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [unlocked]);
 
   const retryRemoval = useCallback(async () => {
     const generation = epoch.current;
@@ -122,7 +149,12 @@ function VaultScreen() {
         setMessage('');
         setStatus('LOADING');
         setPage(current =>
-          current === 'restore' || current === 'pairing' ? current : 'records',
+          current === 'restore' ||
+          current === 'pairing' ||
+          current === 'rejoin' ||
+          current === 'rejoined'
+            ? current
+            : 'records',
         );
       }
     });
@@ -208,9 +240,9 @@ function VaultScreen() {
     </Text>
   );
 
-  function leavePairing() {
+  function leavePairing(rejoined = false) {
     const generation = epoch.current;
-    setPage('records');
+    setPage(rejoined ? 'rejoined' : 'records');
     setStatus('LOADING');
     vault.status().then(
       result => {
@@ -224,21 +256,23 @@ function VaultScreen() {
     );
   }
 
-  if (page === 'pairing' && (creating || status === 'LOADING')) {
+  if (
+    page === 'rejoin' ||
+    (page === 'pairing' && (creating || status === 'LOADING'))
+  ) {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
-        <PairingScreen back={leavePairing} installed={leavePairing} />
+        <PairingScreen
+          rejoin={page === 'rejoin'}
+          back={() => leavePairing()}
+          installed={() => leavePairing(page === 'rejoin')}
+        />
       </SafeAreaView>
     );
   }
 
-  if (
-    status === 'UNLOCKED' ||
-    status === 'UNLOCKED_READ_ONLY' ||
-    syncStopped ||
-    page === 'restore'
-  ) {
+  if (unlocked || syncStopped || page === 'restore') {
     return (
       <SafeAreaView style={styles.safe}>
         {banner}
@@ -270,10 +304,35 @@ function VaultScreen() {
             disconnected={disconnected}
             removalPending={removalPending}
             retryRemoval={retryRemoval}
+            rejoin={disconnected ? () => setPage('rejoin') : undefined}
             lock={lock}
             back={() => setPage('records')}
           />
-        ) : page === 'records' || page === 'sync' ? (
+        ) : page === 'rejoined' && unlocked ? (
+          <ScrollView contentContainerStyle={styles.lockedContent}>
+            <View style={styles.card}>
+              <VaultShield size={48} />
+              <Text accessibilityRole="header" style={styles.title}>
+                Vault rejoined
+              </Text>
+              <Text style={styles.description}>
+                This phone is using the verified vault. You can review your
+                saved offline changes here or in Recovery later.
+              </Text>
+              <Action
+                label="Review recovery archive"
+                primary
+                onPress={() => setPage('recovery')}
+              />
+              <Action label="Go to vault" onPress={() => setPage('records')} />
+            </View>
+          </ScrollView>
+        ) : page === 'recovery' && unlocked ? (
+          <RecoveryScreen
+            back={() => setPage('records')}
+            readOnly={status === 'UNLOCKED_READ_ONLY'}
+          />
+        ) : page !== 'backup' && page !== 'restore' ? (
           <RecordsScreen
             syncRevision={sync.revision}
             conflictCount={sync.status?.conflicts.length}
@@ -289,6 +348,9 @@ function VaultScreen() {
             disconnected={syncStopped}
             refreshWriteAccess={refreshWriteAccess}
             lock={lock}
+            openRecovery={
+              unlocked && hasArchive ? () => setPage('recovery') : undefined
+            }
             openBackup={() => {
               setBackupNotice('');
               setPage('backup');

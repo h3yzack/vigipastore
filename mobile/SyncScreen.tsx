@@ -119,6 +119,7 @@ export function SyncScreen({
   disconnected = false,
   removalPending = false,
   retryRemoval,
+  rejoin,
   back,
   lock,
 }: {
@@ -126,6 +127,7 @@ export function SyncScreen({
   disconnected?: boolean;
   removalPending?: boolean;
   retryRemoval: () => void;
+  rejoin?: () => void;
   back: () => void;
   lock: () => void;
 }) {
@@ -138,6 +140,7 @@ export function SyncScreen({
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
+  const preparingRejoin = useRef(false);
   const live = () => mounted.current && AppState.currentState === 'active';
   useEffect(() => {
     mounted.current = true;
@@ -218,6 +221,33 @@ export function SyncScreen({
       if (live()) setBusy(false);
     }
   }
+  async function prepareRejoin() {
+    if (!rejoin || preparingRejoin.current) return;
+    preparingRejoin.current = true;
+    setBusy(true);
+    setMessage('');
+    try {
+      const result = await vault.beginRejoin();
+      if (live() && result === 'READY') {
+        rejoin();
+      } else if (live()) {
+        throw new Error();
+      }
+    } catch (error) {
+      if (!live()) return;
+      const code = (error as { code?: string })?.code;
+      const problem =
+        code === 'REJOIN_VERIFY_FAILED'
+          ? 'Could not verify the saved offline changes.'
+          : code === 'REJOIN_STORAGE_FAILED'
+          ? 'Could not save the offline changes on this phone.'
+          : 'Could not prepare to rejoin.';
+      setMessage(`${problem} Your local vault is still available. Try again.`);
+    } finally {
+      preparingRejoin.current = false;
+      if (live()) setBusy(false);
+    }
+  }
   const status = sync.status!;
   return (
     <View style={styles.screen}>
@@ -259,6 +289,14 @@ export function SyncScreen({
             <Text style={styles.value}>
               Your local vault is available to view, including offline edits.
             </Text>
+            {rejoin && (
+              <Action
+                label={busy ? 'Preparing to rejoin…' : 'Rejoin vault'}
+                primary
+                disabled={busy}
+                onPress={prepareRejoin}
+              />
+            )}
           </View>
         ) : review ? (
           <>

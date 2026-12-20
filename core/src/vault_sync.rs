@@ -416,7 +416,7 @@ impl Vault {
         tracking::reseal_bootstrap(db, op, session, &base, &inventory)
     }
 
-    fn with_sync<T>(
+    pub(super) fn with_sync<T>(
         &self,
         write: bool,
         run: impl FnOnce(

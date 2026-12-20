@@ -5,6 +5,7 @@ export interface Spec extends TurboModule {
   status(): Promise<string>;
   create(password: string, confirmation: string): Promise<string>;
   unlock(password: string): Promise<string>;
+  beginRejoin(): Promise<string>;
   pairingStatus(): Promise<string>;
   scanPairingInvitation(): Promise<string>;
   approvePairing(code: string): Promise<boolean>;
@@ -26,6 +27,13 @@ export interface Spec extends TurboModule {
   chooseBackup(): Promise<string>;
   clearBackupSelection(): void;
   restoreBackup(password: string): Promise<string>;
+  hasRecoveryArchive(): Promise<boolean>;
+  listRecoveryArchives(): Promise<string>;
+  openRecoveryArchive(id: string, password: string): Promise<string>;
+  listRecoveryRecords(): Promise<string>;
+  readRecoveryRecord(id: string): Promise<string>;
+  importRecoveryRecords(selections: string): Promise<string>;
+  closeRecoveryArchive(): void;
   listRecords(query: string): Promise<string>;
   readRecord(id: string): Promise<string>;
   saveRecord(id: string, fields: string): Promise<string>;

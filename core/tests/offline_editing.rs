@@ -869,3 +869,315 @@ fn a_remaining_device_preserves_excluded_history_across_reopen() {
         .unwrap();
     assert_eq!(kept, 1);
 }
+
+#[test]
+fn disconnected_archive_retains_history_and_import_checks_staleness_and_retries() {
+    use vigipastore_core::{ArchiveSelection, ArchiveStatus, DisconnectedArchive};
+
+    let mut fixture = Fixture::new();
+    let package = fixture.prepare();
+    let group = fixture.group().clone();
+    fixture.enable_mac(Checkpoint::default()).unwrap();
+    let source_id = fixture.record;
+    let origin = fixture.phone.peer();
+    let checkpoint = Checkpoint::default();
+    let old = fixture.directory.path().join("old.sqlite");
+    let (stage, _) =
+        vigipastore_core::PreparedRestore::prepare_first_transfer(&old, &package, &group, PASSWORD)
+            .unwrap();
+    let mut removed = stage.publish_first_transfer().unwrap().open().unwrap();
+    removed
+        .enable_local_tracking(&group, fixture.phone, Box::new(checkpoint.clone()))
+        .unwrap();
+    let wal = rusqlite::Connection::open(&old).unwrap();
+    let mode: String = wal
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    removed
+        .update_record(source_id, &example("retired phone edit"))
+        .unwrap();
+    let earlier = checkpoint.load().unwrap().unwrap();
+    let deleted = removed.create_record(&example("retired deletion")).unwrap();
+    removed.delete_record(deleted).unwrap();
+    removed.preserve_disconnected_vault();
+    assert!(
+        fixture
+            .directory
+            .path()
+            .join("old.sqlite-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 32
+    );
+
+    let archive_path = fixture.directory.path().join("archive.sqlite");
+    let frozen = removed
+        .create_disconnected_archive(&archive_path, &group, origin, &checkpoint)
+        .unwrap();
+    removed
+        .verify_disconnected_archive(&archive_path, &group, origin, &frozen)
+        .unwrap();
+    let mut wrong = frozen.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        removed.verify_disconnected_archive(&archive_path, &group, origin, &wrong),
+        Err(Error::IntegrityFailed)
+    ));
+    assert!(matches!(
+        DisconnectedArchive::open(&archive_path, PASSWORD, &group, origin, &wrong),
+        Err(Error::IntegrityFailed)
+    ));
+    assert!(matches!(
+        DisconnectedArchive::open(&archive_path, PASSWORD, &group, origin, &earlier),
+        Err(Error::IntegrityFailed)
+    ));
+    let wrong_identity = vigipastore_pairing::PeerIdentity {
+        tls_spki: [0; 32],
+        ..origin
+    };
+    assert!(matches!(
+        DisconnectedArchive::open(&archive_path, PASSWORD, &group, wrong_identity, &frozen),
+        Err(Error::IntegrityFailed)
+    ));
+    let archive =
+        DisconnectedArchive::open(&archive_path, PASSWORD, &group, origin, &frozen).unwrap();
+    fixture
+        .source
+        .sync_revoke(&fixture.membership, origin.id)
+        .unwrap();
+    let comparison = fixture
+        .source
+        .compare_disconnected_archive(&archive)
+        .unwrap();
+    let archived = comparison.iter().find(|r| r.id == source_id).unwrap();
+    assert_eq!(archived.status, ArchiveStatus::Different);
+    assert_eq!(
+        archive
+            .version(source_id, archived.versions[0].change)
+            .unwrap()
+            .unwrap()
+            .title,
+        "retired phone edit"
+    );
+    let tombstone = comparison.iter().find(|r| r.id == deleted).unwrap();
+    assert_eq!(tombstone.status, ArchiveStatus::OnlyInArchive);
+    assert!(tombstone.versions[0].deleted);
+    let mut selection = ArchiveSelection {
+        id: source_id,
+        change: archived.versions[0].change,
+        token: archived.token,
+    };
+    fixture
+        .source
+        .update_record(source_id, &example("new active copy"))
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .source
+            .import_disconnected_versions(&archive, &[selection]),
+        Err(Error::ConflictChanged)
+    ));
+    selection.token = fixture
+        .source
+        .compare_disconnected_archive(&archive)
+        .unwrap()
+        .iter()
+        .find(|r| r.id == source_id)
+        .unwrap()
+        .token;
+    let [copy] = fixture
+        .source
+        .import_disconnected_versions(&archive, &[selection])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_ne!(copy, source_id);
+    assert_eq!(
+        fixture.source.record(copy).unwrap().record.title,
+        "retired phone edit"
+    );
+    assert_eq!(
+        fixture
+            .source
+            .import_disconnected_versions(&archive, &[selection])
+            .unwrap(),
+        vec![copy]
+    );
+    fixture.source.delete_record(copy).unwrap();
+    assert_eq!(
+        fixture
+            .source
+            .import_disconnected_versions(&archive, &[selection])
+            .unwrap(),
+        vec![copy]
+    );
+    assert!(matches!(fixture.source.record(copy), Err(Error::NotFound)));
+    archive.cancellation_token().cancel();
+    assert!(matches!(
+        archive.version(source_id, selection.change),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn recovery_keeps_conflict_heads_and_atomically_signs_selected_versions_on_the_new_peer() {
+    use vigipastore_core::{ArchiveSelection, ArchiveStatus, DisconnectedArchive};
+    use vigipastore_pairing::inspect_change;
+
+    let mut fixture = Fixture::new();
+    let match_id = fixture.source.create_record(&example("unchanged")).unwrap();
+    let delete_id = fixture
+        .source
+        .create_record(&example("will be deleted"))
+        .unwrap();
+    let package = fixture.prepare();
+    let group = fixture.group().clone();
+    fixture.enable_mac(Checkpoint::default()).unwrap();
+    let id = fixture.record;
+    let old_origin = fixture.phone.peer();
+    let admin = fixture.administrator.keys().peer().id;
+    let old_checkpoint = Checkpoint::default();
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &fixture.directory.path().join("removed.sqlite"),
+        &package,
+        &group,
+        PASSWORD,
+    )
+    .unwrap();
+    let mut removed = stage.publish_first_transfer().unwrap().open().unwrap();
+    removed
+        .enable_local_tracking(&group, fixture.phone, Box::new(old_checkpoint.clone()))
+        .unwrap();
+    removed
+        .update_record(id, &example("old phone version"))
+        .unwrap();
+    fixture
+        .source
+        .update_record(id, &example("Mac version"))
+        .unwrap();
+    removed
+        .sync_receive(&[fixture.source.sync_entry(admin, 4).unwrap()])
+        .unwrap();
+    fixture
+        .source
+        .sync_receive(&[removed.sync_entry(old_origin.id, 1).unwrap()])
+        .unwrap();
+    removed.preserve_disconnected_vault();
+    let archive_path = fixture.directory.path().join("preserved.sqlite");
+    let mark = removed
+        .create_disconnected_archive(&archive_path, &group, old_origin, &old_checkpoint)
+        .unwrap();
+    let archive =
+        DisconnectedArchive::open(archive_path, PASSWORD, &group, old_origin, &mark).unwrap();
+
+    let revoke = fixture
+        .source
+        .sync_revoke(&fixture.membership, old_origin.id)
+        .unwrap();
+    let unresolved = fixture
+        .source
+        .compare_disconnected_archive(&archive)
+        .unwrap();
+    let entry = unresolved.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(entry.status, ArchiveStatus::CurrentUnresolved);
+    let mut titles: Vec<_> = entry
+        .versions
+        .iter()
+        .map(|version| version.title.as_deref().unwrap())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Mac version", "old phone version"]);
+
+    let heads: Vec<_> = fixture
+        .source
+        .sync_conflict(id)
+        .unwrap()
+        .iter()
+        .map(|version| version.change)
+        .collect();
+    fixture.source.sync_resolve(id, &heads, (admin, 4)).unwrap();
+    fixture.source.delete_record(delete_id).unwrap();
+    let fresh = DeviceKeys::generate().unwrap();
+    let new_origin = fresh.peer().id;
+    let granted = revoke
+        .propose_grant(
+            Grant {
+                peer: fresh.peer(),
+                name: "rejoined phone".into(),
+                transcript_hash: [13; 32],
+            },
+            fixture.administrator.keys().signing(),
+        )
+        .unwrap();
+    fixture.source.sync_membership(&granted).unwrap();
+    let package = fixture.source.first_transfer_package().unwrap();
+    let (stage, _) = vigipastore_core::PreparedRestore::prepare_first_transfer(
+        &fixture.directory.path().join("fresh.sqlite"),
+        &package,
+        &group,
+        PASSWORD,
+    )
+    .unwrap();
+    let mut active = stage.publish_first_transfer().unwrap().open().unwrap();
+    active
+        .enable_local_tracking(&group, fresh, Box::new(Checkpoint::default()))
+        .unwrap();
+    let comparisons = active.compare_disconnected_archive(&archive).unwrap();
+    assert_eq!(
+        comparisons
+            .iter()
+            .find(|r| r.id == match_id)
+            .unwrap()
+            .status,
+        ArchiveStatus::Matching
+    );
+    assert_eq!(
+        comparisons
+            .iter()
+            .find(|r| r.id == delete_id)
+            .unwrap()
+            .status,
+        ArchiveStatus::CurrentDeleted
+    );
+    let entry = comparisons.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(entry.status, ArchiveStatus::Different);
+    let first = ArchiveSelection {
+        id,
+        change: entry.versions[0].change,
+        token: entry.token,
+    };
+    let mut second = ArchiveSelection {
+        id,
+        change: entry.versions[1].change,
+        token: [0; 32],
+    };
+    assert!(matches!(
+        active.import_disconnected_versions(&archive, &[first, second]),
+        Err(Error::ConflictChanged)
+    ));
+    assert_eq!(active.records().unwrap().len(), 2);
+    assert_eq!(active.sync_status().unwrap().pending, 0);
+
+    second.token = entry.token;
+    let fresh_ids = active
+        .import_disconnected_versions(&archive, &[first, second])
+        .unwrap();
+    assert_ne!(fresh_ids[0], id);
+    assert_ne!(fresh_ids[1], id);
+    assert_ne!(fresh_ids[0], fresh_ids[1]);
+    for (index, &fresh_id) in fresh_ids.iter().enumerate() {
+        let counter = index as u64 + 1;
+        let bytes = active.sync_entry(new_origin, counter).unwrap();
+        let signed = inspect_change(&bytes).unwrap();
+        assert_eq!(signed.id, (new_origin, counter));
+        assert_eq!(signed.record.id, fresh_id);
+        assert!(signed.parents.is_empty());
+        assert_eq!(
+            active.record(fresh_id).unwrap().record.title,
+            entry.versions[index].title.as_deref().unwrap()
+        );
+    }
+    assert_eq!(active.record(id).unwrap().record.title, "Mac version");
+}

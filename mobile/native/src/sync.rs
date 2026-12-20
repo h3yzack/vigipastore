@@ -24,11 +24,11 @@ pub struct MobileVersion {
 }
 
 // Keep counters as strings through JavaScript, including values above 2^53.
-fn head_id((origin, counter): ChangeId) -> String {
+pub(crate) fn head_id((origin, counter): ChangeId) -> String {
     format!("{}:{counter}", encode_id(origin))
 }
 
-fn parse_head(value: &str) -> Result<ChangeId, RecordFailure> {
+pub(crate) fn parse_head(value: &str) -> Result<ChangeId, RecordFailure> {
     let (id, counter) = value.split_once(':').ok_or(RecordFailure::InvalidInput)?;
     let change = (
         decode_id(id)?,

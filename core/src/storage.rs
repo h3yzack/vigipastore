@@ -143,6 +143,14 @@ impl Storage {
     }
 
     pub(crate) fn connect(path: &Path, existing: bool) -> Result<Self> {
+        Self::connect_with_access(path, existing, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    }
+
+    pub(crate) fn connect_read_only(path: &Path) -> Result<Self> {
+        Self::connect_with_access(path, true, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    fn connect_with_access(path: &Path, existing: bool, access: OpenFlags) -> Result<Self> {
         let path = absolute_path(path)?;
         check_files(&path)?;
         if existing {
@@ -161,9 +169,7 @@ impl Storage {
                 return Err(Error::UnsupportedFormat);
             }
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut db = Connection::open_with_flags(&path, flags).map_err(|_| Error::Io)?;
         configure(&db)?;
         let cancellation = CancellationToken::default();

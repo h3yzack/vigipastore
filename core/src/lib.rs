@@ -16,7 +16,10 @@ pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
 pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};
 pub use tracking::TrackingCheckpoint;
-pub use vault::{CancellationToken, ConflictVersion, StoredRecord, SyncStatus, Vault};
+pub use vault::{
+    ArchiveComparison, ArchiveSelection, ArchiveStatus, ArchiveVersion, CancellationToken,
+    ConflictVersion, DisconnectedArchive, StoredRecord, SyncStatus, Vault,
+};
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors
 /// are included: those can contain input data or distinguish envelope failures.

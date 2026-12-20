@@ -1,5 +1,5 @@
 import React from 'react';
-import { AppState } from 'react-native';
+import { AppState, type AppStateStatus } from 'react-native';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import App from '../App';
 import PairingScreen from '../PairingScreen';
@@ -17,7 +17,16 @@ jest.mock('../specs/NativeVault', () => ({
   clearBackupSelection: jest.fn(),
   pairingStatus: jest.fn().mockResolvedValue('{"stage":"idle"}'),
   cancelPairing: jest.fn(),
+  discardPendingPairing: jest.fn(),
   cancelFirstTransfer: jest.fn().mockResolvedValue(true),
+  beginRejoin: jest.fn(),
+  hasRecoveryArchive: jest.fn().mockResolvedValue(false),
+  listRecoveryArchives: jest
+    .fn()
+    .mockResolvedValue('[{"id":"archive-a","createdAt":1700000000000}]'),
+  closeRecoveryArchive: jest.fn(),
+  removalNotice: jest.fn().mockResolvedValue(false),
+  syncStatus: jest.fn().mockResolvedValue('null'),
   scanPairingInvitation: jest.fn(),
   downloadFirstVault: jest.fn(),
   installFirstVault: jest.fn(),
@@ -477,6 +486,159 @@ test('authenticated removal leaves a read-only copy and a persistent sync status
     jest.useRealTimers();
     AppState.currentState = previous;
   }
+});
+
+describe('rejoining a disconnected vault', () => {
+  let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+  let previous: typeof AppState.currentState;
+  let appStateListeners: Set<(next: AppStateStatus) => void>;
+  const originalAddEventListener = AppState.addEventListener;
+
+  const button = (name: string) =>
+    renderer!.root.findAll(
+      node =>
+        node.props.accessibilityRole === 'button' &&
+        (node.props.accessibilityLabel === name ||
+          node.findAllByProps({ children: name }).length > 0),
+    )[0];
+
+  async function press(name: string) {
+    const action = button(name);
+    expect(action).toBeDefined();
+    await act(async () => action.props.onPress());
+  }
+
+  beforeEach(async () => {
+    previous = AppState.currentState;
+    AppState.currentState = 'active';
+    jest.useFakeTimers();
+    appStateListeners = new Set();
+    AppState.addEventListener = (event, listener) => {
+      const onChange = listener as (next: AppStateStatus) => void;
+      if (event === 'change') appStateListeners.add(onChange);
+      return {
+        remove: () => {
+          appStateListeners.delete(onChange);
+        },
+      };
+    };
+    jest.mocked(vault.status).mockResolvedValue('UNLOCKED_DISCONNECTED');
+    jest.mocked(vault.beginRejoin).mockReset().mockResolvedValue('READY');
+    jest.mocked(vault.pairingStatus).mockResolvedValue('{"stage":"idle"}');
+    jest.mocked(vault.cancelFirstTransfer).mockClear();
+    jest
+      .mocked(vault.scanPairingInvitation)
+      .mockReset()
+      .mockResolvedValue('CANCELLED');
+    jest.mocked(vault.syncStatus).mockResolvedValue('null');
+    await act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    await press('Vault actions');
+    await press('Wi-Fi sync');
+  });
+
+  afterEach(async () => {
+    await act(async () => renderer?.unmount());
+    renderer = undefined;
+    jest.mocked(vault.status).mockResolvedValue('MISSING');
+    jest.mocked(vault.pairingStatus).mockResolvedValue('{"stage":"idle"}');
+    jest.mocked(vault.hasRecoveryArchive).mockResolvedValue(false);
+    AppState.addEventListener = originalAddEventListener;
+    jest.useRealTimers();
+    AppState.currentState = previous;
+  });
+
+  test('prepares the archive on one tap and starts scanning only after success', async () => {
+    jest
+      .mocked(vault.beginRejoin)
+      .mockRejectedValueOnce({ code: 'REJOIN_VERIFY_FAILED' });
+    await press('Rejoin vault');
+    expect(vault.beginRejoin).toHaveBeenCalledTimes(1);
+    expect(vault.scanPairingInvitation).not.toHaveBeenCalled();
+    expect(JSON.stringify(renderer!.toJSON())).toContain(
+      'Your local vault is still available',
+    );
+    await press('Rejoin vault');
+    expect(vault.beginRejoin).toHaveBeenCalledTimes(2);
+    expect(vault.scanPairingInvitation).toHaveBeenCalledTimes(1);
+    expect(button('Scan pairing QR')).toBeDefined();
+  });
+
+  test('cancels back to the read-only offline vault and can retry', async () => {
+    await press('Rejoin vault');
+    await press('Cancel rejoin');
+    expect(vault.cancelFirstTransfer).toHaveBeenCalledTimes(1);
+    expect(button('Vault actions')).toBeDefined();
+    expect(button('New record')).toBeUndefined();
+    await press('Vault actions');
+    await press('Wi-Fi sync');
+    await press('Rejoin vault');
+    expect(button('Scan pairing QR')).toBeDefined();
+  });
+
+  test('can discard an unfinished pairing and scan again without recreating the archive', async () => {
+    jest.mocked(vault.pairingStatus).mockResolvedValue('{"stage":"pending"}');
+    jest
+      .mocked(vault.discardPendingPairing)
+      .mockImplementationOnce(async () => {
+        jest.mocked(vault.pairingStatus).mockResolvedValue('{"stage":"idle"}');
+        return true;
+      });
+    await press('Rejoin vault');
+    await press('Discard pending pairing');
+    await act(async () => jest.advanceTimersByTime(400));
+    expect(button('Scan pairing QR')).toBeDefined();
+    expect(vault.beginRejoin).toHaveBeenCalledTimes(1);
+    expect(vault.discardPendingPairing).toHaveBeenCalledTimes(1);
+  });
+
+  test('continues pairing when the Android scanner pauses the app and locks the offline vault', async () => {
+    await press('Rejoin vault');
+    expect(vault.scanPairingInvitation).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      AppState.currentState = 'background';
+      appStateListeners.forEach(listener => listener('background'));
+    });
+
+    jest.mocked(vault.status).mockResolvedValue('LOCKED');
+    jest
+      .mocked(vault.pairingStatus)
+      .mockResolvedValue('{"stage":"transferReady"}');
+    await act(async () => {
+      AppState.currentState = 'active';
+      appStateListeners.forEach(listener => listener('active'));
+      jest.advanceTimersByTime(400);
+    });
+    expect(button('Verify and rejoin')).toBeDefined();
+    expect(button('Unlock vault')).toBeUndefined();
+    await press('Cancel rejoin');
+    expect(button('Unlock vault')).toBeDefined();
+  });
+
+  test('offers recovery after the incoming vault has been activated', async () => {
+    await press('Rejoin vault');
+    jest
+      .mocked(vault.pairingStatus)
+      .mockResolvedValue('{"stage":"transferReady"}');
+    await act(async () => jest.advanceTimersByTime(400));
+    const password = renderer!.root.findByProps({
+      accessibilityLabel: 'Master password',
+    });
+    await act(async () => password.props.onChangeText('test-only'));
+    jest.mocked(vault.installFirstVault).mockImplementationOnce(async () => {
+      jest.mocked(vault.status).mockResolvedValue('UNLOCKED');
+      jest.mocked(vault.hasRecoveryArchive).mockResolvedValue(true);
+      return 'INSTALLED';
+    });
+    await press('Verify and rejoin');
+    expect(vault.installFirstVault).toHaveBeenLastCalledWith('test-only');
+    expect(button('Review recovery archive')).toBeDefined();
+    await press('Go to vault');
+    await press('Vault actions');
+    await press('Recovery');
+    expect(button('Unlock archive')).toBeDefined();
+  });
 });
 
 test('duplicate enrollment tells Android the saved pairing was kept', async () => {

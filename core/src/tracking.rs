@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use vigipastore_pairing::{
     decode_bootstrap_checked, inspect_change, ChangeId, ChangeInfo, DeviceKeys, Group, History,
-    Membership,
+    Membership, PeerIdentity,
 };
 
 use crate::{
@@ -71,32 +71,54 @@ impl LocalTracking {
         package: &[u8],
     ) -> Result<VerifiedHistory> {
         self.sync_cache.take();
-        let (base, _) = snapshot.bootstrap.ok_or(Error::InvalidFormat)?;
         let saved = self.checkpoint.load()?;
-        let origin = self.keys.peer();
+        Self::verify_history(
+            db,
+            op,
+            snapshot,
+            package,
+            &self.group,
+            self.keys.peer(),
+            saved.as_deref(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_history(
+        db: &Connection,
+        op: &Operation,
+        snapshot: &Snapshot,
+        package: &[u8],
+        group: &Group,
+        origin: PeerIdentity,
+        saved: Option<&[u8]>,
+        archived: bool,
+    ) -> Result<VerifiedHistory> {
+        let (base, _) = snapshot.bootstrap.ok_or(Error::InvalidFormat)?;
         let mark = Mark {
-            vault: self.group.vault,
-            group: self.group.id,
+            vault: group.vault,
+            group: group.id,
             origin: origin.id,
             base,
             count: 0,
             hash: base,
         };
-        let expected = saved.as_deref().map(Mark::decode).transpose()?;
+        let expected = saved.map(Mark::decode).transpose()?;
         if let Some(expected) = expected.as_ref() {
             if !snapshot.tracking || !expected.matches_device(&mark) {
                 return Err(Error::IntegrityFailed);
             }
         }
         let mut interrupted = None;
-        let bootstrap = decode_bootstrap_checked(package, &self.group, || {
+        let bootstrap = decode_bootstrap_checked(package, group, || {
             op.check().map_err(|error| {
                 interrupted = Some(error);
                 vigipastore_pairing::PairingError::Invalid
             })
         })
         .map_err(|_| interrupted.unwrap_or(Error::IntegrityFailed))?;
-        if origin != self.group.administrator
+        if origin != group.administrator
             && !bootstrap
                 .membership
                 .grants()
@@ -107,6 +129,7 @@ impl LocalTracking {
         let mut verified = VerifiedHistory {
             history: bootstrap.history,
             indexed: BTreeMap::new(),
+            archived_heads: archived.then(BTreeMap::new),
             records: BTreeSet::new(),
             verified_stages: BTreeSet::new(),
             needs_checkpoint: false,
@@ -124,7 +147,7 @@ impl LocalTracking {
         if snapshot.tracking {
             storage::visit_local_changes(db, op, |sequence, entry| {
                 if snapshot.sync && entry[0] == MEMBERSHIP_EXTENSION {
-                    let membership = Membership::decode_chain(&self.group, &entry[1..])
+                    let membership = Membership::decode_chain(group, &entry[1..])
                         .map_err(|_| Error::IntegrityFailed)?;
                     if membership.tip() == verified.history.membership().tip() {
                         return Err(Error::IntegrityFailed);
@@ -276,6 +299,29 @@ impl LocalTracking {
     }
 }
 
+// Replay the journal using public device identity. Archive inspection never
+// loads a retired signing or transport key.
+pub(crate) fn verify_archived_history(
+    db: &Connection,
+    op: &Operation,
+    snapshot: &Snapshot,
+    package: &[u8],
+    group: &Group,
+    origin: PeerIdentity,
+    checkpoint: &[u8],
+) -> Result<VerifiedHistory> {
+    LocalTracking::verify_history(
+        db,
+        op,
+        snapshot,
+        package,
+        group,
+        origin,
+        Some(checkpoint),
+        true,
+    )
+}
+
 struct CachedHistory {
     version: i64,
     history: VerifiedHistory,
@@ -294,6 +340,7 @@ struct IndexedChange {
 pub(crate) struct VerifiedHistory {
     pub(crate) history: History,
     indexed: BTreeMap<ChangeId, IndexedChange>,
+    archived_heads: Option<BTreeMap<[u8; 16], BTreeSet<ChangeId>>>,
     records: BTreeSet<[u8; 16]>,
     pub(crate) verified_stages: BTreeSet<[u8; 16]>,
     pub(crate) needs_checkpoint: bool,
@@ -304,6 +351,22 @@ impl VerifiedHistory {
     // Tombstoned IDs remain reserved.
     pub(crate) fn contains(&self, id: &[u8; 16]) -> bool {
         self.history.contains_record(id)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Vec<u8> {
+        self.mark.encode().to_vec()
+    }
+
+    pub(crate) fn row_hash(&self, change: ChangeId) -> Option<[u8; 32]> {
+        self.indexed[&change].row_hash
+    }
+
+    pub(crate) fn archive_heads(&self, id: &[u8; 16]) -> BTreeSet<ChangeId> {
+        let mut heads: BTreeSet<_> = self.history.heads(id).iter().copied().collect();
+        if let Some(archived) = self.archived_heads.as_ref().and_then(|all| all.get(id)) {
+            heads.extend(archived);
+        }
+        heads
     }
 
     pub(crate) fn live_record(&self, id: &[u8; 16]) -> bool {
@@ -384,6 +447,13 @@ impl VerifiedHistory {
     fn index(&mut self, info: ChangeInfo<'_>, location: Location) {
         let record = info.record;
         self.records.insert(record.id);
+        if let Some(all) = &mut self.archived_heads {
+            let heads = all.entry(record.id).or_default();
+            for parent in info.parents {
+                heads.remove(&parent);
+            }
+            heads.insert(info.id);
+        }
         self.indexed.insert(
             info.id,
             IndexedChange {
