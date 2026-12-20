@@ -99,12 +99,6 @@ async fn request(
                 .file()
                 .set_title("Open encrypted backup")
                 .blocking_pick_file(),
-            Operation::RecoveryCreate {} => app
-                .dialog()
-                .file()
-                .set_title("Create separate recovered vault")
-                .set_file_name("vigipastore-recovered.sqlite")
-                .blocking_save_file(),
             _ => None,
         }
         .and_then(|p| p.into_path().ok());

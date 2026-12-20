@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
@@ -175,7 +177,6 @@ pub(crate) enum Operation {
         password: String,
     },
     RecoveryList {},
-    RecoveryCreate {},
     RecoveryActivate {},
     RecoveryImport {
         ids: Vec<String>,
@@ -246,6 +247,62 @@ fn password_change_error(failure: vigipastore_core::Error) -> String {
 fn summary(r: vigipastore_core::StoredRecord) -> Value {
     json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login})
 }
+const BACKUP_EXPORT_TIMESTAMP_MARKER: &[u8] = b"VPE1";
+const MAX_DESKTOP_TIMESTAMP_MS: u64 = 8_640_000_000_000_000;
+
+fn read_backup_export(path: &Path) -> io::Result<u64> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid backup export timestamp",
+        )
+    };
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid());
+    }
+
+    let mut bytes = Vec::new();
+    let limit = BACKUP_EXPORT_TIMESTAMP_MARKER.len() + size_of::<u64>() + 1;
+    File::open(path)?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    let timestamp = bytes
+        .strip_prefix(BACKUP_EXPORT_TIMESTAMP_MARKER)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
+        .filter(|time| (1..=MAX_DESKTOP_TIMESTAMP_MS).contains(time))
+        .ok_or_else(invalid)?;
+    Ok(timestamp)
+}
+
+fn record_backup_export(path: &Path) -> io::Result<()> {
+    // The user can export to any writable location, including this path.
+    // Preserve foreign files even if they appeared during backup publication.
+    let replace = match read_backup_export(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let timestamp = now()
+        .checked_mul(1000)
+        .filter(|time| (1..=MAX_DESKTOP_TIMESTAMP_MS).contains(time))
+        .ok_or_else(|| io::Error::other("Backup export time unavailable"))?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(BACKUP_EXPORT_TIMESTAMP_MARKER)?;
+    staged.write_all(&timestamp.to_le_bytes())?;
+    staged.as_file().sync_all()?;
+    if replace {
+        staged.persist(path)?;
+    } else {
+        staged.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
 struct Data {
     vault: Option<Vault>,
     recovery: Option<RecoveredVault>,
@@ -539,17 +596,40 @@ impl Controller {
         }
     }
 
+    fn backup_export_path(&self, vault: &Vault) -> Result<PathBuf> {
+        let id = vault
+            .authenticated_envelope()
+            .map_err(error)?
+            .header()
+            .vault_id();
+        Ok(self
+            .path
+            .with_file_name(format!("last-backup-export-{}", hex(&id))))
+    }
+
     pub(crate) fn status(&self) -> Value {
         let data = self.data.lock().ok();
         let tracking_issue = self.tracking_issue();
         let unlocked = self.gate.is_unlocked();
-        let password_change_available = unlocked
-            && data.is_some_and(|data| {
-                data.vault
-                    .as_ref()
-                    .is_some_and(|vault| self.check_password_change(vault).is_ok())
-            });
-        json!({"readOnly":tracking_issue.is_some(),"trackingIssue":tracking_issue,"passwordChangeAvailable":password_change_available,"epoch":self.gate.epoch(),"locked":!unlocked,"exists":self.path.exists(),"creationEnabled":creation_enabled(),"timeout":self.gate.timeout()})
+        let vault = data
+            .as_ref()
+            .and_then(|data| data.vault.as_ref())
+            .filter(|_| unlocked);
+        let password_change_available =
+            vault.is_some_and(|vault| self.check_password_change(vault).is_ok());
+        json!({
+            "readOnly": tracking_issue.is_some(),
+            "trackingIssue": tracking_issue,
+            "passwordChangeAvailable": password_change_available,
+            "lastBackupExport": vault
+                .and_then(|vault| self.backup_export_path(vault).ok())
+                .and_then(|path| read_backup_export(&path).ok()),
+            "epoch": self.gate.epoch(),
+            "locked": !unlocked,
+            "exists": self.path.exists(),
+            "creationEnabled": creation_enabled(),
+            "timeout": self.gate.timeout()
+        })
     }
     fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
         if !self.gate.valid(epoch) {
@@ -725,16 +805,32 @@ impl Controller {
             Operation::Export { replace } => {
                 let vault = data.vault.as_ref().ok_or("Locked")?;
                 let destination = path.ok_or("Cancelled")?;
-                match vault.export_backup(&destination, BackupWriteMode::CreateNew) {
+                let timestamp_path = self.backup_export_path(vault)?;
+                let durable = match vault
+                    .export_backup_with_durability(&destination, BackupWriteMode::CreateNew)
+                {
                     Err(vigipastore_core::Error::AlreadyExists) if replace => vault
-                        .export_backup(&destination, BackupWriteMode::ReplaceExisting)
-                        .map_err(error)?,
-                    result => result.map_err(error)?,
+                        .export_backup_with_durability(
+                            &destination,
+                            BackupWriteMode::ReplaceExisting,
+                        ),
+                    result => result,
                 }
-                Ok(Value::Null)
+                .map_err(error)?;
+                let outcome = if !durable {
+                    "unconfirmed"
+                } else if record_backup_export(&timestamp_path).is_err() {
+                    "unrecorded"
+                } else {
+                    "recorded"
+                };
+                Ok(json!(outcome))
             }
             Operation::Recover { password } => {
                 let password = Zeroizing::new(password);
+                if self.path.exists() && !self.gate.is_unlocked() {
+                    return Err("Locked".into());
+                }
                 data.recovery = None;
                 data.recovery = Some(
                     RecoveredVault::open(path.ok_or("Cancelled")?, password.as_bytes())
@@ -752,18 +848,6 @@ impl Controller {
                     .map(summary)
                     .collect(),
             )),
-            Operation::RecoveryCreate {} => {
-                let destination = path.ok_or("Cancelled")?;
-                if destination == self.path {
-                    return Err("AlreadyExists".into());
-                }
-                data.recovery
-                    .as_ref()
-                    .ok_or("NotFound")?
-                    .create_vault(destination)
-                    .map_err(error)?;
-                Ok(Value::Null)
-            }
             Operation::RecoveryActivate {} => {
                 if self.path.exists() || data.vault.is_some() {
                     return Err("AlreadyExists".into());
@@ -1063,6 +1147,14 @@ mod workflow_tests {
         };
         unlock("test password").unwrap();
         assert_eq!(controller.status()["passwordChangeAvailable"], true);
+        controller
+            .apply(
+                0,
+                Operation::Export { replace: false },
+                Some(fixture.path("backup")),
+            )
+            .unwrap();
+        let last_export = controller.status()["lastBackupExport"].as_u64().unwrap();
         assert_eq!(
             change("test password", "different").unwrap_err(),
             "ConfirmationMismatch"
@@ -1078,6 +1170,7 @@ mod workflow_tests {
         assert_eq!(controller.status()["passwordChangeAvailable"], false);
         assert_eq!(unlock("test password").unwrap_err(), "UnlockFailed");
         unlock("replacement password").unwrap();
+        assert_eq!(controller.status()["lastBackupExport"], last_export);
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
@@ -1196,6 +1289,111 @@ mod workflow_tests {
         )
         .unwrap();
         (f, c)
+    }
+
+    #[test]
+    fn confirmed_export_is_remembered_across_restarts_and_failed_exports() {
+        let (f, c) = export_fixture();
+        assert_eq!(c.status()["lastBackupExport"], Value::Null);
+        let destination = f.path("recorded-backup");
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::Export { replace: false },
+                Some(destination.clone())
+            )
+            .unwrap(),
+            "recorded"
+        );
+        let stamp = c.status()["lastBackupExport"].as_u64().unwrap();
+        assert!(stamp > 0);
+        assert_eq!(
+            c.apply(0, Operation::Export { replace: false }, None)
+                .unwrap_err(),
+            "Cancelled"
+        );
+        assert_eq!(
+            c.apply(0, Operation::Export { replace: false }, Some(destination))
+                .unwrap_err(),
+            "AlreadyExists"
+        );
+        assert_eq!(c.status()["lastBackupExport"], stamp);
+        let path = c.path.clone();
+        drop(c);
+        let reopened = Controller::new(path);
+        reopened
+            .apply(
+                0,
+                Operation::Unlock {
+                    password: "test password".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.status()["lastBackupExport"], stamp);
+    }
+
+    #[test]
+    fn export_to_the_timestamp_path_keeps_the_encrypted_backup() {
+        let (_fixture, c) = export_fixture();
+        let destination = {
+            let data = c.data.lock().unwrap();
+            c.backup_export_path(data.vault.as_ref().unwrap()).unwrap()
+        };
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::Export { replace: false },
+                Some(destination.clone())
+            )
+            .unwrap(),
+            "unrecorded"
+        );
+        assert_eq!(c.status()["lastBackupExport"], Value::Null);
+        let recovered = RecoveredVault::open(destination, b"test password").unwrap();
+        assert_eq!(recovered.records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn invalid_backups_preserve_the_current_vault_and_clear_previous_recovery() {
+        let (f, c) = export_fixture();
+        let backup = f.path("backup");
+        let corrupt = f.path("corrupt-backup");
+        c.apply(
+            0,
+            Operation::Export { replace: false },
+            Some(backup.clone()),
+        )
+        .unwrap();
+        std::fs::write(&corrupt, b"invalid backup").unwrap();
+        let records = c.apply(0, Operation::List { query: None }, None).unwrap();
+        for (path, password) in [(&backup, "wrong password"), (&corrupt, "test password")] {
+            c.apply(
+                0,
+                Operation::Recover {
+                    password: "test password".into(),
+                },
+                Some(backup.clone()),
+            )
+            .unwrap();
+            assert!(c
+                .apply(
+                    0,
+                    Operation::Recover {
+                        password: password.into()
+                    },
+                    Some(path.to_path_buf())
+                )
+                .is_err());
+            assert_eq!(
+                c.apply(0, Operation::RecoveryList {}, None).unwrap_err(),
+                "NotFound"
+            );
+            assert_eq!(
+                c.apply(0, Operation::List { query: None }, None).unwrap(),
+                records
+            );
+        }
     }
 
     #[test]
@@ -1466,6 +1664,14 @@ mod workflow_tests {
             .unwrap();
         c.apply(
             epoch,
+            op(json!({"kind":"save","id":null,"record":{"title":"Existing record","login":"","password":"","website":"","notes":"","tags":[]}})),
+            None,
+        ).unwrap();
+        let existing_rows = c
+            .apply(epoch, Operation::List { query: None }, None)
+            .unwrap();
+        c.apply(
+            epoch,
             Operation::Recover {
                 password: "test password".into(),
             },
@@ -1491,8 +1697,11 @@ mod workflow_tests {
         let rows = c
             .apply(epoch, Operation::List { query: None }, None)
             .unwrap();
-        assert_eq!(rows.as_array().unwrap().len(), 1);
-        assert_ne!(rows[0]["id"], hex(&id));
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&existing_rows[0]));
+        let imported = rows.iter().find(|row| row["title"] == "Edited").unwrap();
+        assert_ne!(imported["id"], hex(&id));
         c.lock();
         assert!(c
             .apply(epoch, Operation::List { query: None }, None)
@@ -1530,26 +1739,36 @@ mod workflow_tests {
         .unwrap();
         assert!(c.gate.has_session());
         assert!(!c.gate.is_unlocked());
-        c.apply(
-            epoch,
-            Operation::RecoveryCreate {},
-            Some(f.path("separate")),
-        )
-        .unwrap();
-        assert!(!f.path("active").exists());
+        let active = f.path("active");
+        assert!(!active.exists());
+
+        // An existing vault can appear between reviewing and confirming a restore.
+        std::fs::copy(f.path("source"), &active).unwrap();
+        let before = std::fs::read(&active).unwrap();
+        assert_eq!(
+            c.apply(epoch, Operation::RecoveryActivate {}, None)
+                .unwrap_err(),
+            "AlreadyExists"
+        );
+        assert_eq!(std::fs::read(&active).unwrap(), before);
+        std::fs::remove_file(&active).unwrap();
+
         c.apply(epoch, Operation::RecoveryActivate {}, None)
             .unwrap();
         assert!(c.status()["exists"].as_bool().unwrap());
         assert!(!c.gate.is_unlocked());
         let before = std::fs::read(f.path("active")).unwrap();
-        c.apply(
-            epoch,
-            Operation::Recover {
-                password: "test password".into(),
-            },
-            Some(f.path("backup")),
-        )
-        .unwrap();
+        assert_eq!(
+            c.apply(
+                epoch,
+                Operation::Recover {
+                    password: "test password".into()
+                },
+                Some(f.path("backup")),
+            )
+            .unwrap_err(),
+            "Locked"
+        );
         assert!(c
             .apply(epoch, Operation::RecoveryActivate {}, None)
             .is_err());

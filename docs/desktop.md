@@ -124,14 +124,15 @@ paths, input data or parser diagnostics. Neither application layer logs secrets.
 
 Backup destinations and recovery sources are chosen through native dialogs in
 Rust; the renderer receives no general filesystem access. Export defaults to
-refusing replacement; replacing a backup requires explicit selection. Recovery
-first verifies the entire backup and presents its record summaries. Users may
-create a separate recovered SQLite file or explicitly import selected records
-into an unlocked active vault. On a clean installation, the separate action
-“Use recovered vault on this device” creates the active vault only if its path
-and sidecars are unused. It opens locked and requires the backup password.
-Existing active vaults are never replaced by recovery. See the
-[core backup limitations](../core/README.md#encrypted-backup-and-recovery).
+refusing replacement. Replacing a backup requires explicit selection. Settings
+shows the last successful manual export for this vault on this device.
+
+Recovery verifies the backup before showing its record summaries. Users with an
+existing vault unlock it and import selected records as new entries from
+**Settings → Backup & restore**. On first launch, **Restore as My vault** creates
+the active vault only when the destination and its SQLite sidecars are unused.
+The restored vault opens locked and uses the backup’s master password.
+See the [core backup limitations](../core/README.md#encrypted-backup-and-recovery).
 
 ## Locking and clipboard
 
