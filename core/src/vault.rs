@@ -160,6 +160,72 @@ impl Vault {
         self.envelope.as_ref().ok_or(Error::Locked)
     }
 
+    /// Replace the password envelope of an unlocked standalone vault.
+    /// The record key, ciphertext, and vault format stay the same.
+    pub fn change_master_password(&mut self, current: &[u8], new: &[u8]) -> Result<()> {
+        self.change_master_password_with_commit_guard(current, new, |_| Ok(()))
+    }
+
+    /// Obtain a platform transaction guard after verifying the current vault.
+    /// The guard is returned after commit so the caller can publish its session
+    /// state under the same guard. The callback must not re-enter this vault.
+    pub fn change_master_password_with_commit_guard<G>(
+        &mut self,
+        current: &[u8],
+        new: &[u8],
+        guard_commit: impl FnOnce(&LockedVault) -> Result<G>,
+    ) -> Result<G> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        if self.has_transfer_history() {
+            return Err(Error::UnsupportedFormat);
+        }
+        // Derive the new envelope outside the transaction and SQLite deadline.
+        // Recheck the snapshot under the write lock before replacing it.
+        let replacement = self.authenticated_envelope()?.rewrap(current, new)?;
+        let _tracking = self.storage.lock_tracking()?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, true)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
+        session.verify_records_checked(&snapshot.inventory, &snapshot.rows, &mut || op.check())?;
+        tx.execute(
+            "UPDATE vault_header SET header=?1,wrapped_key=?2 WHERE singleton=1",
+            (
+                replacement.header().as_bytes().as_slice(),
+                replacement.wrapped_key().as_slice(),
+            ),
+        )
+        .map_err(|e| op.sql_error(e))?;
+        let guard = guard_commit(&snapshot.envelope)?;
+        tx.commit(&op)?;
+        self.envelope = Some(replacement);
+        Ok(guard)
+    }
+
+    /// Use the current standalone envelope while excluding a concurrent
+    /// password change or another first-time pairing setup.
+    pub fn with_standalone_pairing_envelope<T>(
+        &self,
+        action: impl FnOnce(&LockedVault) -> T,
+    ) -> Result<T> {
+        if self.has_transfer_history() {
+            return Err(Error::UnsupportedFormat);
+        }
+        let _tracking = self.storage.lock_tracking()?;
+        let op = self.storage.operation()?;
+        let tx = self.storage.begin(&op, false)?;
+        let snapshot = storage::snapshot(&tx, &op)?;
+        self.check_snapshot(&snapshot)?;
+        if snapshot.bootstrap.is_some() {
+            return Err(Error::UnsupportedFormat);
+        }
+        drop(tx);
+        Ok(action(&snapshot.envelope))
+    }
+
     pub fn lock(&mut self) {
         self.session = None;
         self.envelope = None;
@@ -1047,6 +1113,47 @@ mod tests {
     use super::*;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     struct Fixture(std::path::PathBuf);
+
+    #[test]
+    fn failed_password_change_commit_keeps_the_previous_envelope() {
+        let fixture = Fixture::new();
+        let mut vault = fixture.vault();
+        let id = vault.create_record(&record("original")).unwrap();
+        vault.storage.db.commit_hook(Some(|| true)).unwrap();
+        assert!(vault
+            .change_master_password(b"test password", b"replacement password")
+            .is_err());
+        vault.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(vault.record(id).unwrap().record.title, "original");
+        drop(vault);
+        let mut reopened = Vault::open(fixture.0.join("vault.sqlite")).unwrap();
+        assert!(matches!(
+            reopened.unlock(b"replacement password"),
+            Err(Error::UnlockFailed)
+        ));
+        reopened.unlock(b"test password").unwrap();
+        assert_eq!(reopened.record(id).unwrap().record.title, "original");
+    }
+
+    #[test]
+    fn cancelling_password_change_before_commit_rolls_back_the_header_write() {
+        let fixture = Fixture::new();
+        let mut vault = fixture.vault();
+        assert!(matches!(
+            vault.change_master_password_with_commit_guard(
+                b"test password",
+                b"new password",
+                |_| Err::<(), _>(Error::Cancelled)
+            ),
+            Err(Error::Cancelled)
+        ));
+        vault.unlock(b"test password").unwrap();
+        vault.preserve_disconnected_vault();
+        assert!(matches!(
+            vault.change_master_password(b"test password", b"new password"),
+            Err(Error::UnsupportedFormat)
+        ));
+    }
     impl Fixture {
         fn new() -> Self {
             let mut bytes = [0u8; 16];
