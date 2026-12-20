@@ -1,6 +1,6 @@
 use std::{
     net::{Shutdown, TcpStream},
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use vigipastore_pairing::{
@@ -8,6 +8,8 @@ use vigipastore_pairing::{
     PhoneState, TlsMode,
 };
 use zeroize::Zeroizing;
+
+use crate::{rejoin::RejoinTrust, MobileVault};
 
 #[uniffi::export(callback_interface)]
 pub trait ProtectedPairingStorage: Send + Sync {
@@ -116,6 +118,73 @@ impl MobilePairing {
         saved: Option<Vec<u8>>,
         storage: Box<dyn ProtectedPairingStorage>,
     ) -> EnrollmentOutcome {
+        self.pair_enrollment(generation, qr, model, saved, storage, None)
+    }
+
+    pub fn pair_rejoin(
+        &self,
+        generation: u64,
+        qr: String,
+        model: String,
+        source: Arc<MobileVault>,
+        removed: Vec<u8>,
+        saved: Option<Vec<u8>>,
+        storage: Box<dyn ProtectedPairingStorage>,
+    ) -> EnrollmentOutcome {
+        self.pair_enrollment(
+            generation,
+            qr,
+            model,
+            saved,
+            storage,
+            Some((source, Zeroizing::new(removed))),
+        )
+    }
+
+    pub fn reconnect(
+        &self,
+        generation: u64,
+        bytes: Vec<u8>,
+        storage: Box<dyn ProtectedPairingStorage>,
+    ) -> bool {
+        let bytes = Zeroizing::new(bytes);
+        if !self.begin(generation) {
+            return false;
+        };
+        let result = (|| {
+            let mut state = PhoneState::decode(&bytes)?;
+            self.authorized_channel(generation, &mut state, &*storage, |_| {})?;
+            Ok::<_, PairingError>(())
+        })();
+        self.finish(
+            generation,
+            result.is_ok(),
+            PairingStage::Connected,
+            removal_stage(&result).unwrap_or(PairingStage::Failed),
+        )
+    }
+
+    pub fn is_verified(&self, bytes: Vec<u8>) -> bool {
+        let bytes = Zeroizing::new(bytes);
+        PhoneState::decode_with_removal(&bytes).is_ok_and(|(state, _)| state.verified)
+    }
+
+    pub fn is_disconnected(&self, bytes: Vec<u8>) -> bool {
+        let bytes = Zeroizing::new(bytes);
+        matches!(PhoneState::decode(&bytes), Err(PairingError::Removed))
+    }
+}
+
+impl MobilePairing {
+    fn pair_enrollment(
+        &self,
+        generation: u64,
+        qr: String,
+        model: String,
+        saved: Option<Vec<u8>>,
+        storage: Box<dyn ProtectedPairingStorage>,
+        rejoin: Option<(Arc<MobileVault>, Zeroizing<Vec<u8>>)>,
+    ) -> EnrollmentOutcome {
         let qr = Zeroizing::new(qr);
         let saved = saved.map(Zeroizing::new);
         if !self.begin(generation) {
@@ -126,10 +195,7 @@ impl MobilePairing {
         let result = (|| {
             let previous = match saved {
                 Some(bytes) => match PhoneState::decode(&bytes) {
-                    Ok(state) => {
-                        already_paired = true;
-                        Some(state)
-                    }
+                    Ok(state) => Some(state),
                     Err(PairingError::Removed) => return Err(PairingError::AlreadyPaired),
                     Err(error) => return Err(error),
                 },
@@ -141,6 +207,18 @@ impl MobilePairing {
                 vault: invite.vault,
                 administrator: invite.mac,
             };
+            if let Some((source, removed)) = rejoin {
+                let (trust, _) = RejoinTrust::from_source(&source, &removed)
+                    .map_err(|_| PairingError::Unauthorized)?;
+                if trust.group != group
+                    || previous
+                        .as_ref()
+                        .is_some_and(|state| !trust.accepts(&state.group, state.grant.peer))
+                {
+                    return Err(PairingError::Unauthorized);
+                }
+            }
+            already_paired = previous.is_some();
             let (keys, name) = match previous {
                 Some(state) if state.group == group => (state.keys, state.grant.name),
                 Some(_) => return Err(PairingError::AlreadyPaired),
@@ -199,47 +277,23 @@ impl MobilePairing {
         }
     }
 
-    pub fn reconnect(
-        &self,
-        generation: u64,
-        bytes: Vec<u8>,
-        storage: Box<dyn ProtectedPairingStorage>,
-    ) -> bool {
-        let bytes = Zeroizing::new(bytes);
-        if !self.begin(generation) {
-            return false;
-        };
-        let result = (|| {
-            let mut state = PhoneState::decode(&bytes)?;
-            self.authorized_channel(generation, &mut state, &*storage, |_| {})?;
-            Ok::<_, PairingError>(())
-        })();
-        self.finish(
-            generation,
-            result.is_ok(),
-            PairingStage::Connected,
-            removal_stage(&result).unwrap_or(PairingStage::Failed),
-        )
-    }
-
-    pub fn is_verified(&self, bytes: Vec<u8>) -> bool {
-        let bytes = Zeroizing::new(bytes);
-        PhoneState::decode_with_removal(&bytes).is_ok_and(|(state, _)| state.verified)
-    }
-
-    pub fn is_disconnected(&self, bytes: Vec<u8>) -> bool {
-        let bytes = Zeroizing::new(bytes);
-        matches!(PhoneState::decode(&bytes), Err(PairingError::Removed))
-    }
-}
-
-impl MobilePairing {
     pub(crate) fn authorized_channel(
         &self,
         generation: u64,
         state: &mut PhoneState,
         storage: &dyn ProtectedPairingStorage,
         on_removed: impl Fn(bool),
+    ) -> Result<(Channel, vigipastore_pairing::Membership), PairingError> {
+        self.authorized_channel_checked(generation, state, storage, on_removed, |_| Ok(()))
+    }
+
+    pub(crate) fn authorized_channel_checked(
+        &self,
+        generation: u64,
+        state: &mut PhoneState,
+        storage: &dyn ProtectedPairingStorage,
+        on_removed: impl Fn(bool),
+        check: impl FnOnce(&vigipastore_pairing::Membership) -> Result<(), PairingError>,
     ) -> Result<(Channel, vigipastore_pairing::Membership), PairingError> {
         let mut channel = Channel::connect(
             state.endpoint,
@@ -249,6 +303,7 @@ impl MobilePairing {
         )?;
         self.admit(generation, &channel)?;
         let current = verify_membership(&mut channel, &state.group, &state.grant, state.tip)?;
+        check(&current)?;
         if current.revocation(state.grant.peer.id).is_some() {
             let evidence = state.encode_removed(&current)?;
             on_removed(false);

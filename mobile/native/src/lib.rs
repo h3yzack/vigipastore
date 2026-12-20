@@ -4,6 +4,7 @@ use vigipastore_core::{creation_profile, CancellationToken, Error, Vault};
 mod backup;
 mod pairing;
 mod records;
+mod rejoin;
 mod sync;
 mod tracking;
 mod transfer;

@@ -302,6 +302,17 @@ impl UnlockedVault {
         mac.finalize().into_bytes().into()
     }
 
+    pub(crate) fn archived_import_id(&self, archive: &[u8; 32], head: &[u8; 32]) -> [u8; 16] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.inventory_key.as_ref())
+            .expect("fixed length HMAC key");
+        mac.update(b"VigiPastore archive import identity v1");
+        mac.update(archive);
+        mac.update(head);
+        mac.finalize().into_bytes()[..16]
+            .try_into()
+            .expect("fixed length ID")
+    }
+
     pub(crate) fn verify_bootstrap(&self, snapshot: &crate::storage::Snapshot) -> Result<()> {
         if let Some((digest, tag)) = &snapshot.bootstrap {
             self.bootstrap_mac(&snapshot.inventory, digest)

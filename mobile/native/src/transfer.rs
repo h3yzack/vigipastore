@@ -2,17 +2,20 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use vigipastore_core::{Error as VaultError, PreparedRestore};
 use vigipastore_pairing::{
-    receive_first_transfer, Message, PairingError, PhoneState, TransferOffer, MAX_BOOTSTRAP_BYTES,
+    receive_first_transfer, Channel, Membership, Message, PairingError, PhoneState, TransferOffer,
+    MAX_BOOTSTRAP_BYTES,
 };
 use zeroize::Zeroizing;
 
 use crate::{
     pairing::{removal_stage, MobilePairing, PairingStage, ProtectedPairingStorage},
+    rejoin::RejoinTrust,
     tracking::{enable_local_edits, ProtectedCheckpoint},
     MobileVault,
 };
@@ -28,6 +31,20 @@ pub enum TransferOutcome {
     RemovalStorageUnavailable,
     WrongPassword,
     Retry,
+}
+
+#[uniffi::export(callback_interface)]
+pub trait RejoinActivation: Send + Sync {
+    /// Atomically select the durable candidate using this protected binding.
+    /// Platform implementations must not call back into this vault or pairing.
+    fn activate(&self, binding: Vec<u8>) -> bool;
+}
+
+struct Rejoin<'a> {
+    source: &'a MobileVault,
+    generation: u64,
+    trust: RejoinTrust,
+    activation: Box<dyn RejoinActivation>,
 }
 
 struct Stage {
@@ -125,7 +142,116 @@ impl MobilePairing {
         bytes: Vec<u8>,
         storage: Box<dyn ProtectedPairingStorage>,
     ) -> TransferOutcome {
+        self.download_transfer(generation, directory, Zeroizing::new(bytes), storage, None)
+    }
+
+    pub fn download_rejoin_vault(
+        &self,
+        generation: u64,
+        directory: String,
+        source: Arc<MobileVault>,
+        removed: Vec<u8>,
+        bytes: Vec<u8>,
+        storage: Box<dyn ProtectedPairingStorage>,
+    ) -> TransferOutcome {
+        let removed = Zeroizing::new(removed);
         let bytes = Zeroizing::new(bytes);
+        if self.generation() != generation
+            || source.path == Path::new(&directory).join("vault.sqlite")
+        {
+            return TransferOutcome::Retry;
+        }
+        let Ok((trust, _)) = RejoinTrust::from_source(&source, &removed) else {
+            return TransferOutcome::Retry;
+        };
+        self.download_transfer(generation, directory, bytes, storage, Some(trust))
+    }
+
+    pub fn install_first_vault(
+        &self,
+        generation: u64,
+        vault: std::sync::Arc<MobileVault>,
+        bytes: Vec<u8>,
+        password: String,
+        storage: Box<dyn ProtectedPairingStorage>,
+        checkpoint: Box<dyn ProtectedCheckpoint>,
+    ) -> TransferOutcome {
+        self.install_transfer(
+            generation,
+            vault,
+            Zeroizing::new(bytes),
+            Zeroizing::new(password),
+            storage,
+            checkpoint,
+            None,
+        )
+    }
+
+    pub fn install_rejoin_vault(
+        &self,
+        generation: u64,
+        source: Arc<MobileVault>,
+        removed: Vec<u8>,
+        vault: Arc<MobileVault>,
+        bytes: Vec<u8>,
+        password: String,
+        storage: Box<dyn ProtectedPairingStorage>,
+        checkpoint: Box<dyn ProtectedCheckpoint>,
+        activation: Box<dyn RejoinActivation>,
+    ) -> TransferOutcome {
+        let removed = Zeroizing::new(removed);
+        let bytes = Zeroizing::new(bytes);
+        let password = Zeroizing::new(password);
+        if source.path == vault.path || self.generation() != generation {
+            return TransferOutcome::Retry;
+        }
+        let Ok((trust, source_generation)) = RejoinTrust::from_source(&source, &removed) else {
+            return TransferOutcome::Retry;
+        };
+        self.install_transfer(
+            generation,
+            vault,
+            bytes,
+            password,
+            storage,
+            checkpoint,
+            Some(Rejoin {
+                source: &source,
+                generation: source_generation,
+                trust,
+                activation,
+            }),
+        )
+    }
+
+    pub fn clean_interrupted_first_transfer(&self, directory: String) {
+        let directory = Path::new(&directory);
+        Stage::new(directory).clear_if_expired();
+        PreparedRestore::clear_interrupted_first_transfer(directory.join("vault.sqlite"));
+    }
+
+    pub fn discard_first_transfer(&self, directory: String) {
+        Stage::new(Path::new(&directory)).clear();
+    }
+}
+
+fn acknowledge(channel: &mut Channel, offer: TransferOffer) {
+    let _ = Message::TransferAck {
+        id: offer.id,
+        hash: offer.hash,
+    }
+    .write(channel);
+}
+
+impl MobilePairing {
+    fn download_transfer(
+        &self,
+        generation: u64,
+        directory: String,
+        bytes: Zeroizing<Vec<u8>>,
+        storage: Box<dyn ProtectedPairingStorage>,
+        trust: Option<RejoinTrust>,
+    ) -> TransferOutcome {
         if !self.begin(generation) {
             return TransferOutcome::Retry;
         }
@@ -137,8 +263,25 @@ impl MobilePairing {
                 return Err(PairingError::Unauthorized);
             }
             let mut state = PhoneState::decode(&bytes)?;
-            let (mut channel, _) =
-                self.authorized_channel(generation, &mut state, &*storage, |_| {})?;
+            if let Some(trust) = &trust {
+                if !trust.accepts(&state.group, state.grant.peer) {
+                    return Err(PairingError::Unauthorized);
+                }
+            }
+            let (mut channel, _) = self.authorized_channel_checked(
+                generation,
+                &mut state,
+                &*storage,
+                |_| {},
+                |membership| {
+                    if let Some(trust) = &trust {
+                        trust
+                            .verify_membership(membership)
+                            .map_err(|_| PairingError::Unauthorized)?;
+                    }
+                    Ok(())
+                },
+            )?;
             let tip = state.tip.ok_or(PairingError::Unauthorized)?;
             let resume = stage.load(state.group.id, tip);
             if resume.is_none() {
@@ -197,16 +340,16 @@ impl MobilePairing {
         }
     }
 
-    pub fn install_first_vault(
+    fn install_transfer(
         &self,
         generation: u64,
-        vault: std::sync::Arc<MobileVault>,
-        bytes: Vec<u8>,
-        password: String,
+        vault: Arc<MobileVault>,
+        bytes: Zeroizing<Vec<u8>>,
+        password: Zeroizing<String>,
         storage: Box<dyn ProtectedPairingStorage>,
         checkpoint: Box<dyn ProtectedCheckpoint>,
+        rejoin: Option<Rejoin<'_>>,
     ) -> TransferOutcome {
-        let (bytes, password) = (Zeroizing::new(bytes), Zeroizing::new(password));
         if !self.begin(generation) {
             return TransferOutcome::Retry;
         }
@@ -224,6 +367,48 @@ impl MobilePairing {
                 }
             })?;
             let tip = state.tip.ok_or(TransferOutcome::Retry)?;
+            if let Some(rejoin) = &rejoin {
+                if !rejoin.trust.accepts(&state.group, state.grant.peer) {
+                    return Err(TransferOutcome::Retry);
+                }
+                if vault.path.symlink_metadata().is_ok() {
+                    let mut unlocked = vigipastore_core::Vault::open(&vault.path)
+                        .map_err(|_| TransferOutcome::Retry)?;
+                    unlocked.unlock(password.as_bytes()).map_err(|error| {
+                        if error == VaultError::UnlockFailed {
+                            TransferOutcome::WrongPassword
+                        } else {
+                            TransferOutcome::Retry
+                        }
+                    })?;
+                    let (mut channel, current) = self.transfer_channel(
+                        generation,
+                        &mut state,
+                        &*storage,
+                        &stage,
+                        Some(rejoin),
+                    )?;
+                    let offer = stage
+                        .load(state.group.id, tip)
+                        .filter(|(offer, offset)| offer.length == *offset && state.tip == Some(tip))
+                        .map(|(offer, _)| offer);
+                    self.select_rejoined_vault(
+                        generation,
+                        &vault,
+                        vault_generation,
+                        rejoin,
+                        unlocked,
+                        state,
+                        &current,
+                        checkpoint,
+                    )?;
+                    stage.clear();
+                    if let Some(offer) = offer {
+                        acknowledge(&mut channel, offer);
+                    }
+                    return Ok(());
+                }
+            }
             let (offer, offset) = stage
                 .load(state.group.id, tip)
                 .ok_or(TransferOutcome::Retry)?;
@@ -283,25 +468,8 @@ impl MobilePairing {
                 }
                 Err(_) => return Err(TransferOutcome::Retry),
             };
-            let (mut channel, _) = self
-                .authorized_channel(generation, &mut state, &*storage, |_| {})
-                .map_err(|error| {
-                    if matches!(
-                        error,
-                        PairingError::Removed | PairingError::RemovalStorageUnavailable
-                    ) {
-                        stage.clear();
-                        return if error == PairingError::Removed {
-                            TransferOutcome::Removed
-                        } else {
-                            TransferOutcome::RemovalStorageUnavailable
-                        };
-                    }
-                    if error == PairingError::Unauthorized && self.generation() == generation {
-                        stage.clear();
-                    }
-                    TransferOutcome::Retry
-                })?;
+            let (mut channel, current) =
+                self.transfer_channel(generation, &mut state, &*storage, &stage, rejoin.as_ref())?;
             if state.tip != Some(package_tip) || package_tip != tip {
                 stage.clear();
                 return Err(TransferOutcome::Retry);
@@ -314,22 +482,39 @@ impl MobilePairing {
                 let published = match prepared.publish_first_transfer() {
                     Ok(published) => published,
                     Err(error) => {
-                        if error == VaultError::AlreadyExists {
+                        if rejoin.is_none() && error == VaultError::AlreadyExists {
                             stage.clear();
                         }
                         return Err(TransferOutcome::Retry);
                     }
                 };
-                stage.clear();
+                if rejoin.is_none() {
+                    stage.clear();
+                }
                 published
             };
+            if let Some(rejoin) = &rejoin {
+                if !published.is_durable() {
+                    return Err(TransferOutcome::Retry);
+                }
+                let unlocked = published.open().map_err(|_| TransferOutcome::Retry)?;
+                self.select_rejoined_vault(
+                    generation,
+                    &vault,
+                    vault_generation,
+                    rejoin,
+                    unlocked,
+                    state,
+                    &current,
+                    checkpoint,
+                )?;
+                stage.clear();
+                acknowledge(&mut channel, offer);
+                return Ok(());
+            }
             // A lost ACK does not roll back an already-installed vault.
             if published.is_durable() {
-                let _ = Message::TransferAck {
-                    id: offer.id,
-                    hash: offer.hash,
-                }
-                .write(&mut channel);
+                acknowledge(&mut channel, offer);
                 if self.generation() != generation {
                     return Ok(());
                 }
@@ -354,18 +539,97 @@ impl MobilePairing {
         result.map_or_else(|error| error, |()| TransferOutcome::Installed)
     }
 
-    pub fn clean_interrupted_first_transfer(&self, directory: String) {
-        let directory = Path::new(&directory);
-        Stage::new(directory).clear_if_expired();
-        PreparedRestore::clear_interrupted_first_transfer(directory.join("vault.sqlite"));
+    fn transfer_channel(
+        &self,
+        generation: u64,
+        state: &mut PhoneState,
+        storage: &dyn ProtectedPairingStorage,
+        stage: &Stage,
+        rejoin: Option<&Rejoin<'_>>,
+    ) -> Result<(Channel, Membership), TransferOutcome> {
+        self.authorized_channel_checked(
+            generation,
+            state,
+            storage,
+            |_| {},
+            |membership| {
+                if let Some(rejoin) = rejoin {
+                    rejoin
+                        .trust
+                        .verify_membership(membership)
+                        .map_err(|_| PairingError::Unauthorized)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| match error {
+            PairingError::Removed => {
+                stage.clear();
+                TransferOutcome::Removed
+            }
+            PairingError::RemovalStorageUnavailable => {
+                stage.clear();
+                TransferOutcome::RemovalStorageUnavailable
+            }
+            PairingError::Unauthorized if self.generation() == generation => {
+                stage.clear();
+                TransferOutcome::Retry
+            }
+            _ => TransferOutcome::Retry,
+        })
     }
 
-    pub fn discard_first_transfer(&self, directory: String) {
-        Stage::new(Path::new(&directory)).clear();
-    }
-}
+    fn select_rejoined_vault(
+        &self,
+        generation: u64,
+        vault: &MobileVault,
+        vault_generation: u64,
+        rejoin: &Rejoin<'_>,
+        mut unlocked: vigipastore_core::Vault,
+        state: PhoneState,
+        current: &Membership,
+        checkpoint: Box<dyn ProtectedCheckpoint>,
+    ) -> Result<(), TransferOutcome> {
+        let binding = rejoin.trust.binding(state.grant.peer);
+        rejoin
+            .trust
+            .verify_membership(current)
+            .map_err(|_| TransferOutcome::Retry)?;
+        rejoin
+            .trust
+            .enable_candidate(&mut unlocked, state, checkpoint)
+            .map_err(|_| TransferOutcome::Retry)?;
+        unlocked
+            .sync_membership(current)
+            .map_err(|_| TransferOutcome::Retry)?;
+        let directory = vault.path.parent().ok_or(TransferOutcome::Retry)?;
+        File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| TransferOutcome::Retry)?;
 
-impl MobilePairing {
+        let attempt = self.attempt.lock().unwrap();
+        let mut source = rejoin.source.session.lock().unwrap();
+        let mut candidate = vault.session.lock().unwrap();
+        if attempt.generation != generation
+            || source.generation != rejoin.generation
+            || source.working
+            || (source.vault.is_some() && (!source.is_disconnected() || !source.removal_saved))
+            || candidate.generation != vault_generation
+            || candidate.working
+            || candidate.vault.is_some()
+        {
+            return Err(TransferOutcome::Retry);
+        }
+        if !rejoin.activation.activate(binding) {
+            return Err(TransferOutcome::Retry);
+        }
+        source.vault = None;
+        source.active_vault_id = None;
+        source.generation = source.generation.wrapping_add(1);
+        candidate.activate(unlocked);
+        Ok(())
+    }
+
     fn set_progress(&self, generation: u64, received: u64, total: u64) {
         let mut attempt = self.attempt.lock().unwrap();
         if attempt.generation == generation {
@@ -378,7 +642,11 @@ impl MobilePairing {
 mod tests {
     use super::*;
     use crate::{
-        pairing::EnrollmentOutcome, sync::SyncOutcome, tests::TestCheckpoint, Outcome, RecordInput,
+        pairing::EnrollmentOutcome,
+        rejoin::{MobileRejoinArchive, RejoinSelection, RejoinStatus},
+        sync::SyncOutcome,
+        tests::TestCheckpoint,
+        Outcome, RecordInput,
     };
     use std::{
         net::{TcpListener, UdpSocket},
@@ -404,6 +672,20 @@ mod tests {
     impl ProtectedState {
         fn read(&self) -> Vec<u8> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct SelectSlot(Option<Arc<Mutex<Vec<u8>>>>);
+
+    impl RejoinActivation for SelectSlot {
+        fn activate(&self, binding: Vec<u8>) -> bool {
+            match &self.0 {
+                Some(selected) => {
+                    *selected.lock().unwrap() = binding;
+                    true
+                }
+                None => false,
+            }
         }
     }
 
@@ -907,7 +1189,7 @@ mod tests {
             PairingStage::Disconnected
         ));
         imported.lock();
-        let restarted = MobileVault::new(directory.into());
+        let restarted = Arc::new(MobileVault::new(directory.into()));
         assert!(matches!(
             restarted.unlock(
                 password.into(),
@@ -920,7 +1202,225 @@ mod tests {
             restarted.read_record(id.clone()).unwrap().fields.title,
             "Local edit after last sync"
         );
-        assert!(restarted.delete_record(id).is_err());
+        assert!(restarted.delete_record(id.clone()).is_err());
+
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let candidate_path = candidate_dir.path().to_str().unwrap();
+        let candidate = Arc::new(MobileVault::new(candidate_path.into()));
+        let candidate_protected = ProtectedState::default();
+        let candidate_checkpoint = TestCheckpoint::default();
+        let old_evidence = protected.read();
+        let archive_path = candidate_dir.path().join("recovery.sqlite");
+        let archive_path = archive_path.to_str().unwrap();
+        let metadata = restarted
+            .create_rejoin_archive(
+                archive_path.into(),
+                old_evidence.clone(),
+                Box::new(checkpoint.clone()),
+            )
+            .unwrap();
+        restarted.lock();
+        let invitation = Invitation::new(
+            removed.group().id,
+            removed.group().vault,
+            removed.group().administrator,
+            endpoint,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let qr = invitation.qr().unwrap().to_string();
+        let rejoin = MobilePairing::new();
+        let authorized = std::thread::scope(|threads| {
+            let server = threads.spawn(|| {
+                let mut enrollment = Enrollment::new(invitation);
+                let mut authorized = removed.clone();
+                let (socket, _) = listener.accept().unwrap();
+                let mut channel =
+                    Channel::accept(socket, admin.keys().tls(), true, vec![]).unwrap();
+                enroll_on_mac(
+                    &mut channel,
+                    &mut enrollment,
+                    admin.keys().signing(),
+                    &mut authorized,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                authorized
+            });
+            let phone = threads.spawn(|| {
+                rejoin.pair_rejoin(
+                    rejoin.generation(),
+                    qr,
+                    "Test phone".into(),
+                    Arc::clone(&restarted),
+                    old_evidence.clone(),
+                    None,
+                    Box::new(candidate_protected.clone()),
+                )
+            });
+            while !phone.is_finished() {
+                if let PairingStage::Confirm { code } = rejoin.stage(None) {
+                    rejoin.approve(code);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(matches!(phone.join().unwrap(), EnrollmentOutcome::Paired));
+            server.join().unwrap()
+        });
+        let new_peer = PhoneState::decode(&candidate_protected.read())
+            .unwrap()
+            .grant
+            .peer;
+        assert_ne!(new_peer.id, grant.peer.id);
+        assert_ne!(new_peer.signing_key, grant.peer.signing_key);
+        assert_ne!(new_peer.tls_spki, grant.peer.tls_spki);
+        vault.sync_membership(&authorized).unwrap();
+        let next_package = vault.first_transfer_package().unwrap();
+        let next_offer = TransferOffer::for_package(&next_package).unwrap();
+        let selected_binding = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|threads| {
+            let server = threads.spawn(|| {
+                for attempt in 0..3 {
+                    let (socket, _) = listener.accept().unwrap();
+                    let mut channel =
+                        Channel::accept(socket, admin.keys().tls(), false, vec![new_peer.tls_spki])
+                            .unwrap();
+                    serve_membership(&mut channel, &authorized).unwrap();
+                    let request = Message::read(&mut channel);
+                    match attempt {
+                        0 => send_requested_transfer(
+                            &mut channel,
+                            request.unwrap(),
+                            next_offer,
+                            &next_package,
+                            || Ok(()),
+                        )
+                        .unwrap(),
+                        1 => assert!(request.is_err(), "rejected selection acknowledged"),
+                        _ => assert!(matches!(request.unwrap(), Message::TransferAck { id, hash }
+                            if id == next_offer.id && hash == next_offer.hash)),
+                    }
+                }
+            });
+            assert_eq!(
+                rejoin.download_rejoin_vault(
+                    rejoin.generation(),
+                    candidate_path.into(),
+                    Arc::clone(&restarted),
+                    old_evidence.clone(),
+                    candidate_protected.read(),
+                    Box::new(candidate_protected.clone()),
+                ),
+                TransferOutcome::Ready
+            );
+            let install = |accept: bool| {
+                rejoin.install_rejoin_vault(
+                    rejoin.generation(),
+                    Arc::clone(&restarted),
+                    old_evidence.clone(),
+                    Arc::clone(&candidate),
+                    candidate_protected.read(),
+                    password.into(),
+                    Box::new(candidate_protected.clone()),
+                    Box::new(candidate_checkpoint.clone()),
+                    Box::new(SelectSlot(accept.then(|| Arc::clone(&selected_binding)))),
+                )
+            };
+            assert_eq!(install(false), TransferOutcome::Retry);
+            assert!(matches!(restarted.status(), Outcome::Locked));
+            assert!(!matches!(candidate.status(), Outcome::Unlocked));
+            assert_eq!(install(true), TransferOutcome::Installed);
+            server.join().unwrap();
+        });
+        assert_eq!(protected.read(), old_evidence);
+        assert!(matches!(restarted.status(), Outcome::Locked));
+        assert!(matches!(
+            restarted.unlock(
+                password.into(),
+                Some(old_evidence),
+                Box::new(checkpoint.clone())
+            ),
+            Outcome::UnlockedDisconnected
+        ));
+        assert_eq!(
+            restarted.read_record(id.clone()).unwrap().fields.title,
+            "Local edit after last sync"
+        );
+        assert!(matches!(candidate.status(), Outcome::Unlocked));
+        let binding = selected_binding.lock().unwrap().clone();
+        let mut substituted = binding.clone();
+        *substituted.last_mut().unwrap() ^= 1;
+        assert!(!candidate.is_rejoin_slot_bound(
+            candidate_protected.read(),
+            metadata.clone(),
+            substituted
+        ));
+        candidate.lock();
+        let resumed = MobileVault::new(candidate_path.into());
+        assert!(resumed.is_rejoin_slot_bound(
+            candidate_protected.read(),
+            metadata.clone(),
+            binding.clone()
+        ));
+        assert!(matches!(
+            resumed.unlock_rejoined(
+                password.into(),
+                candidate_protected.read(),
+                Box::new(candidate_checkpoint.clone()),
+                metadata.clone(),
+                binding,
+            ),
+            Outcome::Unlocked
+        ));
+        assert_eq!(
+            resumed.read_record(id.clone()).unwrap().fields.title,
+            "Edited offline"
+        );
+        let archive = Arc::new(
+            MobileRejoinArchive::open(archive_path.into(), password.into(), metadata).unwrap(),
+        );
+        let comparisons = resumed
+            .compare_rejoin_archive(Arc::clone(&archive))
+            .unwrap();
+        let comparison = comparisons.into_iter().find(|row| row.id == id).unwrap();
+        assert!(matches!(comparison.status, RejoinStatus::Different));
+        let version = comparison
+            .versions
+            .into_iter()
+            .find(|version| version.title.as_deref() == Some("Local edit after last sync"))
+            .unwrap();
+        assert_eq!(
+            archive
+                .read_version(id.clone(), version.change.clone())
+                .unwrap()
+                .unwrap()
+                .title,
+            "Local edit after last sync"
+        );
+        let imported = resumed
+            .import_rejoin_versions(
+                Arc::clone(&archive),
+                vec![RejoinSelection {
+                    id: id.clone(),
+                    change: version.change,
+                    token: comparison.token,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            resumed.read_record(id).unwrap().fields.title,
+            "Edited offline"
+        );
+        assert_eq!(
+            resumed
+                .read_record(imported[0].clone())
+                .unwrap()
+                .fields
+                .title,
+            "Local edit after last sync"
+        );
+        archive.lock_archive();
         assert_eq!(
             vault.record(record_id).unwrap().record.title,
             "Edited offline"

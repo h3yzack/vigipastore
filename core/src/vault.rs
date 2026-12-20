@@ -10,6 +10,12 @@ use std::path::Path;
 mod sync;
 pub use sync::{ConflictVersion, SyncStatus};
 
+#[path = "disconnected_archive.rs"]
+mod disconnected_archive;
+pub use disconnected_archive::{
+    ArchiveComparison, ArchiveSelection, ArchiveStatus, ArchiveVersion, DisconnectedArchive,
+};
+
 /// Owns an encrypted SQLite connection and, only while unlocked, derived keys.
 /// No plaintext records or master password are retained by this object.
 pub struct Vault {
@@ -649,37 +655,68 @@ impl Vault {
             let mut created = None;
             for _ in 0..8 {
                 let row = session.encrypt_record(&source.record)?;
-                if row.id != source.id && !history.as_ref().is_some_and(|log| log.contains(&row.id))
+                if row.id != source.id
+                    && !history.as_ref().is_some_and(|log| log.contains(&row.id))
+                    && snapshot
+                        .rows
+                        .binary_search_by_key(&row.id, |r| r.id)
+                        .is_err()
                 {
-                    if let Err(position) = snapshot.rows.binary_search_by_key(&row.id, |r| r.id) {
-                        created = Some((position, row));
-                        break;
-                    }
+                    created = Some(row);
+                    break;
                 }
             }
-            let (position, row) = created.ok_or(Error::EntropyFailed)?;
-            tx.execute(
-                "INSERT INTO vault_records(record_id,nonce,ciphertext) VALUES(?1,?2,?3)",
-                (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
-            )
-            .map_err(|e| op.sql_error(e))?;
-            if let Some(log) = &mut history {
-                self.tracking
-                    .as_ref()
-                    .expect("verified history")
-                    .write_change(&tx, &op, log, row.id, Some(&row))?;
-            }
+            let row = created.ok_or(Error::EntropyFailed)?;
             mappings.push((source.id, row.id));
-            snapshot.rows.insert(position, row);
+            self.write_imported_record(&tx, &op, &mut snapshot.rows, history.as_mut(), row)?;
         }
-        let inventory = session.authenticate_records_checked(&snapshot.rows, &mut || op.check())?;
-        storage::write_inventory(&tx, &op, &inventory)?;
-        if let Some((base, _)) = snapshot.bootstrap {
-            tracking::reseal_bootstrap(&tx, &op, session, &base, &inventory)?;
-        }
+        self.seal_import(&tx, &op, &snapshot)?;
         tx.commit(&op)?;
         self.checkpoint_after_commit(history);
         Ok(mappings)
+    }
+
+    fn write_imported_record(
+        &self,
+        db: &rusqlite::Connection,
+        op: &storage::Operation,
+        rows: &mut Vec<crate::EncryptedRecord>,
+        history: Option<&mut VerifiedHistory>,
+        row: crate::EncryptedRecord,
+    ) -> Result<()> {
+        let position = rows
+            .binary_search_by_key(&row.id, |existing| existing.id)
+            .err()
+            .ok_or(Error::IntegrityFailed)?;
+        rows.try_reserve(1).map_err(|_| Error::ResourceLimit)?;
+        db.execute(
+            "INSERT INTO vault_records(record_id,nonce,ciphertext) VALUES(?1,?2,?3)",
+            (row.id.as_slice(), row.nonce.as_slice(), &row.ciphertext),
+        )
+        .map_err(|e| op.sql_error(e))?;
+        if let Some(log) = history {
+            self.tracking
+                .as_ref()
+                .expect("verified history")
+                .write_change(db, op, log, row.id, Some(&row))?;
+        }
+        rows.insert(position, row);
+        Ok(())
+    }
+
+    fn seal_import(
+        &self,
+        db: &rusqlite::Connection,
+        op: &storage::Operation,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        let inventory = session.authenticate_records_checked(&snapshot.rows, &mut || op.check())?;
+        storage::write_inventory(db, op, &inventory)?;
+        if let Some((base, _)) = snapshot.bootstrap {
+            tracking::reseal_bootstrap(db, op, session, &base, &inventory)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn write_recovery(path: &Path, snapshot: &Snapshot) -> Result<()> {

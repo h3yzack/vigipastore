@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppState,
+  BackHandler,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -35,15 +36,18 @@ type Status = {
 export default function PairingScreen({
   back,
   installed,
+  rejoin = false,
 }: {
   back: () => void;
   installed: () => void;
+  rejoin?: boolean;
 }) {
   const [status, setStatus] = useState<Status>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [password, setPassword] = useState('');
   const autoStarted = useRef(false);
+  const firstScan = useRef(true);
   const active = useRef(true);
   const importing = useRef(false);
   const cancelling = useRef(false);
@@ -84,39 +88,65 @@ export default function PairingScreen({
     };
   }, []);
 
-  async function run(action: () => Promise<unknown>, failure: string) {
-    setBusy(true);
-    setMessage('');
-    try {
-      const result = await action();
-      // After an incomplete scan, native status tells us whether a saved
-      // pairing can be recovered or the user needs a fresh invitation.
-      if (result === false) setMessage(failure);
-      if (result === 'ALREADY_PAIRED') {
+  const run = useCallback(
+    async (action: () => Promise<unknown>, failure: string) => {
+      if (cancelling.current) return;
+      setBusy(true);
+      setMessage('');
+      try {
+        const result = await action();
+        // After an incomplete scan, native status tells us whether a saved
+        // pairing can be recovered or the user needs a fresh invitation.
+        if (result === false) setMessage(failure);
+        if (result === 'ALREADY_PAIRED') {
+          setMessage(
+            'Already paired. Your saved pairing is still on this phone.',
+          );
+        }
+      } catch (error) {
+        const code = (error as { code?: string }).code;
         setMessage(
-          'Already paired. Your saved pairing is still on this phone.',
+          code === 'INVALID_QR'
+            ? 'Scan a VigiPastore pairing invitation.'
+            : failure,
         );
+      } finally {
+        setBusy(false);
       }
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      setMessage(
-        code === 'INVALID_QR'
-          ? 'Scan a VigiPastore pairing invitation.'
-          : failure,
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
+    },
+    [],
+  );
+
+  const scanInvitation = useCallback(
+    () =>
+      run(
+        () => vault.scanPairingInvitation(),
+        'Could not open the pairing scanner. Try scanning the invitation again.',
+      ),
+    [run],
+  );
+
+  useEffect(() => {
+    if (
+      !rejoin ||
+      !firstScan.current ||
+      !status ||
+      AppState.currentState !== 'active'
+    )
+      return;
+    firstScan.current = false;
+    if (status.stage === 'idle' || status.stage === 'failed') scanInvitation();
+  }, [rejoin, status, scanInvitation]);
 
   useEffect(() => {
     const waitingForMac = status?.stage === 'transferWaiting';
     const paired = status?.stage === 'paired' || status?.stage === 'connected';
-    if (busy || AppState.currentState !== 'active') return;
+    if (busy || cancelling.current || AppState.currentState !== 'active')
+      return;
     if (!waitingForMac && (!paired || autoStarted.current)) return;
 
     const download = () => {
-      if (AppState.currentState !== 'active') return;
+      if (cancelling.current || AppState.currentState !== 'active') return;
       autoStarted.current = true;
       setBusy(true);
       setMessage('');
@@ -142,15 +172,20 @@ export default function PairingScreen({
   async function cancelTransfer() {
     if (cancelling.current) return;
     cancelling.current = true;
+    setBusy(true);
     setPassword('');
     try {
-      await vault.cancelFirstTransfer();
+      if (!(await vault.cancelFirstTransfer())) throw new Error();
       if (active.current) back();
     } catch {
       cancelling.current = false;
       if (active.current) {
         setBusy(importing.current);
-        setMessage('Could not cancel the transfer. Try again.');
+        setMessage(
+          rejoin
+            ? 'Could not cancel rejoining. Try again.'
+            : 'Could not cancel the transfer. Try again.',
+        );
       }
     }
   }
@@ -164,6 +199,14 @@ export default function PairingScreen({
     setPassword('');
     try {
       const result = await operation;
+      if (rejoin && result === 'INSTALLED') {
+        if (active.current && !cancelling.current) installed();
+        return;
+      }
+      if (rejoin && result === 'REJOIN_INTERRUPTED') {
+        if (active.current && !cancelling.current) back();
+        return;
+      }
       if (
         !active.current ||
         cancelling.current ||
@@ -173,18 +216,33 @@ export default function PairingScreen({
       if (result === 'INSTALLED') installed();
       else if (result === 'WRONG_PASSWORD')
         setMessage('That master password could not unlock the vault.');
+      else if (rejoin)
+        setMessage('Could not verify and activate the vault. Try again.');
     } catch {
       if (
         active.current &&
         !cancelling.current &&
         AppState.currentState === 'active'
       )
-        setMessage('Could not import the vault. Try again.');
+        setMessage(
+          rejoin
+            ? 'Could not verify and activate the vault. Try again.'
+            : 'Could not import the vault. Try again.',
+        );
     } finally {
       importing.current = false;
       if (active.current && !cancelling.current) setBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (!rejoin) return;
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      cancelTransfer();
+      return true;
+    });
+    return () => listener.remove();
+  });
 
   const transferConnecting =
     status?.stage === 'connecting' && autoStarted.current;
@@ -207,21 +265,23 @@ export default function PairingScreen({
 
   return (
     <>
-      <View style={styles.header}>
-        <VaultShield />
-        <Text style={styles.brand}>VigiPastore</Text>
-      </View>
-      <ScrollView contentContainerStyle={styles.content}>
+      <PairingHeader />
+      <ScrollView
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+      >
         <View style={styles.card}>
           <Pressable
             accessibilityRole="button"
             onPress={() => {
-              if (importing.current) cancelTransfer();
+              if (rejoin || importing.current) cancelTransfer();
               else back();
             }}
             style={styles.link}
           >
-            <Text style={styles.linkText}>← Back</Text>
+            <Text style={styles.linkText}>
+              {rejoin ? 'Cancel rejoin' : '← Back'}
+            </Text>
           </Pressable>
           <VaultShield size={48} />
           <Text accessibilityRole="header" style={styles.title}>
@@ -230,11 +290,15 @@ export default function PairingScreen({
               : disconnected
               ? 'Sync disconnected'
               : transferReady
-              ? 'Import your vault'
+              ? rejoin
+                ? 'Verify and rejoin'
+                : 'Import your vault'
               : paired || downloading || retry
               ? 'Device paired'
               : confirming
               ? 'Confirm pairing'
+              : rejoin
+              ? 'Rejoin vault'
               : 'Pair with a Device'}
           </Text>
           {scan && (
@@ -245,7 +309,9 @@ export default function PairingScreen({
           )}
           {disconnected && (
             <Text accessibilityLiveRegion="polite" style={styles.body}>
-              This phone was removed from Wi-Fi sync.
+              {rejoin
+                ? 'This pairing was removed before rejoining finished. Your encrypted archive is safe. Go back and rejoin with a new pairing QR.'
+                : 'This phone was removed from Wi-Fi sync.'}
             </Text>
           )}
           {removalPending && (
@@ -303,8 +369,9 @@ export default function PairingScreen({
           {transferReady && (
             <>
               <Text style={styles.body}>
-                Enter your existing master password to import the vault on this
-                device.
+                {rejoin
+                  ? 'Enter the master password used on the paired device. The downloaded vault will become active after verification.'
+                  : 'Enter your existing master password to import the vault on this device.'}
               </Text>
               <TextInput
                 accessibilityLabel="Master password"
@@ -320,7 +387,7 @@ export default function PairingScreen({
                 style={styles.input}
               />
               <Action
-                label="Import vault"
+                label={rejoin ? 'Verify and rejoin' : 'Import vault'}
                 disabled={busy || !password}
                 onPress={install}
               />
@@ -346,12 +413,7 @@ export default function PairingScreen({
             <Action
               label="Scan pairing QR"
               disabled={busy}
-              onPress={() =>
-                run(
-                  () => vault.scanPairingInvitation(),
-                  'Could not open the pairing scanner. Try scanning the invitation again.',
-                )
-              }
+              onPress={scanInvitation}
             />
           )}
           {pending && (
@@ -378,7 +440,7 @@ export default function PairingScreen({
               }
             />
           )}
-          {(paired || downloading || transferReady || retry) && (
+          {!rejoin && (paired || downloading || transferReady || retry) && (
             <Pressable
               accessibilityRole="button"
               style={styles.link}
@@ -389,21 +451,23 @@ export default function PairingScreen({
               <Text style={styles.linkText}>Cancel transfer</Text>
             </Pressable>
           )}
-          {(confirming || working || pending) && (
+          {(pending || (!rejoin && (confirming || working))) && (
             <Pressable
               accessibilityRole="button"
+              disabled={pending && busy}
               style={styles.link}
               onPress={() => {
-                vault.cancelPairing();
-                if (pending)
+                if (pending) {
                   run(
                     () => vault.discardPendingPairing(),
                     'Could not discard the pending pairing.',
                   );
-                else
+                } else {
+                  vault.cancelPairing();
                   setMessage(
                     'Pairing cancelled. Scan a new invitation to try again.',
                   );
+                }
               }}
             >
               <Text style={styles.linkText}>
@@ -414,6 +478,15 @@ export default function PairingScreen({
         </View>
       </ScrollView>
     </>
+  );
+}
+
+function PairingHeader() {
+  return (
+    <View style={styles.header}>
+      <VaultShield />
+      <Text style={styles.brand}>VigiPastore</Text>
+    </View>
   );
 }
 
