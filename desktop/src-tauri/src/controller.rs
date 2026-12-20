@@ -1,3 +1,6 @@
+mod vault_switch;
+
+use crate::vault_catalog::{VaultCatalog, VaultEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -6,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -95,9 +98,17 @@ impl Gate {
     pub(crate) fn valid(&self, epoch: u64) -> bool {
         epoch == self.epoch() && (!self.has_session() || !self.expired())
     }
+    #[cfg(test)]
     pub(crate) fn lock(&self) {
+        self.lock_at(None);
+    }
+    fn lock_at(&self, expected: Option<u64>) -> Option<u64> {
         let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|epoch| epoch != self.epoch()) {
+            return None;
+        }
         self.publish_lock();
+        Some(self.epoch())
     }
     fn publish_lock(&self) {
         self.unlocked.store(false, Ordering::SeqCst);
@@ -140,6 +151,22 @@ pub(crate) enum Operation {
     },
     Unlock {
         password: String,
+    },
+    PickVault {
+        id: Option<String>,
+    },
+    SwitchVault {
+        id: String,
+        #[serde(deserialize_with = "deserialize_secret")]
+        password: Zeroizing<String>,
+    },
+    CreateVault {
+        name: String,
+        #[serde(deserialize_with = "deserialize_secret")]
+        password: Zeroizing<String>,
+        #[serde(deserialize_with = "deserialize_secret")]
+        confirmation: Zeroizing<String>,
+        restore: bool,
     },
     #[serde(rename_all = "camelCase")]
     ChangeMasterPassword {
@@ -303,12 +330,47 @@ fn record_backup_export(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+struct PickedVault {
+    token: String,
+    path: PathBuf,
+    relocation: Option<String>,
+}
 struct Data {
+    path: PathBuf,
+    vault_id: String,
+    catalog: Option<VaultCatalog>,
+    picked: Option<PickedVault>,
+    next_pick: u64,
     vault: Option<Vault>,
     recovery: Option<RecoveredVault>,
     generated: Option<Zeroizing<String>>,
 }
 impl Data {
+    fn entry(&self) -> Option<&VaultEntry> {
+        self.catalog.as_ref()?.entry(&self.vault_id)
+    }
+
+    fn exists(&self) -> bool {
+        self.entry().is_some() || self.path.exists()
+    }
+
+    fn metadata_directory(&self) -> &Path {
+        self.catalog.as_ref().map_or_else(
+            || self.path.parent().unwrap_or_else(|| Path::new(".")),
+            |catalog| catalog.root.as_path(),
+        )
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    fn transfer_recovery_directory(&self) -> PathBuf {
+        let name = if self.vault_id == crate::vault_catalog::DEFAULT_VAULT {
+            "Transfer Recovery".to_owned()
+        } else {
+            format!("Transfer Recovery-{}", self.vault_id)
+        };
+        self.metadata_directory().join(name)
+    }
+
     fn lock(&mut self) {
         if let Some(v) = &mut self.vault {
             v.lock();
@@ -335,7 +397,7 @@ type LoadAdministrator =
 pub(crate) struct Controller {
     pub(crate) gate: Arc<Gate>,
     data: Mutex<Data>,
-    path: PathBuf,
+    handoff: RwLock<()>,
     cancellation: Mutex<Option<CancellationToken>>,
     tracking_issue: AtomicU8,
     #[cfg(all(feature = "native", target_os = "macos"))]
@@ -344,15 +406,34 @@ pub(crate) struct Controller {
     load_checkpoint: crate::protected::LoadCheckpoint,
 }
 impl Controller {
+    #[cfg(test)]
     pub(crate) fn new(path: PathBuf) -> Self {
+        Self::with_storage(path, crate::vault_catalog::DEFAULT_VAULT.to_owned(), None)
+    }
+
+    pub(crate) fn with_catalog(directory: PathBuf) -> io::Result<Self> {
+        let catalog = VaultCatalog::open(directory)?;
+        let id = catalog.selected().to_owned();
+        let path = catalog
+            .entry(&id)
+            .map_or_else(|| catalog.default_path(), |entry| entry.path.clone());
+        Ok(Self::with_storage(path, id, Some(catalog)))
+    }
+
+    fn with_storage(path: PathBuf, vault_id: String, catalog: Option<VaultCatalog>) -> Self {
         Self {
             gate: Arc::new(Gate::new()),
             data: Mutex::new(Data {
+                path,
+                vault_id,
+                catalog,
+                picked: None,
+                next_pick: 0,
                 vault: None,
                 recovery: None,
                 generated: None,
             }),
-            path,
+            handoff: RwLock::new(()),
             cancellation: Mutex::new(None),
             tracking_issue: AtomicU8::new(0),
             #[cfg(all(feature = "native", target_os = "macos"))]
@@ -361,20 +442,30 @@ impl Controller {
             load_checkpoint: crate::protected::load_checkpoint,
         }
     }
+    #[cfg(test)]
     pub(crate) fn lock(&self) {
-        self.gate.lock();
+        self.lock_at(None);
+    }
+
+    pub(crate) fn lock_at(&self, epoch: Option<u64>) -> Option<u64> {
+        let locked = self.gate.lock_at(epoch)?;
         if let Ok(token) = self.cancellation.lock() {
-            if let Some(token) = &*token {
-                token.cancel();
+            if self.gate.epoch() == locked {
+                if let Some(token) = &*token {
+                    token.cancel();
+                }
             }
         }
         if let Ok(mut data) = self.data.try_lock() {
-            data.lock();
+            if self.gate.epoch() == locked {
+                data.lock();
+            }
         }
+        Some(locked)
     }
     pub(crate) fn purge_locked(&self) {
-        if !self.gate.has_session() {
-            if let Ok(mut data) = self.data.try_lock() {
+        if let Ok(mut data) = self.data.try_lock() {
+            if !self.gate.has_session() {
                 data.lock();
             }
         }
@@ -510,8 +601,12 @@ impl Controller {
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
-    pub(crate) fn transfer_recovery_directory(&self) -> PathBuf {
-        self.path.with_file_name("Transfer Recovery")
+    pub(crate) fn transfer_recovery_directory(&self, epoch: u64) -> Result<PathBuf> {
+        let data = self.data.lock().map_err(|_| "Busy")?;
+        if !self.gate.valid(epoch) || !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        Ok(data.transfer_recovery_directory())
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
@@ -526,6 +621,7 @@ impl Controller {
         use vigipastore_core::Error;
 
         let mut data = self.data.lock().map_err(|_| "Busy")?;
+        let folder = data.transfer_recovery_directory();
         let vault = data.vault.as_mut().ok_or("Locked")?;
         let check = || {
             if self.gate.valid(epoch) && self.gate.is_unlocked() && still_active() {
@@ -539,7 +635,6 @@ impl Controller {
         if vault.has_transfer_history() {
             return Ok(());
         }
-        let folder = self.transfer_recovery_directory();
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(&folder) {
@@ -596,15 +691,15 @@ impl Controller {
         }
     }
 
-    fn backup_export_path(&self, vault: &Vault) -> Result<PathBuf> {
+    fn backup_export_path(data: &Data, vault: &Vault) -> Result<PathBuf> {
         let id = vault
             .authenticated_envelope()
             .map_err(error)?
             .header()
             .vault_id();
-        Ok(self
-            .path
-            .with_file_name(format!("last-backup-export-{}", hex(&id))))
+        Ok(data
+            .metadata_directory()
+            .join(format!("last-backup-export-{}", hex(&id))))
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -622,22 +717,47 @@ impl Controller {
             "trackingIssue": tracking_issue,
             "passwordChangeAvailable": password_change_available,
             "lastBackupExport": vault
-                .and_then(|vault| self.backup_export_path(vault).ok())
+                .and_then(|vault| Self::backup_export_path(data.as_ref()?, vault).ok())
                 .and_then(|path| read_backup_export(&path).ok()),
             "epoch": self.gate.epoch(),
             "locked": !unlocked,
-            "exists": self.path.exists(),
+            "exists": data.as_ref().is_some_and(|data| data.exists()),
+            "vaultId": data.as_ref().map(|data| &data.vault_id),
+            "vaultName": data.as_ref().and_then(|data| data.entry()).map_or("My vault", |entry| &entry.name),
+            "vaults": data.as_ref().and_then(|data| data.catalog.as_ref())
+                .map(|catalog| catalog.entries().map(|entry| json!({
+                    "id": entry.id, "name": entry.name, "missing": !entry.path.exists()
+                })).collect::<Vec<_>>()).unwrap_or_default(),
             "creationEnabled": creation_enabled(),
             "timeout": self.gate.timeout()
         })
     }
     fn ensure(&self, epoch: u64, data: &mut Data) -> Result<()> {
         if !self.gate.valid(epoch) {
-            data.lock();
+            if epoch == self.gate.epoch() || !self.gate.has_session() {
+                data.lock();
+            }
             return Err("Locked".into());
         }
         Ok(())
     }
+    fn unlock_vault(&self, data: &mut Data, vault: Vault) -> Result<()> {
+        *self.cancellation.lock().map_err(|_| "Busy")? = Some(vault.cancellation_token());
+        self.set_tracking_issue(None);
+        #[cfg(all(feature = "native", target_os = "macos"))]
+        let vault = {
+            let mut vault = vault;
+            self.start_tracking(&mut vault);
+            vault
+        };
+        #[cfg(not(all(feature = "native", target_os = "macos")))]
+        if vault.has_transfer_history() {
+            self.set_tracking_issue(Some(TrackingIssue::UnsupportedPlatform));
+        }
+        data.vault = Some(vault);
+        Ok(())
+    }
+
     pub(crate) fn apply(
         &self,
         epoch: u64,
@@ -647,6 +767,7 @@ impl Controller {
         if matches!(operation, Operation::Status {}) {
             return Ok(self.status());
         }
+        let _handoff = self.handoff.try_read().map_err(|_| "Busy")?;
         let mut data = self.data.lock().map_err(|_| "Busy")?;
         self.ensure(epoch, &mut data)?;
         if self.tracking_issue().is_some()
@@ -659,12 +780,20 @@ impl Controller {
         {
             return Err("TrackingUnavailable".into());
         }
+        let operation = match operation {
+            Operation::PickVault { id } => return Self::pick_vault(&mut data, id, path),
+            other => other,
+        };
         if let Some(v) = &data.vault {
             v.cancellation_token().reset();
         }
         let mut password_changed = false;
         let result = (|| match operation {
             Operation::Status {} => unreachable!("status handled before taking the data lock"),
+            Operation::PickVault { .. } => unreachable!("picker handled before completing session"),
+            Operation::SwitchVault { .. } | Operation::CreateVault { .. } => {
+                Err("InvalidFormat".into())
+            }
             Operation::Create {
                 password,
                 confirmation,
@@ -675,33 +804,40 @@ impl Controller {
                 if password.as_str() != confirmation.as_str() {
                     return Err("ConfirmationMismatch".into());
                 }
-                if data.vault.is_some() || self.path.exists() {
+                if data.vault.is_some() || data.exists() {
                     return Err("AlreadyExists".into());
                 }
-                let v = Vault::create(&self.path, password.as_bytes(), params).map_err(error)?;
-                *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
-                data.vault = Some(v);
-                self.set_tracking_issue(None);
+                let vault =
+                    Vault::create(&data.path, password.as_bytes(), params).map_err(error)?;
+                if let Some(catalog) = data.catalog.as_mut() {
+                    catalog
+                        .use_entry(catalog.default_entry(Some(Self::vault_identity(&vault)?)))?;
+                }
+                self.unlock_vault(&mut data, vault)?;
                 Ok(Value::Null)
             }
             Operation::Unlock { password } => {
                 let password = Zeroizing::new(password);
                 data.lock();
+                data.vault = None;
                 self.gate.unlocked.store(false, Ordering::SeqCst);
-                if data.vault.is_none() {
-                    let v = Vault::open(&self.path).map_err(error)?;
-                    *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
-                    data.vault = Some(v);
+                let vault = Self::open_target(&data.path, password.as_bytes())?;
+                let identity = Self::vault_identity(&vault)?;
+                let current = data.vault_id.clone();
+                if let Some(catalog) = data.catalog.as_mut() {
+                    let mut entry = catalog
+                        .entry(&current)
+                        .cloned()
+                        .unwrap_or_else(|| catalog.default_entry(None));
+                    if entry.identity.is_some_and(|expected| expected != identity) {
+                        return Err("VaultIdentityMismatch".into());
+                    }
+                    if entry.identity.is_none() {
+                        entry.identity = Some(identity);
+                        catalog.use_entry(entry)?;
+                    }
                 }
-                let vault = data.vault.as_mut().ok_or("Locked")?;
-                vault.unlock(password.as_bytes()).map_err(error)?;
-                self.set_tracking_issue(None);
-                #[cfg(all(feature = "native", target_os = "macos"))]
-                self.start_tracking(vault);
-                #[cfg(not(all(feature = "native", target_os = "macos")))]
-                if vault.has_transfer_history() {
-                    self.set_tracking_issue(Some(TrackingIssue::UnsupportedPlatform));
-                }
+                self.unlock_vault(&mut data, vault)?;
                 Ok(Value::Null)
             }
             Operation::ChangeMasterPassword {
@@ -805,7 +941,7 @@ impl Controller {
             Operation::Export { replace } => {
                 let vault = data.vault.as_ref().ok_or("Locked")?;
                 let destination = path.ok_or("Cancelled")?;
-                let timestamp_path = self.backup_export_path(vault)?;
+                let timestamp_path = Self::backup_export_path(&data, vault)?;
                 let durable = match vault
                     .export_backup_with_durability(&destination, BackupWriteMode::CreateNew)
                 {
@@ -828,7 +964,7 @@ impl Controller {
             }
             Operation::Recover { password } => {
                 let password = Zeroizing::new(password);
-                if self.path.exists() && !self.gate.is_unlocked() {
+                if data.exists() && !self.gate.is_unlocked() {
                     return Err("Locked".into());
                 }
                 data.recovery = None;
@@ -849,14 +985,14 @@ impl Controller {
                     .collect(),
             )),
             Operation::RecoveryActivate {} => {
-                if self.path.exists() || data.vault.is_some() {
+                if data.exists() || data.vault.is_some() {
                     return Err("AlreadyExists".into());
                 }
                 let v = data
                     .recovery
                     .as_ref()
                     .ok_or("NotFound")?
-                    .create_vault(&self.path)
+                    .create_vault(&data.path)
                     .map_err(error)?;
                 *self.cancellation.lock().map_err(|_| "Busy")? = Some(v.cancellation_token());
                 data.vault = Some(v);
@@ -1292,6 +1428,217 @@ mod workflow_tests {
     }
 
     #[test]
+    fn handoff_locks_on_submission_and_isolates_records_and_export_history() {
+        let f = Fixture::new();
+        let legacy = f.source();
+        drop(legacy);
+        std::fs::rename(f.path("source"), f.path("vault.sqlite")).unwrap();
+        let c = Controller::with_catalog(f.0.clone()).unwrap();
+        assert_eq!(c.status()["vaults"][0]["name"], "My vault");
+        c.apply(
+            0,
+            op(json!({"kind":"unlock","password":"test password"})),
+            None,
+        )
+        .unwrap();
+        c.apply(
+            0,
+            Operation::Export { replace: false },
+            Some(f.path("personal-backup")),
+        )
+        .unwrap();
+        let backup_time = c.status()["lastBackupExport"].as_u64().unwrap();
+
+        let unsupported = f.path("unsupported.sqlite");
+        std::fs::write(&unsupported, b"not a vault").unwrap();
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::PickVault { id: None },
+                Some(unsupported.clone())
+            )
+            .unwrap_err(),
+            "VaultUnsupportedFile"
+        );
+        assert_eq!(std::fs::read(unsupported).unwrap(), b"not a vault");
+        assert!(c.gate.is_unlocked());
+
+        let work_file = f.path("Work.sqlite");
+        let mut work = Vault::create(
+            &work_file,
+            b"work password",
+            KdfParams {
+                memory_kib: 65536,
+                iterations: 2,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        let mut row = record();
+        row.title = "Work account".into();
+        work.create_record(&row).unwrap();
+        drop(work);
+
+        let candidate = c
+            .apply(
+                0,
+                Operation::PickVault { id: None },
+                Some(work_file.clone()),
+            )
+            .unwrap();
+        assert_eq!(candidate["name"], "Work");
+        assert!(c.gate.is_unlocked());
+        assert_eq!(c.gate.epoch(), 0);
+        let target = candidate["id"].as_str().unwrap();
+        let switch = |password| op(json!({"kind":"switch_vault","id":target,"password":password}));
+        assert_eq!(
+            c.handoff(0, switch("wrong password"), || {
+                assert!(!c.gate.is_unlocked());
+                assert_eq!(c.gate.epoch(), 1);
+                assert!(c.data.lock().unwrap().vault.is_none());
+            })
+            .unwrap_err(),
+            "UnlockFailed"
+        );
+        assert_eq!(c.status()["vaults"].as_array().unwrap().len(), 1);
+        assert!(c.apply(1, Operation::List { query: None }, None).is_err());
+
+        c.handoff(1, switch("work password"), || {}).unwrap();
+        let work_id = c.status()["vaultId"].as_str().unwrap().to_owned();
+        assert!(c.lock_at(Some(0)).is_none());
+        assert_eq!(c.status()["lastBackupExport"], Value::Null);
+        assert_eq!(
+            c.apply(0, Operation::List { query: None }, None)
+                .unwrap_err(),
+            "Locked"
+        );
+        assert_eq!(
+            c.apply(2, Operation::List { query: None }, None).unwrap()[0]["title"],
+            "Work account"
+        );
+        c.handoff(
+            2,
+            op(json!({"kind":"switch_vault","id":"default","password":"test password"})),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(c.status()["lastBackupExport"], backup_time);
+        assert_eq!(
+            c.apply(3, Operation::List { query: None }, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        drop(c);
+
+        std::fs::rename(work_file, f.path("Moved.sqlite")).unwrap();
+        let c = Controller::with_catalog(f.0.clone()).unwrap();
+        assert_eq!(c.status()["locked"], true);
+        assert_eq!(c.status()["vaultId"], "default");
+        assert_eq!(c.status()["vaults"][1]["missing"], true);
+        let relocated = c
+            .apply(
+                0,
+                Operation::PickVault {
+                    id: Some(work_id.clone()),
+                },
+                Some(f.path("Moved.sqlite")),
+            )
+            .unwrap();
+        c.handoff(
+            0,
+            op(json!({"kind":"switch_vault","id":relocated["id"],"password":"work password"})),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(c.status()["vaultId"], work_id);
+        assert_eq!(c.status()["vaults"][1]["missing"], false);
+    }
+
+    #[test]
+    fn opening_a_copy_cannot_register_the_same_vault_identity_twice() {
+        let f = Fixture::new();
+        let source = f.source();
+        source
+            .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+            .unwrap();
+        drop(source);
+        let recovered = RecoveredVault::open(f.path("backup"), b"test password").unwrap();
+        drop(recovered.create_vault(f.path("vault.sqlite")).unwrap());
+        drop(recovered.create_vault(f.path("copy.sqlite")).unwrap());
+        let c = Controller::with_catalog(f.0.clone()).unwrap();
+        let copy = c
+            .apply(
+                0,
+                Operation::PickVault { id: None },
+                Some(f.path("copy.sqlite")),
+            )
+            .unwrap();
+        assert_eq!(
+            c.handoff(
+                0,
+                op(json!({"kind":"switch_vault","id":copy["id"],"password":"test password"})),
+                || {}
+            )
+            .unwrap_err(),
+            "DuplicateVault"
+        );
+        assert_eq!(c.status()["vaults"].as_array().unwrap().len(), 1);
+        assert!(f.path("copy.sqlite").is_file());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn restore_as_new_vault_uses_a_fresh_identity_and_preserves_the_original() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        source.create_record(&record()).unwrap();
+        let source_identity = Controller::vault_identity(&source).unwrap();
+        source
+            .export_backup(f.path("backup"), BackupWriteMode::CreateNew)
+            .unwrap();
+        drop(source);
+        std::fs::rename(f.path("source"), f.path("vault.sqlite")).unwrap();
+        let c = Controller::with_catalog(f.0.clone()).unwrap();
+        c.apply(
+            0,
+            op(json!({"kind":"unlock","password":"test password"})),
+            None,
+        )
+        .unwrap();
+        let original = c.apply(0, Operation::List { query: None }, None).unwrap();
+        c.apply(
+            0,
+            op(json!({"kind":"recover","password":"test password"})),
+            Some(f.path("backup")),
+        )
+        .unwrap();
+        c.handoff(0, op(json!({"kind":"create_vault","name":"Recovered","password":"new vault password","confirmation":"new vault password","restore":true})), || {}).unwrap();
+        assert_eq!(c.status()["vaultName"], "Recovered");
+        let restored = c.apply(1, Operation::List { query: None }, None).unwrap();
+        assert_eq!(restored[0]["title"], original[0]["title"]);
+        assert_ne!(restored[0]["id"], original[0]["id"]);
+        {
+            let data = c.data.lock().unwrap();
+            let vault = data.vault.as_ref().unwrap();
+            assert_ne!(Controller::vault_identity(vault).unwrap(), source_identity);
+            assert!(!vault.has_transfer_history());
+        }
+        c.handoff(
+            1,
+            op(json!({"kind":"switch_vault","id":"default","password":"test password"})),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(2, Operation::List { query: None }, None).unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn confirmed_export_is_remembered_across_restarts_and_failed_exports() {
         let (f, c) = export_fixture();
         assert_eq!(c.status()["lastBackupExport"], Value::Null);
@@ -1318,7 +1665,7 @@ mod workflow_tests {
             "AlreadyExists"
         );
         assert_eq!(c.status()["lastBackupExport"], stamp);
-        let path = c.path.clone();
+        let path = c.data.lock().unwrap().path.clone();
         drop(c);
         let reopened = Controller::new(path);
         reopened
@@ -1338,7 +1685,7 @@ mod workflow_tests {
         let (_fixture, c) = export_fixture();
         let destination = {
             let data = c.data.lock().unwrap();
-            c.backup_export_path(data.vault.as_ref().unwrap()).unwrap()
+            Controller::backup_export_path(&data, data.vault.as_ref().unwrap()).unwrap()
         };
         assert_eq!(
             c.apply(

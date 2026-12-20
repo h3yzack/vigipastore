@@ -3,11 +3,13 @@ import { useState } from "react";
 import type { Status } from "./types";
 export default function Unlock({
   status,
+  vaultName = "My vault",
   busy,
   onSubmit,
   onRecover,
 }: {
   status: Status;
+  vaultName?: string;
   busy: boolean;
   onSubmit: (password: string, confirmation: string) => void;
   onRecover: () => void;
@@ -19,7 +21,13 @@ export default function Unlock({
       <span className="welcome-icon">
         <Shield />
       </span>
-      <h1>{status.exists ? "Unlock your vault" : "Welcome to VigiPastore"}</h1>
+      <h1>
+        {status.exists
+          ? vaultName === "My vault"
+            ? "Unlock your vault"
+            : `Unlock ${vaultName}`
+          : "Welcome to VigiPastore"}
+      </h1>
       <p>Your passwords stay on this device. No account or server is needed.</p>
       <form
         onSubmit={(e) => {

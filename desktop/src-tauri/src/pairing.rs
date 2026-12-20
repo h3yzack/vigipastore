@@ -215,6 +215,11 @@ impl Pairing {
             }
             return Ok(json!({"devices":[],"interfaces":interfaces()}));
         };
+        let recovery_directory = if matches!(action, Action::RevealRecoveryBackup) {
+            Some(controller.transfer_recovery_directory(epoch)?)
+        } else {
+            None
+        };
         let mut control = run.control.lock().map_err(|_| "PairingUnavailable")?;
         if !run.active(&control) {
             return Err("Locked".into());
@@ -270,7 +275,7 @@ impl Pairing {
             }
             Action::PrepareTransfer => control.queue_transfer(),
             Action::RevealRecoveryBackup => {
-                let directory = controller.transfer_recovery_directory();
+                let directory = recovery_directory.ok_or("RecoveryBackupUnavailable")?;
                 if !control.transfer_ready
                     || !directory
                         .symlink_metadata()
@@ -737,7 +742,7 @@ impl Run {
                         control.error = None;
                         drop(control);
                         if ready {
-                            let _ = self.app.emit("vault-synced", ());
+                            let _ = self.app.emit("vault-synced", self.epoch);
                         }
                         let _ = done.send(Ok(()));
                     }
@@ -818,7 +823,7 @@ impl Run {
                             || run.valid_generation(generation),
                         );
                         if prepared.is_ok() {
-                            let _ = run.app.emit("vault-prepared", ());
+                            let _ = run.app.emit("vault-prepared", run.epoch);
                         }
                         let _ = send.send(prepared);
                     });

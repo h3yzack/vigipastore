@@ -95,6 +95,14 @@ impl Vault {
         })
     }
 
+    /// Read the stored vault identity without unlocking. Treat it as unauthenticated.
+    pub fn inspect_vault_id(path: impl AsRef<Path>) -> Result<[u8; 16]> {
+        let storage = Storage::connect_read_only(path.as_ref())?;
+        let op = storage.operation()?;
+        let tx = storage.begin(&op, false)?;
+        Ok(storage::snapshot(&tx, &op)?.envelope.header().vault_id())
+    }
+
     pub(crate) fn open_authenticated_transfer(
         path: &Path,
         session: UnlockedVault,

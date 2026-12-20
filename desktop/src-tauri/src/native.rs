@@ -38,15 +38,20 @@ struct Desktop {
     clipboard: Mutex<Option<Clipboard>>,
 }
 fn lock(app: &tauri::AppHandle) {
-    if let Some(epoch) = lock_session(app) {
+    lock_if_current(app, None);
+}
+fn lock_if_current(app: &tauri::AppHandle, expected: Option<u64>) {
+    if let Some(epoch) = lock_session(app, expected) {
         let _ = app.emit("vault-locked", epoch);
     }
 }
-fn lock_session(app: &tauri::AppHandle) -> Option<u64> {
+fn lock_session(app: &tauri::AppHandle, expected: Option<u64>) -> Option<u64> {
     let state = app.try_state::<Arc<Desktop>>()?;
-    state.controller.lock();
-    clear_locked_resources(&state);
-    Some(state.controller.gate.epoch())
+    let epoch = state.controller.lock_at(expected)?;
+    if state.controller.gate.epoch() == epoch {
+        clear_locked_resources(&state);
+    }
+    Some(epoch)
 }
 fn clear_locked_resources(state: &Desktop) {
     #[cfg(target_os = "macos")]
@@ -64,9 +69,10 @@ fn lock_now(app: tauri::AppHandle) {
 #[tauri::command]
 fn activity(app: tauri::AppHandle) {
     let state = app.state::<Arc<Desktop>>();
+    let epoch = state.controller.gate.epoch();
     if state.controller.gate.has_session() {
         if state.controller.gate.expired() {
-            lock(&app);
+            lock_if_current(&app, Some(epoch));
         } else {
             state.controller.gate.touch();
         }
@@ -94,6 +100,11 @@ async fn request(
                 .set_title("Export encrypted backup")
                 .set_file_name("vigipastore-backup.vpgbackup")
                 .blocking_save_file(),
+            Operation::PickVault { .. } => app
+                .dialog()
+                .file()
+                .set_title("Open VigiPastore vault")
+                .blocking_pick_file(),
             Operation::Recover { .. } => app
                 .dialog()
                 .file()
@@ -123,10 +134,25 @@ async fn request(
         #[cfg(target_os = "macos")]
         let starts_session = matches!(
             operation,
-            Operation::Create { .. } | Operation::Unlock { .. }
+            Operation::Create { .. }
+                | Operation::Unlock { .. }
+                | Operation::SwitchVault { .. }
+                | Operation::CreateVault { .. }
+        );
+        let changes_vault = matches!(
+            operation,
+            Operation::SwitchVault { .. } | Operation::CreateVault { .. }
         );
         let changes_password = matches!(operation, Operation::ChangeMasterPassword { .. });
-        let apply = || state.controller.apply(epoch, operation, path);
+        let apply = || {
+            if changes_vault {
+                state
+                    .controller
+                    .handoff(epoch, operation, || clear_locked_resources(&state))
+            } else {
+                state.controller.apply(epoch, operation, path)
+            }
+        };
         #[cfg(target_os = "macos")]
         let result = if changes_password {
             state.pairing.with_membership_transition(apply)
@@ -148,7 +174,7 @@ async fn request(
             state.pairing.resume(&state.controller);
         }
         if result.as_ref().is_err_and(|e| e == "Locked") {
-            lock(&app);
+            lock_if_current(&app, Some(epoch));
         }
         result
     })
@@ -204,7 +230,7 @@ pub fn run() {
                 copied: None,
             });
             app.manage(Arc::new(Desktop {
-                controller: Arc::new(Controller::new(directory.join("vault.sqlite"))),
+                controller: Arc::new(Controller::with_catalog(directory)?),
                 clipboard: Mutex::new(clipboard),
                 #[cfg(target_os = "macos")]
                 pairing: crate::pairing::Pairing::new(app.handle().clone()),
@@ -231,11 +257,12 @@ pub fn run() {
                     std::thread::sleep(Duration::from_millis(500));
                     let current = now();
                     let state = handle.state::<Arc<Desktop>>();
+                    let epoch = state.controller.gate.epoch();
                     if state.controller.gate.has_session()
                         && (state.controller.gate.expired()
                             || current.checked_sub(previous).is_none_or(|gap| gap > 5))
                     {
-                        lock(&handle);
+                        lock_if_current(&handle, Some(epoch));
                     }
                     state.controller.purge_locked();
                     if let Ok(mut clipboard) = state.clipboard.lock() {

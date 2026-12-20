@@ -8,20 +8,26 @@ export async function request(operation: Operation): Promise<unknown> {
     return null;
   }
   const result = await invoke("request", { epoch, operation });
-  if (operation.kind === "status") epoch = (result as Status).epoch;
+  if (operation.kind === "status")
+    epoch = Math.max(epoch, (result as Status).epoch);
   return result;
 }
 export async function onLocked(callback: () => void) {
   return listen<number>("vault-locked", (event) => {
+    if (event.payload < epoch) return;
     epoch = event.payload;
     callback();
   });
 }
 export function onVaultPrepared(callback: () => void) {
-  return listen("vault-prepared", callback);
+  return listen<number>("vault-prepared", (event) => {
+    if (event.payload === epoch) callback();
+  });
 }
 export function onVaultSynced(callback: () => void) {
-  return listen("vault-synced", callback);
+  return listen<number>("vault-synced", (event) => {
+    if (event.payload === epoch) callback();
+  });
 }
 export function activity() {
   void invoke("activity").catch(() => {});

@@ -37,6 +37,11 @@ impl RecoveredVault {
         let snapshot = authenticate_backup(envelope, &prefix, bytes, &session, &mut || Ok(()))?;
         Ok(Self { snapshot, session })
     }
+    /// IDs of the authenticated records in this recovery copy.
+    pub fn record_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
+        self.snapshot.rows.iter().map(|row| row.id)
+    }
+
     pub fn records(&self) -> Result<Vec<StoredRecord>> {
         let records = self
             .session

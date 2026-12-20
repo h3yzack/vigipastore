@@ -2,6 +2,7 @@ mod clipboard;
 mod controller;
 #[cfg(feature = "native")]
 mod native;
+mod vault_catalog;
 #[cfg(feature = "native")]
 pub use native::run;
 

@@ -763,3 +763,263 @@ test("pairing confirmation discloses automatic backup and preparation takes no p
     screen.queryByRole("button", { name: "Select encrypted backup" }),
   ).toBeNull();
 });
+
+test("switch prompts hide records and cancelling before submission leaves the current vault unlocked", async () => {
+  call.mockClear();
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        vaultId: "personal",
+        vaultName: "My vault",
+        vaults: [
+          { id: "personal", name: "My vault" },
+          { id: "work", name: "Work vault" },
+        ],
+      };
+    if (op.kind === "list")
+      return [
+        { id: "personal-entry", title: "Personal record", login: "sample" },
+      ];
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("button", { name: /Personal record/ });
+  await user.click(screen.getByRole("button", { name: /Switch vault/ }));
+  await user.click(screen.getByRole("button", { name: "Work vault" }));
+  expect(
+    screen.getByRole("heading", { name: "Unlock Work vault" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Personal record/ }),
+  ).not.toBeInTheDocument();
+  expect(call).not.toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "switch_vault" }),
+  );
+  await user.click(screen.getByRole("button", { name: /Cancel switch/ }));
+  await screen.findByRole("button", { name: /Personal record/ });
+  expect(call).not.toHaveBeenCalledWith({ kind: "lock" });
+});
+
+test("switch submission clears the source view, a bad password stays locked, and retry opens the target", async () => {
+  call.mockClear();
+  let locked = false;
+  let active = "personal";
+  let submitted = 0;
+  const vaults = [
+    { id: "personal", name: "My vault" },
+    { id: "work", name: "Work vault" },
+  ];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked,
+        vaultId: active,
+        vaultName: vaults.find((vault) => vault.id === active)!.name,
+        vaults,
+      };
+    if (op.kind === "list")
+      return [
+        {
+          id: active,
+          title: active === "personal" ? "Personal record" : "Work record",
+          login: "sample",
+        },
+      ];
+    if (op.kind === "switch_vault") {
+      submitted++;
+      locked = true;
+      if (op.password !== "good") throw "UnlockFailed";
+      active = "work";
+      locked = false;
+    }
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("button", { name: /Personal record/ });
+  await user.click(screen.getByRole("button", { name: /Switch vault/ }));
+  await user.click(screen.getByRole("button", { name: "Work vault" }));
+  expect(submitted).toBe(0);
+  expect(
+    screen.getByRole("button", { name: /Cancel switch/ }),
+  ).toBeInTheDocument();
+  await user.type(screen.getByLabelText("Master password"), "bad");
+  await user.click(screen.getByRole("button", { name: "Unlock vault" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Unable to unlock",
+  );
+  expect(
+    screen.queryByRole("button", { name: /Cancel switch/ }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Personal record/ }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: /Choose another vault/ }),
+  ).toBeInTheDocument();
+  await user.type(screen.getByLabelText("Master password"), "good");
+  await user.click(screen.getByRole("button", { name: "Unlock vault" }));
+  await screen.findByRole("button", { name: /Work record/ });
+  expect(
+    screen.queryByRole("button", { name: /Personal record/ }),
+  ).not.toBeInTheDocument();
+  expect(submitted).toBe(2);
+});
+
+test("auto-lock during a pending switch removes the unlocked return path", async () => {
+  let locked = false;
+  let lock: () => void = () => {};
+  vi.mocked(onLocked).mockImplementation(async (callback) => {
+    lock = callback;
+    return () => {};
+  });
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked,
+        vaultId: "personal",
+        vaultName: "My vault",
+        vaults: [
+          { id: "personal", name: "My vault" },
+          { id: "work", name: "Work vault" },
+        ],
+      };
+    if (op.kind === "list") return [];
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: /Switch vault/ }));
+  await user.click(screen.getByRole("button", { name: "Work vault" }));
+  expect(
+    screen.getByRole("button", { name: /Cancel switch/ }),
+  ).toBeInTheDocument();
+  locked = true;
+  await act(async () => lock());
+  expect(
+    screen.queryByRole("button", { name: /Cancel switch/ }),
+  ).not.toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: /Choose another vault/ }),
+  );
+  await user.click(await screen.findByRole("button", { name: "My vault" }));
+  expect(
+    screen.getByRole("heading", { name: "Unlock My vault" }),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+});
+
+test("the file picker can be cancelled and create submits a named vault", async () => {
+  call.mockClear();
+  let active = "personal";
+  const vaults = [{ id: "personal", name: "My vault" }];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        vaultId: active,
+        vaultName: vaults.find((vault) => vault.id === active)!.name,
+        vaults,
+      };
+    if (op.kind === "pick_vault") throw "Cancelled";
+    if (op.kind === "list") return [];
+    if (op.kind === "create_vault") {
+      active = "created";
+      vaults.push({ id: active, name: String(op.name) });
+    }
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const dropdown = await screen.findByRole("button", { name: /Switch vault/ });
+  await user.click(dropdown);
+  await user.click(screen.getByRole("button", { name: "Open vault file…" }));
+  expect(call).toHaveBeenCalledWith({ kind: "pick_vault", id: null });
+  expect(
+    screen.getByRole("heading", { name: "All records" }),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  await user.click(dropdown);
+  await user.click(screen.getByRole("button", { name: "Create vault…" }));
+  await user.type(screen.getByLabelText("Vault name"), "Work vault");
+  await user.type(
+    screen.getByLabelText("New vault master password", { exact: true }),
+    "work password",
+  );
+  await user.type(
+    screen.getByLabelText("Confirm new vault master password"),
+    "work password",
+  );
+  await user.click(screen.getByRole("button", { name: "Create vault" }));
+  expect(call).toHaveBeenCalledWith({
+    kind: "create_vault",
+    name: "Work vault",
+    password: "work password",
+    confirmation: "work password",
+    restore: false,
+  });
+  await screen.findByRole("button", { name: /Current vault Work vault/ });
+  await screen.findByRole("heading", { name: "All records" });
+});
+
+test("a verified backup can be restored as a new named vault", async () => {
+  call.mockClear();
+  let restored = false;
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        vaultId: restored ? "restored" : "personal",
+        vaultName: restored ? "Recovered" : "My vault",
+        vaults: [{ id: "personal", name: "My vault" }],
+      };
+    if (op.kind === "list") return [];
+    if (op.kind === "recovery_list")
+      return [{ id: "recovered", title: "Backup item", login: "example" }];
+    if (op.kind === "create_vault") restored = true;
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Backup & restore" }));
+  await user.type(
+    screen.getByLabelText("Backup master password"),
+    "backup password",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Choose encrypted backup" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Restore as a new vault" }),
+  );
+  await user.type(screen.getByLabelText("Vault name"), "Recovered");
+  await user.type(
+    screen.getByLabelText("New vault master password", { exact: true }),
+    "new password",
+  );
+  await user.type(
+    screen.getByLabelText("Confirm new vault master password"),
+    "new password",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Restore and open vault" }),
+  );
+  expect(call).toHaveBeenCalledWith({
+    kind: "create_vault",
+    name: "Recovered",
+    password: "new password",
+    confirmation: "new password",
+    restore: true,
+  });
+  await screen.findByRole("button", { name: /Current vault Recovered/ });
+  await screen.findByRole("heading", { name: "All records" });
+});
