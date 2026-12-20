@@ -792,3 +792,72 @@ dialog::backdrop {
   padding-top: 5px;
   border-top: 1px solid #e0e7dd;
 }
+
+.csv-import > p {
+  margin: 5px 0 12px;
+}
+.csv-import > .actions {
+  margin-top: 16px;
+}
+.csv-format {
+  margin-top: 18px;
+}
+.csv-format summary {
+  width: fit-content;
+  color: #276733;
+  cursor: pointer;
+  font-weight: 600;
+}
+.csv-format pre {
+  overflow: auto;
+  padding: 12px;
+  background: #f5f8f3;
+  border: 1px solid #e1e7de;
+  border-radius: 6px;
+}
+.csv-review-table {
+  overflow: auto;
+  border: 1px solid #e1e7de;
+  border-radius: 7px;
+  margin-top: 14px;
+}
+.csv-review-table table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+}
+.csv-review-table th,
+.csv-review-table td {
+  padding: 10px 9px;
+  border-bottom: 1px solid #e3e9e1;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.csv-review-table thead {
+  background: #f5f8f3;
+  white-space: nowrap;
+}
+.csv-review-table tr:last-child td {
+  border-bottom: 0;
+}
+.csv-review-table input {
+  width: auto;
+  margin: 1px 0 0;
+}
+.csv-review-table .csv-invalid,
+.csv-import .csv-file-error {
+  color: #8b352a;
+}
+.csv-mask {
+  letter-spacing: 2px;
+}
+.csv-selection-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid #e1e7de;
+  margin-top: 18px;
+  padding-top: 12px;
+}

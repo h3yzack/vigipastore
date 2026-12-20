@@ -444,3 +444,58 @@ fn newer_schema_in_uncheckpointed_wal_is_rejected_without_checkpointing() {
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read(&wal).unwrap(), before_wal);
 }
+
+#[test]
+fn bulk_add_rolls_back_a_bad_record_or_cancelled_commit_and_survives_restart() {
+    let dir = Sandbox::new();
+    let path = dir.path();
+    let mut vault = Vault::create(&path, b"test master", params()).unwrap();
+    let existing = vault.create_record(&record("Existing")).unwrap();
+    let original = vault
+        .record(existing)
+        .unwrap()
+        .record
+        .canonical_bytes()
+        .unwrap();
+    let first = record("First new record");
+    let second = record("Second new record");
+    let invalid = record("");
+
+    assert_eq!(
+        vault.add_records_with_commit_guard([&first, &invalid].into_iter(), || Ok(())),
+        Err(Error::InvalidFormat)
+    );
+    assert_eq!(vault.records().unwrap().len(), 1);
+    assert_eq!(
+        vault.add_records_with_commit_guard([&first, &second].into_iter(), || Err::<(), _>(
+            Error::Cancelled
+        )),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(vault.records().unwrap().len(), 1);
+    assert_eq!(
+        vault.add_records_with_commit_guard([&first, &second].into_iter(), || Ok(())),
+        Ok(2)
+    );
+    drop(vault);
+
+    let mut reopened = Vault::open(path).unwrap();
+    reopened.unlock(b"test master").unwrap();
+    assert_eq!(reopened.records().unwrap().len(), 3);
+    assert_eq!(
+        reopened
+            .record(existing)
+            .unwrap()
+            .record
+            .canonical_bytes()
+            .unwrap(),
+        original
+    );
+    for source in [first, second] {
+        let imported = reopened.search(&source.title).unwrap().remove(0);
+        assert_ne!(imported.id, existing);
+        assert_eq!(imported.record.password, source.password);
+        assert_eq!(imported.record.created_at, imported.record.modified_at);
+        assert_ne!(imported.record.created_at, source.created_at);
+    }
+}

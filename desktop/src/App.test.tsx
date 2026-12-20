@@ -1023,3 +1023,109 @@ test("a verified backup can be restored as a new named vault", async () => {
   await screen.findByRole("button", { name: /Current vault Recovered/ });
   await screen.findByRole("heading", { name: "All records" });
 });
+
+test("CSV import previews safe rows and commits only the selected valid rows", async () => {
+  call.mockClear();
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return { ...status, locked: false, csvImportAvailable: true };
+    if (op.kind === "list") return [];
+    if (op.kind === "csv_preview")
+      return {
+        draft: 7,
+        fileName: "sample.csv",
+        rows: [
+          {
+            row: 2,
+            title: "Example mail",
+            username: "alex",
+            hasPassword: true,
+          },
+          { row: 3, error: "TitleRequired" },
+          {
+            row: 4,
+            title: "Example forum",
+            username: "example",
+            hasPassword: false,
+          },
+        ],
+      };
+    if (op.kind === "csv_commit") return 1;
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Import" }));
+  await user.click(screen.getByRole("button", { name: "Choose CSV file…" }));
+  expect(await screen.findByText("Title required")).toBeInTheDocument();
+  expect(
+    screen.getByRole("checkbox", { name: "Row 3 cannot be imported" }),
+  ).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: /Include row 4/ }));
+  await user.click(screen.getByRole("button", { name: "Import 1 record" }));
+  expect(call).toHaveBeenCalledWith({
+    kind: "csv_commit",
+    draft: 7,
+    rows: [2],
+  });
+  expect(
+    await screen.findByText("1 record added to My vault."),
+  ).toBeInTheDocument();
+});
+
+test("leaving CSV review releases the draft without importing", async () => {
+  call.mockClear();
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return { ...status, locked: false, csvImportAvailable: true };
+    if (op.kind === "list") return [];
+    if (op.kind === "csv_preview")
+      return {
+        draft: 11,
+        fileName: "example.csv",
+        rows: [
+          { row: 2, title: "Example", username: "alex", hasPassword: true },
+        ],
+      };
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Import" }));
+  await user.click(screen.getByRole("button", { name: "Choose CSV file…" }));
+  await screen.findByRole("heading", { name: "Review CSV import" });
+  await user.click(screen.getByRole("button", { name: "General" }));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith({ kind: "csv_cancel", draft: 11 }),
+  );
+  expect(call).not.toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "csv_commit" }),
+  );
+});
+
+test("the Import tab explains why a vault set up for Wi-Fi sync is ineligible", async () => {
+  call.mockClear();
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        csvImportAvailable: false,
+        csvImportError: "CsvSyncUnavailable",
+      };
+    if (op.kind === "list") return [];
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Import" }));
+  expect(
+    screen.getByText(/This vault has been set up for Wi-Fi sync/),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Choose CSV file…" }),
+  ).not.toBeInTheDocument();
+});

@@ -6,6 +6,7 @@ const sections = {
   general: "General",
   devices: "Devices",
   backup: "Backup & restore",
+  import: "Import",
 } as const;
 export type SettingsSection = keyof typeof sections;
 
@@ -17,6 +18,7 @@ export default function Settings({
   select,
   passwordChange,
   backup,
+  csvImport,
 }: {
   status: Status;
   busy: boolean;
@@ -25,6 +27,7 @@ export default function Settings({
   select: (section: SettingsSection) => void;
   passwordChange: ReactNode;
   backup: ReactNode;
+  csvImport: ReactNode;
 }) {
   const [minutes, setMinutes] = useState(status.timeout / 60);
   return (
@@ -47,6 +50,8 @@ export default function Settings({
         <DevicesPanel />
       ) : section === "backup" ? (
         backup
+      ) : section === "import" ? (
+        csvImport
       ) : (
         <>
           <section className="settings-card" aria-labelledby="auto-lock">

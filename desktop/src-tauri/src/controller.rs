@@ -1,3 +1,4 @@
+mod csv;
 mod vault_switch;
 
 use crate::vault_catalog::{VaultCatalog, VaultEntry};
@@ -200,6 +201,14 @@ pub(crate) enum Operation {
     Export {
         replace: bool,
     },
+    CsvPreview {},
+    CsvCommit {
+        draft: u64,
+        rows: Vec<usize>,
+    },
+    CsvCancel {
+        draft: u64,
+    },
     Recover {
         password: String,
     },
@@ -344,6 +353,8 @@ struct Data {
     vault: Option<Vault>,
     recovery: Option<RecoveredVault>,
     generated: Option<Zeroizing<String>>,
+    csv_draft: Option<crate::csv_import::Draft>,
+    csv_draft_sequence: u64,
 }
 impl Data {
     fn entry(&self) -> Option<&VaultEntry> {
@@ -377,6 +388,7 @@ impl Data {
         }
         self.recovery = None;
         self.generated = None;
+        self.csv_draft = None;
     }
 }
 
@@ -432,6 +444,8 @@ impl Controller {
                 vault: None,
                 recovery: None,
                 generated: None,
+                csv_draft: None,
+                csv_draft_sequence: 0,
             }),
             handoff: RwLock::new(()),
             cancellation: Mutex::new(None),
@@ -712,10 +726,13 @@ impl Controller {
             .filter(|_| unlocked);
         let password_change_available =
             vault.is_some_and(|vault| self.check_password_change(vault).is_ok());
+        let csv_import_error = vault.and_then(|vault| self.check_csv_import(vault).err());
         json!({
             "readOnly": tracking_issue.is_some(),
             "trackingIssue": tracking_issue,
             "passwordChangeAvailable": password_change_available,
+            "csvImportAvailable": vault.is_some() && csv_import_error.is_none(),
+            "csvImportError": csv_import_error,
             "lastBackupExport": vault
                 .and_then(|vault| Self::backup_export_path(data.as_ref()?, vault).ok())
                 .and_then(|path| read_backup_export(&path).ok()),
@@ -961,6 +978,18 @@ impl Controller {
                     "recorded"
                 };
                 Ok(json!(outcome))
+            }
+            Operation::CsvPreview {} => self.preview_csv(epoch, &mut data, path.as_deref()),
+            Operation::CsvCommit { draft, rows } => self.commit_csv(epoch, &mut data, draft, rows),
+            Operation::CsvCancel { draft } => {
+                if data
+                    .csv_draft
+                    .as_ref()
+                    .is_some_and(|active| active.id == draft)
+                {
+                    data.csv_draft = None;
+                }
+                Ok(Value::Null)
             }
             Operation::Recover { password } => {
                 let password = Zeroizing::new(password);
@@ -1332,6 +1361,8 @@ mod workflow_tests {
             .map_err(|_| vigipastore_core::Error::Io)
         };
         assert_eq!(controller.status()["passwordChangeAvailable"], false);
+        assert_eq!(controller.status()["csvImportError"], "CsvSyncUnavailable");
+        assert_eq!(controller.status()["csvImportAvailable"], false);
         assert_eq!(
             controller
                 .apply(
@@ -1425,6 +1456,147 @@ mod workflow_tests {
         )
         .unwrap();
         (f, c)
+    }
+
+    #[test]
+    fn csv_review_is_redacted_and_commit_accepts_only_confirmed_rows() {
+        let (f, c) = export_fixture();
+        let path = f.path("synthetic.csv");
+        let input = b"title,username,password,website,notes\nExample mail,alex,synthetic-secret,https://example.test,private-example-note\n,missing-title,p,,\nExample forum,alex,forum-example,,";
+        std::fs::write(&path, input).unwrap();
+        let original = c.apply(0, Operation::List { query: None }, None).unwrap();
+        let preview = || {
+            c.apply(0, Operation::CsvPreview {}, Some(path.clone()))
+                .unwrap()
+        };
+
+        let cancelled = preview();
+        let cancelled_id = cancelled["draft"].as_u64().unwrap();
+        c.apply(
+            0,
+            Operation::CsvCancel {
+                draft: cancelled_id,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::CsvCommit {
+                    draft: cancelled_id,
+                    rows: vec![2]
+                },
+                None
+            )
+            .unwrap_err(),
+            "CsvReviewExpired"
+        );
+
+        let review = preview();
+        let output = review.to_string();
+        assert!(!output.contains("synthetic-secret"));
+        assert!(!output.contains("private-example-note"));
+        assert_eq!(review["rows"][1]["error"], "TitleRequired");
+        let draft = review["draft"].as_u64().unwrap();
+        for invalid in [vec![2, 3], vec![2, 2], vec![9]] {
+            assert_eq!(
+                c.apply(
+                    0,
+                    Operation::CsvCommit {
+                        draft,
+                        rows: invalid
+                    },
+                    None
+                )
+                .unwrap_err(),
+                "InvalidCsvSelection"
+            );
+            assert_eq!(
+                c.apply(0, Operation::List { query: None }, None).unwrap(),
+                original
+            );
+        }
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::CsvCommit {
+                    draft,
+                    rows: vec![2]
+                },
+                None
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::CsvCommit {
+                    draft,
+                    rows: vec![2]
+                },
+                None
+            )
+            .unwrap_err(),
+            "CsvReviewExpired"
+        );
+        let after = c.apply(0, Operation::List { query: None }, None).unwrap();
+        let rows = after.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&original[0]));
+        let id = rows
+            .iter()
+            .find(|row| row["title"] == "Example mail")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let added = c
+            .apply(0, Operation::Read { id: id.to_owned() }, None)
+            .unwrap();
+        assert_eq!(added["password"], "synthetic-secret");
+        assert_eq!(added["notes"], "private-example-note");
+        assert_eq!(added["website"], "https://example.test");
+        assert_eq!(std::fs::read(path).unwrap(), input);
+    }
+
+    #[test]
+    fn csv_review_is_cleared_when_the_vault_locks() {
+        let (f, c) = export_fixture();
+        let path = f.path("synthetic.csv");
+        std::fs::write(&path, b"title,username,password,website,notes\nExample,,,,").unwrap();
+        let review = c.apply(0, Operation::CsvPreview {}, Some(path)).unwrap();
+        let draft = review["draft"].as_u64().unwrap();
+        c.lock();
+        let epoch = c.gate.epoch();
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c.apply(
+                epoch,
+                Operation::CsvCommit {
+                    draft,
+                    rows: vec![2]
+                },
+                None
+            )
+            .unwrap_err(),
+            "CsvReviewExpired"
+        );
+        assert_eq!(
+            c.apply(epoch, Operation::List { query: None }, None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

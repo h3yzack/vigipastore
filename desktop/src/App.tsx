@@ -3,6 +3,7 @@ import DeleteDialog from "./DeleteDialog";
 import Settings, { type SettingsSection } from "./SettingsPanel";
 import MasterPasswordForm from "./MasterPasswordForm";
 import Backup from "./RecoveryPanel";
+import CsvImportPanel from "./CsvImportPanel";
 import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
 import Unlock from "./UnlockForm";
@@ -38,6 +39,14 @@ const messages: Record<string, string> = {
   BackupExportUnavailable:
     "Couldn’t confirm the export. Check the backup destination.",
   Locked: "The vault is locked. Please unlock it again.",
+  CsvReviewExpired:
+    "This import review expired. Cancel and choose the CSV file again.",
+  InvalidCsvSelection:
+    "The selected rows could not be imported. Review your selection.",
+  CsvSyncUnavailable:
+    "This vault has been set up for Wi-Fi sync. To import a CSV, switch to a vault that has never been set up for sync.",
+  CsvImportUnavailable:
+    "CSV import is unavailable for this vault. Check its protected storage and try again.",
   CreationGated: "Vault creation is unavailable in this build.",
   AlreadyExists: "That destination already exists. Choose an unused file.",
   ConfirmationMismatch: "The master passwords do not match.",
@@ -731,6 +740,18 @@ export default function App() {
               )
             }
             backup={backup}
+            csvImport={
+              <CsvImportPanel
+                key={revision.current}
+                vaultName={vaultName}
+                available={status.csvImportAvailable !== false}
+                unavailableReason={status.csvImportError}
+                busy={busy}
+                run={run}
+                perform={perform}
+                onRefresh={reload}
+              />
+            }
             save={(seconds) =>
               void perform(async () => {
                 await run({ kind: "configure", seconds });
