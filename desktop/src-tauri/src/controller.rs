@@ -1,6 +1,6 @@
 mod vault_switch;
 
-use crate::vault_catalog::{VaultCatalog, VaultEntry, DEFAULT_VAULT};
+use crate::vault_catalog::{VaultCatalog, VaultEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -363,7 +363,7 @@ impl Data {
 
     #[cfg(all(feature = "native", target_os = "macos"))]
     fn transfer_recovery_directory(&self) -> PathBuf {
-        let name = if self.vault_id == DEFAULT_VAULT {
+        let name = if self.vault_id == crate::vault_catalog::DEFAULT_VAULT {
             "Transfer Recovery".to_owned()
         } else {
             format!("Transfer Recovery-{}", self.vault_id)
@@ -408,7 +408,7 @@ pub(crate) struct Controller {
 impl Controller {
     #[cfg(test)]
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self::with_storage(path, DEFAULT_VAULT.to_owned(), None)
+        Self::with_storage(path, crate::vault_catalog::DEFAULT_VAULT.to_owned(), None)
     }
 
     pub(crate) fn with_catalog(directory: PathBuf) -> io::Result<Self> {
