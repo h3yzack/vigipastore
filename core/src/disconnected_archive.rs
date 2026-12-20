@@ -8,7 +8,7 @@ use rusqlite::{
     Connection,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs::File, path::Path};
+use std::{collections::BTreeSet, fs::OpenOptions, path::Path};
 use vigipastore_pairing::{inspect_change, ChangeId, Group, PeerIdentity};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,7 +246,10 @@ impl Vault {
             exact
         };
         self.verify_disconnected_archive(&stage.file, group, origin, &exact)?;
-        File::open(&stage.file)
+        // Windows requires a writable handle to flush the staged file.
+        OpenOptions::new()
+            .write(true)
+            .open(&stage.file)
             .and_then(|file| file.sync_all())
             .map_err(|_| Error::Io)?;
         if !stage.publish_with_durability(BackupWriteMode::CreateNew)? {
