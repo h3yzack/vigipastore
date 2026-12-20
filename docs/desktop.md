@@ -134,6 +134,24 @@ the active vault only when the destination and its SQLite sidecars are unused.
 The restored vault opens locked and uses the backup’s master password.
 See the [core backup limitations](../core/README.md#encrypted-backup-and-recovery).
 
+## Multiple local vaults
+
+Use the vault name in the sidebar to switch vaults, create a named vault, or
+open an existing VigiPastore vault file. Each vault has its own encrypted SQLite
+file, backup history, and device pairings. VigiPastore remembers known vaults
+across restarts and starts locked. An existing single vault appears as **My vault**.
+
+The current vault stays unlocked while the other vault's password prompt is
+open. Its records are hidden and the inactivity timer continues running. If you
+cancel before submitting, you can return to the current vault while it is still
+unlocked. Submitting locks the current vault and stops its Wi-Fi sync before
+VigiPastore tries to unlock the selected vault.
+
+Use **Restore as a new vault** in the verified backup review to create a
+separate vault with a new master password. The new vault contains all records
+from the backup and starts with no paired devices. Vault creation and restore
+as a new vault follow the desktop build's creation policy.
+
 ## Locking and clipboard
 
 Rust enforces five-minute inactivity locking; the timeout can be changed from

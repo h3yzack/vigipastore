@@ -1,4 +1,13 @@
+export interface VaultOption {
+  id: string;
+  name: string;
+  missing?: boolean;
+}
+
 export interface Status {
+  vaults?: VaultOption[];
+  vaultId?: string;
+  vaultName?: string;
   readOnly?: boolean;
   passwordChangeAvailable?: boolean;
   lastBackupExport?: number | null;

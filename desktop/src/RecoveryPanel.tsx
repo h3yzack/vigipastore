@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { VaultNameForm } from "./VaultAccessForm";
 import LocalDateTime from "./LocalDateTime";
 import type { Summary, Work } from "./types";
 export default function Backup({
@@ -6,6 +7,8 @@ export default function Backup({
   embedded = false,
   readOnly = false,
   trackingMessage,
+  vaultName = "My vault",
+  restoreAsNew,
   lastBackupExport,
   exists,
   onActivate,
@@ -20,6 +23,8 @@ export default function Backup({
   embedded?: boolean;
   readOnly?: boolean;
   trackingMessage?: string;
+  vaultName?: string;
+  restoreAsNew?: (name: string, password: string, confirmation: string) => void;
   lastBackupExport?: number | null;
   exists: boolean;
   onActivate: () => Promise<void>;
@@ -29,7 +34,18 @@ export default function Backup({
   const [password, setPassword] = useState(""),
     [recovery, setRecovery] = useState<Summary[] | null>(null),
     [ids, setIds] = useState<string[]>([]),
-    [replace, setReplace] = useState(false);
+    [replace, setReplace] = useState(false),
+    [showNewVault, setShowNewVault] = useState(false);
+  if (showNewVault && restoreAsNew) {
+    return (
+      <VaultNameForm
+        restore
+        busy={busy}
+        save={restoreAsNew}
+        cancel={() => setShowNewVault(false)}
+      />
+    );
+  }
   return (
     <section
       className={
@@ -107,7 +123,7 @@ export default function Backup({
           Unlock your vault to import records from an encrypted backup in
           Settings → Backup &amp; restore.
         </p>
-      ) : readOnly ? (
+      ) : readOnly && !restoreAsNew ? (
         <p>Import is unavailable while vault editing is paused.</p>
       ) : recovery === null ? (
         <section className="card">
@@ -160,46 +176,66 @@ export default function Backup({
           </p>
           {exists ? (
             <>
-              <h3>Import into My vault</h3>
-              <p>
-                Selected records are added as new entries. Existing records stay
-                intact.
-              </p>
-              {recovery.length > 0 && (
-                <fieldset disabled={busy}>
-                  <legend>Select records to import</legend>
-                  {recovery.map((row) => (
-                    <label className="check" key={row.id}>
-                      <input
-                        type="checkbox"
-                        checked={ids.includes(row.id)}
-                        onChange={(e) =>
-                          setIds(
-                            e.target.checked
-                              ? [...ids, row.id]
-                              : ids.filter((id) => id !== row.id),
-                          )
-                        }
-                      />
-                      {row.title} <small>{row.login}</small>
-                    </label>
-                  ))}
-                </fieldset>
+              {!readOnly && (
+                <>
+                  <h3>Import into {vaultName}</h3>
+                  <p>
+                    Selected records are added as new entries. Existing records
+                    stay intact.
+                  </p>
+                  {recovery.length > 0 && (
+                    <fieldset disabled={busy}>
+                      <legend>Select records to import</legend>
+                      {recovery.map((row) => (
+                        <label className="check" key={row.id}>
+                          <input
+                            type="checkbox"
+                            checked={ids.includes(row.id)}
+                            onChange={(e) =>
+                              setIds(
+                                e.target.checked
+                                  ? [...ids, row.id]
+                                  : ids.filter((id) => id !== row.id),
+                              )
+                            }
+                          />
+                          {row.title} <small>{row.login}</small>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
+                  <button
+                    className="primary"
+                    disabled={busy || !ids.length}
+                    onClick={() =>
+                      void perform(async () => {
+                        await run({ kind: "recovery_import", ids });
+                        setIds([]);
+                        await onRefresh();
+                        notify("Selected records imported as new entries.");
+                      })
+                    }
+                  >
+                    Import selected records
+                  </button>
+                </>
               )}
-              <button
-                className="primary"
-                disabled={busy || !ids.length}
-                onClick={() =>
-                  void perform(async () => {
-                    await run({ kind: "recovery_import", ids });
-                    setIds([]);
-                    await onRefresh();
-                    notify("Selected records imported as new entries.");
-                  })
-                }
-              >
-                Import selected records
-              </button>
+              {restoreAsNew && (
+                <section className="recovery-review-footer">
+                  <h3>Restore as a new vault</h3>
+                  <p>
+                    Restore all records into a new vault with its own master
+                    password.
+                  </p>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => setShowNewVault(true)}
+                  >
+                    Restore as a new vault
+                  </button>
+                </section>
+              )}
             </>
           ) : (
             <>

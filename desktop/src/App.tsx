@@ -6,6 +6,8 @@ import Backup from "./RecoveryPanel";
 import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
 import Unlock from "./UnlockForm";
+import VaultSwitcher from "./VaultSwitcher";
+import { VaultNameForm, VaultPasswordPrompt } from "./VaultAccessForm";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   request,
@@ -14,7 +16,13 @@ import {
   onVaultSynced,
   activity,
 } from "./api";
-import type { Operation, Status, Summary, VaultRecord } from "./types";
+import type {
+  Operation,
+  Status,
+  Summary,
+  VaultOption,
+  VaultRecord,
+} from "./types";
 import RecordForm, { emptyRecord } from "./RecordForm";
 const messages: Record<string, string> = {
   UnsupportedFormat:
@@ -41,6 +49,20 @@ const messages: Record<string, string> = {
   SecureStorageUnavailable:
     "Secure storage is unavailable. Try again after unlocking it.",
   Cancelled: "Operation cancelled.",
+  VaultFileMissing:
+    "This vault file could not be found. Locate it or choose another vault.",
+  VaultFileUnavailable:
+    "This vault file is unavailable. Choose another VigiPastore vault file.",
+  VaultUnsupportedFile:
+    "This file is not a supported VigiPastore vault. Choose another vault file.",
+  VaultCatalogUnavailable:
+    "VigiPastore could not update the vault list. Your existing vault files are preserved.",
+  VaultIdentityMismatch:
+    "This file belongs to a different vault. Choose the original vault file.",
+  VaultIdentityUnknown:
+    "This vault’s identity has not been verified. Open the file as an existing vault.",
+  DuplicateVault: "This vault is already listed. Select it from the sidebar.",
+  InvalidVaultName: "Enter a vault name of up to 64 characters.",
   ResourceLimit:
     "This operation exceeds the supported resource or time limits.",
   InvalidConfiguration: "Check the length, character classes or timeout.",
@@ -72,10 +94,14 @@ export default function App() {
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
-    [syncRevision, setSyncRevision] = useState(0);
+    [syncRevision, setSyncRevision] = useState(0),
+    [vaultPrompt, setVaultPrompt] = useState<VaultOption | null>(null),
+    [creatingVault, setCreatingVault] = useState(false),
+    [openSwitcher, setOpenSwitcher] = useState(0);
   const revision = useRef(0),
     selection = useRef(""),
-    searchRevision = useRef(0);
+    searchRevision = useRef(0),
+    switchPromptVisible = useRef(false);
   const reset = useCallback(() => {
     revision.current++;
     selection.current = "";
@@ -156,7 +182,7 @@ export default function App() {
     );
     subscribe(
       onVaultPrepared(() => {
-        if (mounted) {
+        if (mounted && !switchPromptVisible.current) {
           setEditing(false);
           setDeleting(false);
           void refreshStatus().catch(report);
@@ -165,7 +191,8 @@ export default function App() {
     );
     subscribe(
       onVaultSynced(() => {
-        if (mounted) setSyncRevision((n) => n + 1);
+        if (mounted && !switchPromptVisible.current)
+          setSyncRevision((n) => n + 1);
       }),
     );
     void refreshStatus().catch((e) => {
@@ -179,7 +206,11 @@ export default function App() {
   useEffect(() => {
     let last = 0;
     const touch = (e: Event) => {
-      if (e.isTrusted && Date.now() - last > 1000) {
+      if (
+        e.isTrusted &&
+        !switchPromptVisible.current &&
+        Date.now() - last > 1000
+      ) {
         last = Date.now();
         activity();
       }
@@ -197,11 +228,26 @@ export default function App() {
     if (n === searchRevision.current) setRows(data);
   }, [query, run]);
   useEffect(() => {
-    if (status && !status.locked && page === "records")
+    if (
+      status &&
+      !status.locked &&
+      !vaultPrompt &&
+      !creatingVault &&
+      page === "records"
+    )
       void reload().catch((e) => {
         if (e !== "Cancelled") report(e);
       });
-  }, [status?.locked, page, reload, report, syncRevision]);
+  }, [
+    status?.locked,
+    status?.vaultId,
+    page,
+    reload,
+    report,
+    syncRevision,
+    vaultPrompt,
+    creatingVault,
+  ]);
   const choose = (row: Summary) => {
     selection.current = row.id;
     setSelected(null);
@@ -231,9 +277,92 @@ export default function App() {
         {error && <p role="alert">{error}</p>}
       </main>
     );
+  const vaultName = status.vaultName ?? "My vault";
+  const currentMissing = status.vaults?.some(
+    (vault) => vault.id === status.vaultId && vault.missing,
+  );
+  const exitPrompt = () => {
+    switchPromptVisible.current = false;
+    setVaultPrompt(null);
+    setError("");
+  };
+  const beginPrompt = (vault: VaultOption) => {
+    if (!status.locked && vault.id === status.vaultId) {
+      exitPrompt();
+      return;
+    }
+    revision.current++;
+    switchPromptVisible.current = true;
+    selection.current = "";
+    setSelected(null);
+    setRows([]);
+    setEditing(false);
+    setDeleting(false);
+    setError("");
+    setNotice("");
+    setCreatingVault(false);
+    setVaultPrompt(vault);
+  };
+  const pickVault = (id?: string) =>
+    void perform(async () => {
+      let vault: VaultOption;
+      try {
+        vault = (await run({
+          kind: "pick_vault",
+          id: id ?? null,
+        })) as VaultOption;
+      } catch (error) {
+        if (error === "Cancelled") return;
+        throw error;
+      }
+      // perform cannot clear busy after beginPrompt invalidates the prior revision.
+      setBusy(false);
+      beginPrompt(vault);
+    });
+  const handoff = async (operation: Operation) => {
+    reset();
+    const version = revision.current;
+    setBusy(true);
+    try {
+      await request(operation);
+      if (version !== revision.current) return;
+      await refreshStatus();
+      if (version !== revision.current) return;
+      exitPrompt();
+      setCreatingVault(false);
+    } catch (error) {
+      if (version !== revision.current) return;
+      await refreshStatus().catch(() => {});
+      if (version !== revision.current) return;
+      report(error);
+    } finally {
+      if (version === revision.current) setBusy(false);
+    }
+  };
+  const createVault = (
+    name: string,
+    password: string,
+    confirmation: string,
+    restore: boolean,
+  ) =>
+    void handoff({
+      kind: "create_vault",
+      name,
+      password,
+      confirmation,
+      restore,
+    });
+
   const backup = (
     <Backup
       readOnly={status.readOnly}
+      vaultName={vaultName}
+      restoreAsNew={
+        status.vaults && status.creationEnabled && !status.locked
+          ? (name, password, confirmation) =>
+              createVault(name, password, confirmation, true)
+          : undefined
+      }
       lastBackupExport={status.lastBackupExport}
       trackingMessage={
         status.trackingIssue
@@ -267,8 +396,27 @@ export default function App() {
           <Shield /> VigiPastore
         </div>
         <div className="eyebrow">PERSONAL VAULT</div>
-        <p className="vault-name">▣ &nbsp; My vault</p>
-        {!status.locked && (
+        {status.vaults ? (
+          <VaultSwitcher
+            name={vaultName}
+            current={!status.locked ? status.vaultId : undefined}
+            vaults={status.vaults}
+            disabled={busy}
+            creationEnabled={status.creationEnabled}
+            openRequested={openSwitcher}
+            choose={(vault) =>
+              vault.missing ? pickVault(vault.id) : beginPrompt(vault)
+            }
+            create={() => {
+              exitPrompt();
+              setCreatingVault(true);
+            }}
+            open={() => pickVault()}
+          />
+        ) : (
+          <p className="vault-name">▣ &nbsp; My vault</p>
+        )}
+        {!status.locked && !vaultPrompt && !creatingVault && (
           <nav aria-label="Main navigation">
             {[
               ["records", "All records"],
@@ -307,7 +455,7 @@ export default function App() {
       </aside>
       <main
         className={
-          page === "records" && !status.locked
+          page === "records" && !status.locked && !vaultPrompt && !creatingVault
             ? "vault-content"
             : status.locked && page === "backup"
               ? "page-content locked-restore-content"
@@ -324,10 +472,55 @@ export default function App() {
             {notice}
           </div>
         )}
-        {status.locked && page !== "backup" ? (
+        {creatingVault ? (
+          <VaultNameForm
+            key={revision.current}
+            busy={busy}
+            cancel={() => {
+              setCreatingVault(false);
+              setError("");
+            }}
+            save={(name, password, confirmation) =>
+              createVault(name, password, confirmation, false)
+            }
+          />
+        ) : vaultPrompt ? (
+          <VaultPasswordPrompt
+            key={`${revision.current}-${vaultPrompt.id}`}
+            name={vaultPrompt.name}
+            current={!status.locked ? vaultName : undefined}
+            busy={busy}
+            cancel={exitPrompt}
+            chooseAnother={() => setOpenSwitcher((value) => value + 1)}
+            unlock={(password) =>
+              void handoff({
+                kind: "switch_vault",
+                id: vaultPrompt.id,
+                password,
+              })
+            }
+          />
+        ) : status.locked && currentMissing && page !== "backup" ? (
+          <section className="panel">
+            <h1>Vault file could not be found</h1>
+            <section className="card">
+              <p>
+                Locate {vaultName} or choose another vault from the sidebar.
+              </p>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => pickVault(status.vaultId)}
+              >
+                Locate vault file
+              </button>
+            </section>
+          </section>
+        ) : status.locked && page !== "backup" ? (
           <Unlock
             key={revision.current}
             status={status}
+            vaultName={vaultName}
             busy={busy}
             onSubmit={(password, confirmation) =>
               void perform(async () => {

@@ -725,3 +725,70 @@ dialog::backdrop {
   list-style: none;
   padding: 0;
 }
+
+.vault-control {
+  position: relative;
+  margin: 4px 0 20px;
+}
+.vault-picker {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  text-align: left;
+}
+.vault-picker span:first-child,
+.vault-dropdown button span:last-child {
+  overflow-wrap: anywhere;
+}
+.vault-dropdown {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 5px);
+  left: 0;
+  width: 100%;
+  min-width: 175px;
+  padding: 5px;
+  border: 1px solid #d5ded4;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 8px 24px #203c2b26;
+}
+.vault-dropdown button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 8px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.vault-dropdown button:hover {
+  background: #e6f0df;
+}
+.vault-dropdown button[aria-current] {
+  background: #eff5ec;
+  font-weight: 600;
+}
+.vault-dropdown button span:first-child {
+  flex: 0 0 15px;
+  color: #276733;
+  text-align: center;
+}
+.vault-dropdown small {
+  display: block;
+}
+.vault-options {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.vault-options + .vault-dropdown-actions {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid #e0e7dd;
+}
