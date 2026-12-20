@@ -422,6 +422,21 @@ footer span:first-child {
   border-radius: 6px;
   margin: 20px 0;
 }
+.backup-export-date {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 13px;
+  border: 1px solid #e0e9df;
+  border-radius: 7px;
+  background: #eff4eb;
+}
+.recovery-review-footer {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid #dde2db;
+}
 .feedback {
   background: #e9f3df;
   color: #315735;

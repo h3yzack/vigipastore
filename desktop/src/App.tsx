@@ -23,6 +23,12 @@ const messages: Record<string, string> = {
     "Your device clock is unavailable or outside the supported range. Check its date and time, then try again.",
   UnlockFailed: "Unable to unlock. Check the master password and vault file.",
   IntegrityFailed: "Integrity verification failed. The file may be damaged.",
+  BackupVerificationFailed:
+    "Couldn’t open this backup. Check the backup password or choose another file.",
+  BackupUnreadable:
+    "Couldn’t read this backup. Check the file is accessible or choose another encrypted backup.",
+  BackupExportUnavailable:
+    "Couldn’t confirm the export. Check the backup destination.",
   Locked: "The vault is locked. Please unlock it again.",
   CreationGated: "Vault creation is unavailable in this build.",
   AlreadyExists: "That destination already exists. Choose an unused file.",
@@ -90,7 +96,7 @@ export default function App() {
     const value = await request(operation);
     if (
       version === revision.current &&
-      ["save", "delete", "recovery_import"].includes(operation.kind)
+      ["save", "delete", "recovery_import", "export"].includes(operation.kind)
     ) {
       const next = (await request({ kind: "status" }).catch(
         () => null,
@@ -228,6 +234,7 @@ export default function App() {
   const backup = (
     <Backup
       readOnly={status.readOnly}
+      lastBackupExport={status.lastBackupExport}
       trackingMessage={
         status.trackingIssue
           ? trackingMessages[status.trackingIssue]

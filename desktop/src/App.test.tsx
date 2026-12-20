@@ -44,17 +44,27 @@ test.each([
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Master password")).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
-    await userEvent.type(
-      screen.getByLabelText("Backup master password"),
-      "dummy backup password",
-    );
+    if (exists) {
+      expect(
+        screen.getByText(/Unlock your vault to import/),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByLabelText("Backup master password"),
+      ).not.toBeInTheDocument();
+    } else {
+      await userEvent.type(
+        screen.getByLabelText("Backup master password"),
+        "dummy backup password",
+      );
+    }
     await userEvent.click(screen.getByRole("button", { name: "← Back" }));
     expect(screen.getByLabelText("Master password")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: action })).toBeEnabled();
     await userEvent.click(
       screen.getByRole("button", { name: "Restore vault from backup" }),
     );
-    expect(screen.getByLabelText("Backup master password")).toHaveValue("");
+    if (!exists)
+      expect(screen.getByLabelText("Backup master password")).toHaveValue("");
   },
 );
 test("main navigation appears after unlock and disappears on a native lock event", async () => {
@@ -325,7 +335,7 @@ test("clean installation recovery requires explicit activation after verificatio
   expect(exists).toBe(false);
   expect(call).not.toHaveBeenCalledWith({ kind: "recovery_activate" });
   await userEvent.click(
-    screen.getByRole("button", { name: "Use recovered vault on this device" }),
+    screen.getByRole("button", { name: "Restore as My vault" }),
   );
   await screen.findByRole("button", { name: "Unlock vault" });
   expect(exists).toBe(true);
@@ -417,10 +427,18 @@ test("a pending save prevents navigation and additional edits until its result a
   ).toBeEnabled();
 });
 
-test("backup replacement is optional permission and exports report success", async () => {
+test("backup replacement is optional and only a confirmed export updates the date", async () => {
+  let lastBackupExport: number | null = null;
+  let outcome = "recorded";
   call.mockImplementation(async (op) => {
-    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "status")
+      return { ...status, locked: false, lastBackupExport };
     if (op.kind === "list") return [];
+    if (op.kind === "export") {
+      if (outcome === "Cancelled" || outcome === "AlreadyExists") throw outcome;
+      if (outcome === "recorded") lastBackupExport = 1700000000000;
+      return outcome;
+    }
     return null;
   });
   render(<App />);
@@ -428,30 +446,117 @@ test("backup replacement is optional permission and exports report success", asy
     await screen.findByRole("button", { name: "Settings" }),
   );
   await userEvent.click(
-    await screen.findByRole("button", { name: "Backup & restore" }),
+    screen.getByRole("button", { name: "Backup & restore" }),
   );
+  expect(
+    screen.getByText("No successful export recorded."),
+  ).toBeInTheDocument();
   const permission = screen.getByRole("checkbox", {
     name: "Allow replacing an existing encrypted backup",
   });
+  const exportButton = screen.getByRole("button", {
+    name: "Choose backup destination",
+  });
   expect(permission).not.toBeChecked();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Choose backup destination" }),
-  );
+  await userEvent.click(exportButton);
   expect(call).toHaveBeenCalledWith({ kind: "export", replace: false });
   expect(await screen.findByRole("status")).toHaveTextContent(
     "Encrypted backup exported.",
   );
+  const date = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "long",
+  }).format(1700000000000);
+  expect(screen.getByText(date)).toBeInTheDocument();
+
   await userEvent.click(permission);
-  expect(permission).toBeChecked();
+  for (const [result, message] of [
+    ["Cancelled", "Operation cancelled."],
+    ["AlreadyExists", "That destination already exists."],
+    ["unrecorded", "Backup saved. Last export time couldn’t be recorded."],
+    [
+      "unconfirmed",
+      "Backup file was written, but saving could not be confirmed.",
+    ],
+  ]) {
+    outcome = result;
+    await userEvent.click(exportButton);
+    expect(
+      await screen.findByText(message, { exact: false }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(date)).toBeInTheDocument();
+  }
+  expect(call).toHaveBeenCalledWith({ kind: "export", replace: true });
+});
+
+test("recovery in settings explains import and sends only the chosen records", async () => {
+  const recoveredId = "77".repeat(16);
+  let recoverError: string | null = "UnlockFailed";
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "list") return [];
+    if (op.kind === "recover" && recoverError) throw recoverError;
+    if (op.kind === "recovery_list")
+      return [
+        { id: recoveredId, title: "Selected record", login: "sample-user" },
+        { id: "88".repeat(16), title: "Other record", login: "" },
+      ];
+    return null;
+  });
+  render(<App />);
   await userEvent.click(
-    screen.getByRole("button", { name: "Choose backup destination" }),
+    await screen.findByRole("button", { name: "Settings" }),
   );
-  await waitFor(() =>
-    expect(call).toHaveBeenCalledWith({ kind: "export", replace: true }),
+  await userEvent.click(
+    screen.getByRole("button", { name: "Backup & restore" }),
   );
-  expect(screen.getByRole("status")).toHaveTextContent(
-    "Encrypted backup exported.",
+  for (const failure of ["UnlockFailed", "IntegrityFailed"]) {
+    recoverError = failure;
+    await userEvent.type(
+      screen.getByLabelText("Backup master password"),
+      "test password",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Choose encrypted backup" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Check the backup password or choose another file.",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Import selected records" }),
+    ).not.toBeInTheDocument();
+  }
+  recoverError = null;
+  await userEvent.type(
+    screen.getByLabelText("Backup master password"),
+    "test password",
   );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Choose encrypted backup" }),
+  );
+  await screen.findByRole("heading", { name: "Verified recovery copy" });
+  expect(
+    screen.getByText(/Selected records are added as new entries/),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /separate.*vault/i }),
+  ).not.toBeInTheDocument();
+  const importButton = screen.getByRole("button", {
+    name: "Import selected records",
+  });
+  expect(importButton).toBeDisabled();
+  await userEvent.click(
+    screen.getByRole("checkbox", { name: /Selected record/ }),
+  );
+  await userEvent.click(importButton);
+  expect(call).toHaveBeenCalledWith({
+    kind: "recovery_import",
+    ids: [recoveredId],
+  });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Close recovery copy" }),
+  );
+  await screen.findByRole("heading", { name: "Open recovery copy" });
 });
 
 test("unsupported development files produce a clear format message", async () => {

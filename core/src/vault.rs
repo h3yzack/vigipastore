@@ -413,8 +413,17 @@ impl Vault {
         path: impl AsRef<Path>,
         mode: crate::BackupWriteMode,
     ) -> Result<()> {
+        self.export_backup_with_durability(path, mode).map(|_| ())
+    }
+
+    /// Export a backup and report whether publication durability was confirmed.
+    /// A false result means the backup was published but durability was uncertain.
+    pub fn export_backup_with_durability(
+        &self,
+        path: impl AsRef<Path>,
+        mode: crate::BackupWriteMode,
+    ) -> Result<bool> {
         self.export_backup_checked(path.as_ref(), mode, &mut || Ok(()))
-            .map(|_| ())
     }
 
     fn export_backup_checked(
