@@ -9,7 +9,14 @@ export interface BackupReminder {
   dueAt: number | null;
 }
 
+export interface TouchIdStatus {
+  supported: boolean;
+  available: boolean;
+  enabled: boolean;
+}
+
 export interface Status {
+  touchIdPlatform?: boolean;
   browserAutofillSupported?: boolean;
   vaults?: VaultOption[];
   vaultId?: string;

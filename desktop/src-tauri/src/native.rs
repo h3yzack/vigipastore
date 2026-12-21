@@ -37,6 +37,8 @@ struct Desktop {
     pairing: crate::pairing::Pairing,
     #[cfg(target_os = "macos")]
     browser: Option<Arc<crate::browser::Browser>>,
+    #[cfg(target_os = "macos")]
+    touch_id_operation: Mutex<()>,
     clipboard: Mutex<Option<Clipboard>>,
 }
 fn lock(app: &tauri::AppHandle) {
@@ -96,6 +98,7 @@ async fn request(
         if matches!(operation, Operation::Status {}) {
             let mut status = state.controller.status();
             status["browserAutofillSupported"] = serde_json::json!(cfg!(target_os = "macos"));
+            status["touchIdPlatform"] = serde_json::json!(cfg!(target_os = "macos"));
             return Ok(status);
         }
         if !state.controller.gate.valid(epoch) {
@@ -159,6 +162,10 @@ async fn request(
         );
         let changes_password = matches!(operation, Operation::ChangeMasterPassword { .. });
         #[cfg(target_os = "macos")]
+        let prior_touch_id = changes_password
+            .then(|| state.controller.current_touch_enrollment())
+            .flatten();
+        #[cfg(target_os = "macos")]
         let checks_membership =
             changes_password || matches!(operation, Operation::CsvCommit { .. });
         let apply = || {
@@ -180,6 +187,11 @@ async fn request(
         let result = apply();
         if changes_password && result.is_ok() {
             clear_locked_resources(&state);
+            #[cfg(target_os = "macos")]
+            if let Some(prior) = prior_touch_id {
+                // The previous credential cannot unlock the new password envelope even if removal fails.
+                let _ = prior.revoke(&crate::touch_id::Keychain);
+            }
         }
         #[cfg(target_os = "macos")]
         if starts_session
@@ -247,6 +259,62 @@ fn browser_request() -> Value {
     serde_json::json!({"available":false})
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn touch_id_request(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<Desktop>>,
+    epoch: u64,
+    action: crate::touch_id::Action,
+) -> Result<Value, String> {
+    use crate::touch_id::{Action, Keychain};
+
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Action::Status { id } = &action {
+            return Ok(state.controller.touch_id_status(id.as_deref(), &Keychain));
+        }
+        if !window.is_focused().unwrap_or(false) {
+            return Err("TouchIdUnavailable".into());
+        }
+        let _operation = state.touch_id_operation.try_lock().map_err(|_| "Busy")?;
+        match action {
+            Action::Status { .. } => unreachable!("status handled before the operation guard"),
+            Action::Enable { password } => {
+                state
+                    .controller
+                    .enable_touch_id(epoch, password.as_bytes(), &Keychain)?;
+            }
+            Action::Disable {} => {
+                state.controller.disable_touch_id(epoch, &Keychain)?;
+            }
+            Action::Unlock { id } => {
+                state
+                    .controller
+                    .unlock_with_touch_id(epoch, id.as_deref(), &Keychain, || {
+                        clear_locked_resources(&state)
+                    })?;
+                if app
+                    .get_webview_window("main")
+                    .is_some_and(|window| window.is_focused().unwrap_or(false))
+                {
+                    state.pairing.resume(&state.controller);
+                }
+            }
+        }
+        Ok(Value::Null)
+    })
+    .await
+    .map_err(|_| "TouchIdUnavailable".to_owned())?
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn touch_id_request() -> Value {
+    serde_json::json!({"supported":false,"available":false,"enabled":false})
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -273,6 +341,8 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 browser: crate::browser::Browser::new(Arc::clone(&controller), &directory),
                 controller,
+                #[cfg(target_os = "macos")]
+                touch_id_operation: Mutex::new(()),
                 clipboard: Mutex::new(clipboard),
                 #[cfg(target_os = "macos")]
                 pairing: crate::pairing::Pairing::new(app.handle().clone()),
@@ -342,7 +412,8 @@ pub fn run() {
             lock_now,
             activity,
             pairing_request,
-            browser_request
+            browser_request,
+            touch_id_request
         ])
         .run(tauri::generate_context!())
         .expect("unable to start desktop application");

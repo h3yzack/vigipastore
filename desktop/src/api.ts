@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Operation, Status } from "./types";
+import type { Operation, Status, TouchIdStatus } from "./types";
 let epoch = 0;
 export async function request(operation: Operation): Promise<unknown> {
   if (operation.kind === "lock") {
@@ -46,4 +46,20 @@ export function browserRequest(
 ) {
   const action = kind === "approve" ? { approve: { code } } : kind;
   return invoke("browser_request", { epoch, action });
+}
+
+export function touchIdStatus(id?: string) {
+  return invoke<TouchIdStatus>("touch_id_request", {
+    epoch,
+    action: { kind: "status", id: id ?? null },
+  });
+}
+
+export function touchIdRequest(
+  action:
+    | { kind: "enable"; password: string }
+    | { kind: "disable" }
+    | { kind: "unlock"; id: string | null },
+) {
+  return invoke("touch_id_request", { epoch, action });
 }

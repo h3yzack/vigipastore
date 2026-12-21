@@ -5,6 +5,8 @@ mod browser_access;
 pub(crate) use browser_access::valid_origin;
 mod csv;
 mod favorites;
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod touch_id;
 mod vault_switch;
 
 use crate::vault_catalog::{VaultCatalog, VaultEntry};
@@ -239,7 +241,7 @@ pub(crate) enum Operation {
         field: String,
     },
 }
-fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Zeroizing<String>, D::Error> {
     String::deserialize(deserializer).map(Zeroizing::new)
@@ -278,7 +280,7 @@ pub(crate) fn id(s: &str) -> Result<[u8; 16]> {
     }
     Ok(id)
 }
-pub(crate) fn hex(id: &[u8; 16]) -> String {
+pub(crate) fn hex<const N: usize>(id: &[u8; N]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn error(e: vigipastore_core::Error) -> String {

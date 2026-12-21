@@ -4,7 +4,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -101,8 +101,44 @@ impl LockedVault {
         UnlockedVault::from_key(self.header.vault_id(), self.unwrap_key(password)?)
     }
 
+    pub(crate) fn device_unlock_binding(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"VigiPastore device unlock v1")
+            .chain_update(self.header.as_bytes())
+            .chain_update(self.wrapped_key)
+            .finalize()
+            .into()
+    }
+
+    pub(crate) fn verify_device_unlock_credential(
+        &self,
+        password: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let credential = derive_password(password, &self.header)?;
+        self.unwrap_with_credential(&credential)?;
+        Ok(credential)
+    }
+
+    pub(crate) fn unlock_with_device_credential(
+        &self,
+        binding: &[u8; 32],
+        credential: &[u8; 32],
+    ) -> Result<UnlockedVault> {
+        if self.device_unlock_binding() != *binding {
+            return Err(Error::UnlockFailed);
+        }
+        UnlockedVault::from_key(
+            self.header.vault_id(),
+            self.unwrap_with_credential(credential)?,
+        )
+    }
+
     fn unwrap_key(&self, password: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         let wrapping_key = derive_password(password, &self.header)?;
+        self.unwrap_with_credential(&wrapping_key)
+    }
+
+    fn unwrap_with_credential(&self, wrapping_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
         let mut bytes = Zeroizing::new(Vec::new());
         bytes
             .try_reserve_exact(48)

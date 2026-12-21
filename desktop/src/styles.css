@@ -1040,3 +1040,20 @@ dialog::backdrop {
   letter-spacing: 0.14em;
   font-variant-numeric: tabular-nums;
 }
+
+.touch-id-setting {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.touch-id-setting p {
+  margin: 7px 0;
+}
+.touch-id-unlock {
+  margin-top: 10px;
+}
+.welcome .touch-id-unlock {
+  width: 100%;
+}

@@ -190,6 +190,25 @@ separate vault with a new master password. The new vault contains all records
 from the backup and starts with no paired devices. Vault creation and restore
 as a new vault follow the desktop build's creation policy.
 
+## Touch ID on macOS
+
+In a supported build, open **Settings → General → Set up Touch ID** while the
+vault is unlocked. Confirm its master password and complete the macOS prompt.
+The setting applies to the current vault on this Mac. **Unlock with Touch ID**
+appears alongside the master-password option after enrollment. **Turn off
+Touch ID** removes the local enrollment.
+
+VigiPastore keeps a credential for the current password envelope in the macOS
+Data Protection Keychain, protected by the current set of enrolled fingerprints.
+The master password is never stored for this feature. Changing the master
+password or the fingerprints requires setting up Touch ID again. A vault,
+backup, or sync transfer does not carry the Touch ID enrollment.
+
+Ad-hoc builds use master-password unlock. Touch ID requires a signed bundle
+with a team, an authorized macOS application identifier and access to its
+Data Protection Keychain group. An appropriately provisioned build on a
+Touch ID Mac is required to verify the system prompt and biometric storage.
+
 ## Favorites and keyboard access
 
 Select the star in a record’s details to add or remove it from **Favorites**.

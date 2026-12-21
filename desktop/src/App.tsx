@@ -10,11 +10,14 @@ import Details from "./RecordDetails";
 import RecordIconButton from "./RecordIconButton";
 import RecordQuickAccess from "./RecordQuickAccess";
 import Unlock from "./UnlockForm";
+import TouchIdPanel from "./TouchIdPanel";
 import VaultSwitcher from "./VaultSwitcher";
 import { VaultNameForm, VaultPasswordPrompt } from "./VaultAccessForm";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   request,
+  touchIdRequest,
+  touchIdStatus,
   onLocked,
   onVaultPrepared,
   onVaultSynced,
@@ -23,6 +26,7 @@ import {
 import type {
   Operation,
   Status,
+  TouchIdStatus,
   Summary,
   VaultOption,
   VaultRecord,
@@ -43,6 +47,14 @@ const messages: Record<string, string> = {
   BackupExportUnavailable:
     "Couldn’t confirm the export. Check the backup destination.",
   Locked: "The vault is locked. Please unlock it again.",
+  TouchIdUnavailable:
+    "Touch ID is unavailable. Enter your master password to unlock.",
+  TouchIdCancelled: "Touch ID cancelled. You can use your master password.",
+  TouchIdFailed:
+    "Touch ID couldn’t verify you. You can use your master password.",
+  TouchIdEnrollmentInvalid:
+    "Set up Touch ID again after unlocking with your master password.",
+  TouchIdAlreadyEnabled: "Touch ID is already enabled for this vault.",
   CsvReviewExpired:
     "This import review expired. Cancel and choose the CSV file again.",
   InvalidCsvSelection:
@@ -113,7 +125,40 @@ export default function App() {
     [syncRevision, setSyncRevision] = useState(0),
     [vaultPrompt, setVaultPrompt] = useState<VaultOption | null>(null),
     [creatingVault, setCreatingVault] = useState(false),
-    [openSwitcher, setOpenSwitcher] = useState(0);
+    [openSwitcher, setOpenSwitcher] = useState(0),
+    [touchId, setTouchId] = useState<{
+      target: string | undefined;
+      status: TouchIdStatus;
+    }>(),
+    [touchIdRevision, setTouchIdRevision] = useState(0);
+  const touchTarget = vaultPrompt?.id ?? status?.vaultId;
+  const currentTouchId =
+    touchId?.target === touchTarget ? touchId?.status : undefined;
+  const updateTouchId = () => setTouchIdRevision((value) => value + 1);
+  useEffect(() => {
+    if (!status?.touchIdPlatform) return;
+    let current = true;
+    void touchIdStatus(touchTarget)
+      .then((value) => {
+        if (current) setTouchId({ target: touchTarget, status: value });
+      })
+      .catch(() => {
+        if (current)
+          setTouchId({
+            target: touchTarget,
+            status: { supported: false, available: false, enabled: false },
+          });
+      });
+    return () => {
+      current = false;
+    };
+  }, [
+    status?.touchIdPlatform,
+    status?.locked,
+    status?.epoch,
+    touchTarget,
+    touchIdRevision,
+  ]);
   const revision = useRef(0),
     selection = useRef(""),
     searchRevision = useRef(0),
@@ -385,12 +430,13 @@ export default function App() {
       setBusy(false);
       beginPrompt(vault);
     });
-  const handoff = async (operation: Operation) => {
+  const handoff = async (operation: Operation | (() => Promise<unknown>)) => {
     reset();
     const version = revision.current;
     setBusy(true);
     try {
-      await request(operation);
+      if (typeof operation === "function") await operation();
+      else await request(operation);
       if (version !== revision.current) return;
       await refreshStatus();
       if (version !== revision.current) return;
@@ -402,7 +448,10 @@ export default function App() {
       if (version !== revision.current) return;
       report(error);
     } finally {
-      if (version === revision.current) setBusy(false);
+      if (version === revision.current) {
+        setBusy(false);
+        updateTouchId();
+      }
     }
   };
   const createVault = (
@@ -583,6 +632,14 @@ export default function App() {
             busy={busy}
             cancel={exitPrompt}
             chooseAnother={() => setOpenSwitcher((value) => value + 1)}
+            touchUnlock={
+              currentTouchId?.enabled
+                ? () =>
+                    void handoff(() =>
+                      touchIdRequest({ kind: "unlock", id: vaultPrompt.id }),
+                    )
+                : undefined
+            }
             unlock={(password) =>
               void handoff({
                 kind: "switch_vault",
@@ -622,6 +679,23 @@ export default function App() {
                 );
                 await refreshStatus();
               })
+            }
+            onTouchId={
+              currentTouchId?.enabled
+                ? () =>
+                    void perform(async () => {
+                      try {
+                        await touchIdRequest({ kind: "unlock", id: null });
+                      } catch (error) {
+                        // A failed prompt can still retire the native session epoch.
+                        await refreshStatus().catch(() => {});
+                        throw error;
+                      } finally {
+                        updateTouchId();
+                      }
+                      await refreshStatus();
+                    })
+                : undefined
             }
             onRecover={() => navigate("backup")}
           />
@@ -820,6 +894,34 @@ export default function App() {
             busy={busy}
             section={settingsSection}
             select={(section) => navigate("settings", section)}
+            touchId={
+              status.touchIdPlatform && (
+                <TouchIdPanel
+                  key={status.vaultId}
+                  status={currentTouchId}
+                  vaultName={vaultName}
+                  busy={busy}
+                  enable={(password) =>
+                    void perform(async () => {
+                      try {
+                        await touchIdRequest({ kind: "enable", password });
+                      } finally {
+                        updateTouchId();
+                      }
+                    })
+                  }
+                  disable={() =>
+                    void perform(async () => {
+                      try {
+                        await touchIdRequest({ kind: "disable" });
+                      } finally {
+                        updateTouchId();
+                      }
+                    })
+                  }
+                />
+              )
+            }
             passwordChange={
               status.passwordChangeAvailable && (
                 <MasterPasswordForm
