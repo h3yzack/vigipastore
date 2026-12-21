@@ -19,6 +19,7 @@ export default function Settings({
   section,
   select,
   passwordChange,
+  touchId,
   backup,
   csvImport,
 }: {
@@ -28,6 +29,7 @@ export default function Settings({
   section: SettingsSection;
   select: (section: SettingsSection) => void;
   passwordChange: ReactNode;
+  touchId?: ReactNode;
   backup: ReactNode;
   csvImport: ReactNode;
 }) {
@@ -88,6 +90,7 @@ export default function Settings({
               <button disabled={busy}>Save timeout</button>
             </form>
           </section>
+          {touchId}
           {passwordChange}
           <p>
             Clipboard clearing: 30 seconds, only when the copied value is

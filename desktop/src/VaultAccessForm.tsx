@@ -7,6 +7,7 @@ export function VaultPasswordPrompt({
   cancel,
   chooseAnother,
   unlock,
+  touchUnlock,
 }: {
   name: string;
   current?: string;
@@ -14,6 +15,7 @@ export function VaultPasswordPrompt({
   cancel: () => void;
   chooseAnother: () => void;
   unlock: (password: string) => void;
+  touchUnlock?: () => void;
 }) {
   const [password, setPassword] = useState("");
   return (
@@ -26,7 +28,14 @@ export function VaultPasswordPrompt({
         {current ? "← Cancel switch" : "← Choose another vault"}
       </button>
       <h1>Unlock {name}</h1>
-      {current && <p>{current} will lock when you submit this password.</p>}
+      {current && (
+        <p>
+          {current} will lock when you{" "}
+          {touchUnlock
+            ? "start unlocking this vault."
+            : "submit this password."}
+        </p>
+      )}
       <section className="card">
         <form
           onSubmit={(event) => {
@@ -52,6 +61,19 @@ export function VaultPasswordPrompt({
             Unlock vault
           </button>
         </form>
+        {touchUnlock && (
+          <button
+            className="touch-id-unlock"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setPassword("");
+              touchUnlock();
+            }}
+          >
+            Unlock with Touch ID
+          </button>
+        )}
       </section>
     </section>
   );

@@ -7,12 +7,14 @@ export default function Unlock({
   busy,
   onSubmit,
   onRecover,
+  onTouchId,
 }: {
   status: Status;
   vaultName?: string;
   busy: boolean;
   onSubmit: (password: string, confirmation: string) => void;
   onRecover: () => void;
+  onTouchId?: () => void;
 }) {
   const [password, setPassword] = useState(""),
     [confirmation, setConfirmation] = useState("");
@@ -85,6 +87,19 @@ export default function Unlock({
               : "Create vault"}
         </button>
       </form>
+      {status.exists && onTouchId && (
+        <button
+          className="touch-id-unlock"
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            setPassword("");
+            onTouchId();
+          }}
+        >
+          Unlock with Touch ID
+        </button>
+      )}
       <button className="link" disabled={busy} onClick={onRecover}>
         Restore vault from backup
       </button>

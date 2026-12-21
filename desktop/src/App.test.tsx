@@ -2,11 +2,20 @@ import { render, screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi, test, expect } from "vitest";
 import App from "./App";
-import { request, onLocked, pairingRequest, browserRequest } from "./api";
+import {
+  request,
+  onLocked,
+  pairingRequest,
+  browserRequest,
+  touchIdRequest,
+  touchIdStatus,
+} from "./api";
 vi.mock("./api", () => ({
   request: vi.fn(),
   pairingRequest: vi.fn(),
   browserRequest: vi.fn(),
+  touchIdRequest: vi.fn(),
+  touchIdStatus: vi.fn(),
   onLocked: vi.fn(() => Promise.resolve(() => {})),
   onVaultPrepared: vi.fn(() => Promise.resolve(() => {})),
   onVaultSynced: vi.fn(() => Promise.resolve(() => {})),
@@ -1437,4 +1446,110 @@ test("Chrome setup requires desktop approval and can revoke the connected profil
   await user.click(screen.getByRole("button", { name: "Disconnect" }));
   await screen.findByText("Chrome autofill is off.");
   expect(bridge).toHaveBeenCalledWith("disconnect", undefined);
+});
+
+test("a cancelled Touch ID prompt refreshes the session and leaves password unlock available", async () => {
+  call.mockClear();
+  let locked = true;
+  let epoch = 0;
+  call.mockImplementation(async ({ kind, password }) => {
+    if (kind === "status")
+      return { ...status, locked, epoch, touchIdEnabledInBuild: true };
+    if (kind === "unlock") {
+      expect(password).toBe("dummy master password");
+      expect(epoch).toBe(1);
+      locked = false;
+    }
+    if (kind === "list") return [];
+    return null;
+  });
+  vi.mocked(touchIdStatus).mockResolvedValue({
+    supported: true,
+    available: true,
+    enabled: true,
+  });
+  vi.mocked(touchIdRequest).mockImplementationOnce(async () => {
+    epoch++;
+    throw "TouchIdCancelled";
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(
+    await screen.findByRole("button", { name: "Unlock with Touch ID" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Touch ID cancelled.",
+  );
+  await user.type(
+    screen.getByLabelText("Master password"),
+    "dummy master password",
+  );
+  await user.click(screen.getByRole("button", { name: "Unlock vault" }));
+  await screen.findByRole("button", { name: "+ New record" });
+});
+
+test("an opted-in macOS build without provisioning shows Touch ID as unavailable", async () => {
+  call.mockImplementation(async ({ kind }) => {
+    if (kind === "status")
+      return { ...status, locked: false, touchIdEnabledInBuild: true };
+    if (kind === "list") return [];
+    return null;
+  });
+  vi.mocked(touchIdStatus).mockResolvedValue({
+    supported: false,
+    available: false,
+    enabled: false,
+  });
+  render(<App />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Settings" }),
+  );
+  expect(
+    await screen.findByText("Touch ID is unavailable in this build."),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Set up Touch ID" }),
+  ).not.toBeInTheDocument();
+});
+
+test("a release build uses password unlock and hides Touch ID in Settings and vault switching", async () => {
+  const touchStatus = vi.mocked(touchIdStatus);
+  touchStatus.mockClear();
+  let locked = true;
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked,
+        touchIdEnabledInBuild: false,
+        vaultId: "personal",
+        vaultName: "My vault",
+        vaults: [
+          { id: "personal", name: "My vault" },
+          { id: "work", name: "Work vault" },
+        ],
+      };
+    if (op.kind === "unlock") locked = false;
+    if (op.kind === "list") return [];
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const unlock = await screen.findByRole("button", { name: "Unlock vault" });
+  expect(
+    screen.queryByRole("button", { name: "Unlock with Touch ID" }),
+  ).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("Master password"), "dummy password");
+  await user.click(unlock);
+
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  expect(screen.queryByRole("heading", { name: "Touch ID unlock" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: /Switch vault/ }));
+  await user.click(screen.getByRole("button", { name: "Work vault" }));
+  await screen.findByRole("heading", { name: "Unlock Work vault" });
+  expect(screen.getByLabelText("Master password")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Unlock with Touch ID" }),
+  ).not.toBeInTheDocument();
+  expect(touchStatus).not.toHaveBeenCalled();
 });

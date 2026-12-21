@@ -90,9 +90,9 @@ jobs:
       - name: Build native release without publishing installers
         if: needs.plan.outputs.mode == 'full'
         run: npm run tauri -- build --no-bundle
-      - name: Verify approved release creation and development isolation
+      - name: Verify release vault creation and Touch ID isolation
         if: needs.plan.outputs.mode == 'full'
-        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features development-vault-creation release_creation_ -- --include-ignored
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features development-vault-creation,development-touch-id release_ -- --include-ignored
       - name: Verify release assertions cannot activate development behavior
         if: needs.plan.outputs.mode == 'full'
         env:

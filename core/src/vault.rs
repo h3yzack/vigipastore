@@ -5,6 +5,7 @@ use crate::{
     Error, KdfParams, LockedVault, Record, Result, UnlockedVault,
 };
 use std::path::Path;
+use zeroize::Zeroizing;
 
 #[path = "vault_sync.rs"]
 mod sync;
@@ -114,6 +115,19 @@ impl Vault {
         Ok(storage::snapshot(&tx, &op)?.envelope.header().vault_id())
     }
 
+    /// Read the identity and password-envelope binding for a local unlock lookup.
+    /// Both values are untrusted until an authenticated unlock completes.
+    pub fn inspect_device_unlock(path: impl AsRef<Path>) -> Result<([u8; 16], [u8; 32])> {
+        let storage = Storage::connect_read_only(path.as_ref())?;
+        let op = storage.operation()?;
+        let tx = storage.begin(&op, false)?;
+        let envelope = storage::snapshot(&tx, &op)?.envelope;
+        Ok((
+            envelope.header().vault_id(),
+            envelope.device_unlock_binding(),
+        ))
+    }
+
     pub(crate) fn open_authenticated_transfer(
         path: &Path,
         session: UnlockedVault,
@@ -149,6 +163,37 @@ impl Vault {
     /// Unlock authenticates the complete set; failure also locks an already
     /// unlocked object so stale keys cannot be used after a failed re-unlock.
     pub fn unlock(&mut self, password: &[u8]) -> Result<()> {
+        self.unlock_from_envelope(|envelope| envelope.unlock(password))
+    }
+
+    /// Derive an envelope-scoped credential after verifying the current password.
+    /// Callers must hold it only in protected local storage or zeroizing memory.
+    pub fn device_unlock_credential(
+        &self,
+        password: &[u8],
+    ) -> Result<([u8; 32], Zeroizing<[u8; 32]>)> {
+        let envelope = self.authenticated_envelope()?;
+        Ok((
+            envelope.device_unlock_binding(),
+            envelope.verify_device_unlock_credential(password)?,
+        ))
+    }
+
+    /// Authenticate the stored envelope and verify the same snapshot as password unlock.
+    pub fn unlock_with_device_credential(
+        &mut self,
+        binding: &[u8; 32],
+        credential: &[u8; 32],
+    ) -> Result<()> {
+        self.unlock_from_envelope(|envelope| {
+            envelope.unlock_with_device_credential(binding, credential)
+        })
+    }
+
+    fn unlock_from_envelope(
+        &mut self,
+        authenticate: impl FnOnce(&LockedVault) -> Result<UnlockedVault>,
+    ) -> Result<()> {
         self.lock();
         // Do not count password derivation in the five-second SQLite/record
         // validation deadline; the KDF has its own separately bounded policy.
@@ -157,7 +202,7 @@ impl Vault {
             let tx = self.storage.begin(&op, false)?;
             storage::snapshot(&tx, &op)?
         };
-        let session = snapshot.envelope.unlock(password)?;
+        let session = authenticate(&snapshot.envelope)?;
         let op = self.storage.operation()?;
         // Re-read after KDF under a fresh transaction, to detect concurrent
         // changes and bind the session to the exact authenticated envelope.
