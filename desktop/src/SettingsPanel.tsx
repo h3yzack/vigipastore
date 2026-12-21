@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import BrowserPanel from "./BrowserPanel";
 import DevicesPanel from "./DevicesPanel";
 import type { Status } from "./types";
 
@@ -7,6 +8,7 @@ const sections = {
   devices: "Devices",
   backup: "Backup & restore",
   import: "Import",
+  browser: "Browser",
 } as const;
 export type SettingsSection = keyof typeof sections;
 
@@ -34,22 +36,26 @@ export default function Settings({
     <section className="panel">
       <h1>Settings</h1>
       <nav className="settings-navigation" aria-label="Settings sections">
-        {(Object.keys(sections) as SettingsSection[]).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            disabled={busy}
-            aria-pressed={section === tab}
-            onClick={() => select(tab)}
-          >
-            {sections[tab]}
-          </button>
-        ))}
+        {(Object.keys(sections) as SettingsSection[])
+          .filter((tab) => tab !== "browser" || status.browserAutofillSupported)
+          .map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              disabled={busy}
+              aria-pressed={section === tab}
+              onClick={() => select(tab)}
+            >
+              {sections[tab]}
+            </button>
+          ))}
       </nav>
       {section === "devices" ? (
         <DevicesPanel />
       ) : section === "backup" ? (
         backup
+      ) : section === "browser" ? (
+        <BrowserPanel />
       ) : section === "import" ? (
         csvImport
       ) : (

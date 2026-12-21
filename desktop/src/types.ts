@@ -10,6 +10,7 @@ export interface BackupReminder {
 }
 
 export interface Status {
+  browserAutofillSupported?: boolean;
   vaults?: VaultOption[];
   vaultId?: string;
   vaultName?: string;

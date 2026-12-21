@@ -11,3 +11,8 @@ pub use native::run;
 mod pairing;
 #[cfg(all(feature = "native", target_os = "macos"))]
 mod protected;
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod browser;
+#[cfg(all(feature = "native", target_os = "macos"))]
+pub use browser::native_host;

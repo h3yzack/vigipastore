@@ -39,6 +39,7 @@ jobs:
         env:
           DRY_RUN: ${{ steps.mode.outputs.dry_run }}
           SOURCE_REF: ${{ github.ref_name }}
+      VIGIPASTORE_CHROME_EXTENSION_ID: ${{ vars.VIGIPASTORE_CHROME_EXTENSION_ID }}
         run: |
           args=()
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi

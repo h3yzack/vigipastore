@@ -39,3 +39,11 @@ export function pairingRequest(action: import("./DevicesPanel").PairingAction) {
     action,
   });
 }
+
+export function browserRequest(
+  kind: "status" | "setup" | "approve" | "cancel" | "disconnect",
+  code?: string,
+) {
+  const action = kind === "approve" ? { approve: { code } } : kind;
+  return invoke("browser_request", { epoch, action });
+}

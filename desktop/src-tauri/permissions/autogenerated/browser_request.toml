@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-request"
+description = "Enables the browser_request command without any pre-configured scope."
+commands.allow = ["browser_request"]
+
+[[permission]]
+identifier = "deny-browser-request"
+description = "Denies the browser_request command without any pre-configured scope."
+commands.deny = ["browser_request"]
