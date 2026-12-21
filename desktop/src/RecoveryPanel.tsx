@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useState, type Ref } from "react";
+import BackupReminderSettings from "./BackupReminderSettings";
 import { VaultNameForm } from "./VaultAccessForm";
 import LocalDateTime from "./LocalDateTime";
-import type { Summary, Work } from "./types";
+import type { BackupReminder, Summary, Work } from "./types";
 export default function Backup({
   unlocked,
   embedded = false,
@@ -10,6 +11,10 @@ export default function Backup({
   vaultName = "My vault",
   restoreAsNew,
   lastBackupExport,
+  backupReminder,
+  backupReminderDue,
+  backupReminderUnavailable,
+  exportButton,
   exists,
   onActivate,
   onBack,
@@ -26,6 +31,10 @@ export default function Backup({
   vaultName?: string;
   restoreAsNew?: (name: string, password: string, confirmation: string) => void;
   lastBackupExport?: number | null;
+  backupReminder?: BackupReminder | null;
+  backupReminderDue: boolean;
+  backupReminderUnavailable?: boolean;
+  exportButton?: Ref<HTMLButtonElement>;
   exists: boolean;
   onActivate: () => Promise<void>;
   onBack?: () => void;
@@ -90,6 +99,7 @@ export default function Backup({
             Allow replacing an existing encrypted backup
           </label>
           <button
+            ref={exportButton}
             disabled={busy}
             onClick={() =>
               void perform(async () => {
@@ -117,6 +127,20 @@ export default function Backup({
             Choose backup destination
           </button>
         </section>
+      )}
+      {unlocked && embedded && (
+        <BackupReminderSettings
+          key={backupReminder?.days ?? 0}
+          reminder={backupReminder}
+          due={backupReminderDue}
+          unavailable={backupReminderUnavailable}
+          busy={busy}
+          save={(days) =>
+            void perform(async () => {
+              await run({ kind: "set_backup_reminder", days });
+            })
+          }
+        />
       )}
       {exists && !unlocked ? (
         <p>

@@ -1,3 +1,4 @@
+mod backup_reminder;
 mod csv;
 mod favorites;
 mod vault_switch;
@@ -206,6 +207,9 @@ pub(crate) enum Operation {
     Export {
         replace: bool,
     },
+    SetBackupReminder {
+        days: u8,
+    },
     CsvPreview {},
     CsvCommit {
         draft: u64,
@@ -316,7 +320,13 @@ fn read_backup_export(path: &Path) -> io::Result<u64> {
     Ok(timestamp)
 }
 
-fn record_backup_export(path: &Path) -> io::Result<()> {
+fn desktop_timestamp() -> Option<u64> {
+    now()
+        .checked_mul(1000)
+        .filter(|time| (1..=MAX_DESKTOP_TIMESTAMP_MS).contains(time))
+}
+
+fn record_backup_export(path: &Path, timestamp: u64) -> io::Result<()> {
     // The user can export to any writable location, including this path.
     // Preserve foreign files even if they appeared during backup publication.
     let replace = match read_backup_export(path) {
@@ -324,10 +334,6 @@ fn record_backup_export(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
-    let timestamp = now()
-        .checked_mul(1000)
-        .filter(|time| (1..=MAX_DESKTOP_TIMESTAMP_MS).contains(time))
-        .ok_or_else(|| io::Error::other("Backup export time unavailable"))?;
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -361,6 +367,7 @@ struct Data {
     csv_draft: Option<crate::csv_import::Draft>,
     csv_draft_sequence: u64,
     favorites: Option<favorites::Favorites>,
+    unrecorded_backup_export: Option<u64>,
 }
 impl Data {
     fn entry(&self) -> Option<&VaultEntry> {
@@ -396,6 +403,7 @@ impl Data {
         self.generated = None;
         self.csv_draft = None;
         self.favorites = None;
+        self.unrecorded_backup_export = None;
     }
 }
 
@@ -454,6 +462,7 @@ impl Controller {
                 csv_draft: None,
                 csv_draft_sequence: 0,
                 favorites: None,
+                unrecorded_backup_export: None,
             }),
             handoff: RwLock::new(()),
             cancellation: Mutex::new(None),
@@ -735,15 +744,22 @@ impl Controller {
         let password_change_available =
             vault.is_some_and(|vault| self.check_password_change(vault).is_ok());
         let csv_import_error = vault.and_then(|vault| self.check_csv_import(vault).err());
+        let last_backup_export = vault
+            .and_then(|vault| Self::backup_export_path(data.as_ref()?, vault).ok())
+            .and_then(|path| read_backup_export(&path).ok());
+        let backup_reminder = data
+            .as_ref()
+            .filter(|_| vault.is_some())
+            .map(|data| backup_reminder::status(data, last_backup_export));
         json!({
             "readOnly": tracking_issue.is_some(),
             "trackingIssue": tracking_issue,
             "passwordChangeAvailable": password_change_available,
             "csvImportAvailable": vault.is_some() && csv_import_error.is_none(),
             "csvImportError": csv_import_error,
-            "lastBackupExport": vault
-                .and_then(|vault| Self::backup_export_path(data.as_ref()?, vault).ok())
-                .and_then(|path| read_backup_export(&path).ok()),
+            "lastBackupExport": last_backup_export,
+            "backupReminderUnavailable": backup_reminder.as_ref().is_some_and(|reminder| reminder.is_err()),
+            "backupReminder": backup_reminder.and_then(|reminder| reminder.ok()),
             "epoch": self.gate.epoch(),
             "locked": !unlocked,
             "exists": data.as_ref().is_some_and(|data| data.exists()),
@@ -996,14 +1012,23 @@ impl Controller {
                     result => result,
                 }
                 .map_err(error)?;
-                let outcome = if !durable {
-                    "unconfirmed"
-                } else if record_backup_export(&timestamp_path).is_err() {
-                    "unrecorded"
-                } else {
-                    "recorded"
+                if !durable {
+                    return Ok(json!("unconfirmed"));
+                }
+                let Some(timestamp) = desktop_timestamp() else {
+                    return Ok(json!("unrecorded"));
                 };
-                Ok(json!(outcome))
+                if record_backup_export(&timestamp_path, timestamp).is_err() {
+                    data.unrecorded_backup_export = Some(timestamp);
+                    Ok(json!("unrecorded"))
+                } else {
+                    data.unrecorded_backup_export = None;
+                    Ok(json!("recorded"))
+                }
+            }
+            Operation::SetBackupReminder { days } => {
+                self.set_backup_reminder(epoch, &data, days)?;
+                Ok(Value::Null)
             }
             Operation::CsvPreview {} => self.preview_csv(epoch, &mut data, path.as_deref()),
             Operation::CsvCommit { draft, rows } => self.commit_csv(epoch, &mut data, draft, rows),
@@ -1724,6 +1749,8 @@ mod workflow_tests {
         )
         .unwrap();
         let backup_time = c.status()["lastBackupExport"].as_u64().unwrap();
+        c.apply(0, Operation::SetBackupReminder { days: 7 }, None)
+            .unwrap();
 
         let unsupported = f.path("unsupported.sqlite");
         std::fs::write(&unsupported, b"not a vault").unwrap();
@@ -1783,6 +1810,9 @@ mod workflow_tests {
         let work_id = c.status()["vaultId"].as_str().unwrap().to_owned();
         assert!(c.lock_at(Some(0)).is_none());
         assert_eq!(c.status()["lastBackupExport"], Value::Null);
+        assert_eq!(c.status()["backupReminder"], json!({"days":0,"dueAt":null}));
+        c.apply(2, Operation::SetBackupReminder { days: 30 }, None)
+            .unwrap();
         assert_eq!(
             c.apply(0, Operation::List { query: None }, None)
                 .unwrap_err(),
@@ -1804,6 +1834,7 @@ mod workflow_tests {
         )
         .unwrap();
         assert_eq!(c.status()["lastBackupExport"], backup_time);
+        assert_eq!(c.status()["backupReminder"]["days"], 7);
         assert_eq!(
             c.apply(3, Operation::List { query: None }, None)
                 .unwrap()
@@ -1840,6 +1871,7 @@ mod workflow_tests {
         .unwrap();
         assert_eq!(c.status()["vaultId"], work_id);
         assert_eq!(c.status()["vaults"][1]["missing"], false);
+        assert_eq!(c.status()["backupReminder"]["days"], 30);
         assert_eq!(
             c.apply(1, Operation::List { query: None }, None).unwrap()[0]["favorite"],
             true
@@ -1928,6 +1960,74 @@ mod workflow_tests {
     }
 
     #[test]
+    fn backup_reminder_uses_enable_time_until_an_export_is_confirmed() {
+        const DAY: u64 = 86_400_000;
+        let (f, c) = export_fixture();
+        let reminder = |controller: &Controller| controller.status()["backupReminder"].clone();
+        let set = |controller: &Controller, days| {
+            controller.apply(0, Operation::SetBackupReminder { days }, None)
+        };
+        assert_eq!(reminder(&c), json!({"days":0,"dueAt":null}));
+        assert_eq!(set(&c, 21).unwrap_err(), "InvalidConfiguration");
+        set(&c, 7).unwrap();
+        let enabled_at = reminder(&c)["dueAt"].as_u64().unwrap() - 7 * DAY;
+        set(&c, 14).unwrap();
+        assert_eq!(reminder(&c)["dueAt"], enabled_at + 14 * DAY);
+        drop(c);
+
+        let c = f.controller("source");
+        assert_eq!(reminder(&c), Value::Null);
+        c.apply(
+            0,
+            op(json!({"kind":"unlock","password":"test password"})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reminder(&c),
+            json!({"days":14,"dueAt":enabled_at + 14 * DAY})
+        );
+
+        let export_timestamp_path = {
+            let data = c.data.lock().unwrap();
+            Controller::backup_export_path(&data, data.vault.as_ref().unwrap()).unwrap()
+        };
+        let old_export = enabled_at - 21 * DAY;
+        record_backup_export(&export_timestamp_path, old_export).unwrap();
+        assert_eq!(reminder(&c)["dueAt"], old_export + 14 * DAY);
+        assert_eq!(
+            c.apply(0, Operation::Export { replace: false }, None)
+                .unwrap_err(),
+            "Cancelled"
+        );
+        assert_eq!(reminder(&c)["dueAt"], old_export + 14 * DAY);
+
+        let destination = f.path("manual-backup");
+        std::fs::write(&destination, b"existing file").unwrap();
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::Export { replace: false },
+                Some(destination.clone())
+            )
+            .unwrap_err(),
+            "AlreadyExists"
+        );
+        assert_eq!(reminder(&c)["dueAt"], old_export + 14 * DAY);
+        std::fs::remove_file(&destination).unwrap();
+        assert_eq!(
+            c.apply(0, Operation::Export { replace: false }, Some(destination))
+                .unwrap(),
+            "recorded"
+        );
+        let stamp = c.status()["lastBackupExport"].as_u64().unwrap();
+        assert!(stamp > old_export);
+        assert_eq!(reminder(&c)["dueAt"], stamp + 14 * DAY);
+        set(&c, 0).unwrap();
+        assert_eq!(reminder(&c), json!({"days":0,"dueAt":null}));
+    }
+
+    #[test]
     fn confirmed_export_is_remembered_across_restarts_and_failed_exports() {
         let (f, c) = export_fixture();
         assert_eq!(c.status()["lastBackupExport"], Value::Null);
@@ -1972,6 +2072,8 @@ mod workflow_tests {
     #[test]
     fn export_to_the_timestamp_path_keeps_the_encrypted_backup() {
         let (_fixture, c) = export_fixture();
+        c.apply(0, Operation::SetBackupReminder { days: 7 }, None)
+            .unwrap();
         let destination = {
             let data = c.data.lock().unwrap();
             Controller::backup_export_path(&data, data.vault.as_ref().unwrap()).unwrap()
@@ -1986,6 +2088,11 @@ mod workflow_tests {
             "unrecorded"
         );
         assert_eq!(c.status()["lastBackupExport"], Value::Null);
+        let session_timestamp = c.data.lock().unwrap().unrecorded_backup_export.unwrap();
+        assert_eq!(
+            c.status()["backupReminder"]["dueAt"],
+            session_timestamp + 7 * 86_400_000
+        );
         let recovered = RecoveredVault::open(destination, b"test password").unwrap();
         assert_eq!(recovered.records().unwrap().len(), 1);
     }

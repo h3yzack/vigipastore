@@ -474,9 +474,9 @@ test("backup replacement is optional and only a confirmed export updates the dat
   expect(permission).not.toBeChecked();
   await userEvent.click(exportButton);
   expect(call).toHaveBeenCalledWith({ kind: "export", replace: false });
-  expect(await screen.findByRole("status")).toHaveTextContent(
-    "Encrypted backup exported.",
-  );
+  expect(
+    await screen.findByText("Encrypted backup exported."),
+  ).toBeInTheDocument();
   const date = new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "long",
@@ -1220,4 +1220,175 @@ test("favorites filter the active search and keyboard opens and copies a record"
     screen.queryByRole("heading", { name: "Example mail" }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Favorites" })).toHaveFocus();
+});
+
+test("backup reminder opens the export controls and remains due until an export succeeds", async () => {
+  const week = 7 * 86_400_000;
+  let dueAt = Date.now() - 1;
+  let outcome = "Cancelled";
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return { ...status, locked: false, backupReminder: { days: 7, dueAt } };
+    if (op.kind === "list") return [];
+    if (op.kind === "export") {
+      if (outcome === "Cancelled" || outcome === "AlreadyExists") throw outcome;
+      if (outcome === "recorded") dueAt = Date.now() + week;
+      return outcome;
+    }
+    return null;
+  });
+
+  const user = userEvent.setup();
+  render(<App />);
+  const goToExport = await screen.findByRole("button", {
+    name: "Go to backup export",
+  });
+  goToExport.focus();
+  await user.keyboard("{Enter}");
+  const exportButton = screen.getByRole("button", {
+    name: "Choose backup destination",
+  });
+  expect(exportButton).toHaveFocus();
+  expect(
+    screen.getByText("Backup overdue", { exact: true }),
+  ).toBeInTheDocument();
+  for (const [result, message] of [
+    ["Cancelled", "Operation cancelled."],
+    [
+      "AlreadyExists",
+      "That destination already exists. Choose an unused file.",
+    ],
+    [
+      "unconfirmed",
+      "Backup file was written, but saving could not be confirmed.",
+    ],
+  ]) {
+    outcome = result;
+    await user.click(exportButton);
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(
+      screen.getByText("Backup overdue", { exact: true }),
+    ).toBeInTheDocument();
+  }
+
+  outcome = "recorded";
+  await user.click(exportButton);
+  await screen.findByText("Encrypted backup exported.");
+  expect(screen.getByText("Next reminder")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: /^All records/ }));
+  expect(
+    screen.queryByRole("button", { name: "Go to backup export" }),
+  ).not.toBeInTheDocument();
+});
+
+test("backup reminder preferences update only after saving and are hidden on the locked restore screen", async () => {
+  let days = 0;
+  let locked = false;
+  let saveFails = false;
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked,
+        backupReminder: {
+          days,
+          dueAt: days ? Date.now() + days * 86_400_000 : null,
+        },
+      };
+    if (op.kind === "list") return [];
+    if (op.kind === "set_backup_reminder") {
+      if (saveFails) throw "BackupReminderUnavailable";
+      days = Number(op.days);
+    }
+    if (op.kind === "lock") locked = true;
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Backup & restore" }));
+  const frequency = () =>
+    screen.getByRole("combobox", { name: "Reminder frequency" });
+  const save = () => screen.getByRole("button", { name: "Save reminder" });
+  expect(frequency()).toHaveValue("0");
+  expect(save()).toBeDisabled();
+  await user.selectOptions(frequency(), "14");
+  expect(screen.getByText("Reminders are off.")).toBeInTheDocument();
+
+  saveFails = true;
+  await user.click(save());
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn’t save backup reminders for this vault.",
+  );
+  expect(screen.getByText("Reminders are off.")).toBeInTheDocument();
+  expect(save()).toBeEnabled();
+
+  saveFails = false;
+  await user.click(save());
+  await screen.findByText("Next reminder");
+  expect(call).toHaveBeenCalledWith({ kind: "set_backup_reminder", days: 14 });
+  expect(save()).toBeDisabled();
+  await user.selectOptions(frequency(), "0");
+  await user.click(save());
+  await screen.findByText("Reminders are off.");
+  expect(call).toHaveBeenCalledWith({ kind: "set_backup_reminder", days: 0 });
+
+  await user.click(screen.getByRole("button", { name: "Lock vault" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Restore vault from backup" }),
+  );
+  expect(
+    screen.queryByRole("heading", { name: "Backup reminders" }),
+  ).not.toBeInTheDocument();
+});
+
+test("the app shows a backup reminder at the deadline and clears it when the active vault changes", async () => {
+  const initialTime = new Date(2026, 11, 20, 9).getTime();
+  const dueAt = initialTime + 5_000;
+  const now = vi.spyOn(Date, "now").mockReturnValue(initialTime);
+  let active = "personal";
+  const vaults = [
+    { id: "personal", name: "My vault" },
+    { id: "work", name: "Work vault" },
+  ];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        vaultId: active,
+        vaults,
+        vaultName: active === "personal" ? "My vault" : "Work vault",
+        backupReminder:
+          active === "personal" ? { days: 7, dueAt } : { days: 0, dueAt: null },
+      };
+    if (op.kind === "list") return [];
+    if (op.kind === "switch_vault") active = String(op.id);
+    return null;
+  });
+  try {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "+ New record" });
+    const shortcut = () =>
+      screen.queryByRole("button", { name: "Go to backup export" });
+    expect(shortcut()).not.toBeInTheDocument();
+    now.mockReturnValue(dueAt - 1);
+    act(() => window.dispatchEvent(new Event("focus")));
+    expect(shortcut()).not.toBeInTheDocument();
+    now.mockReturnValue(dueAt);
+    act(() => window.dispatchEvent(new Event("focus")));
+    expect(shortcut()).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Switch vault/ }));
+    await user.click(screen.getByRole("button", { name: "Work vault" }));
+    expect(shortcut()).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Master password"), "test password");
+    await user.click(screen.getByRole("button", { name: "Unlock vault" }));
+    await screen.findByRole("button", {
+      name: "Switch vault. Current vault Work vault",
+    });
+    expect(shortcut()).not.toBeInTheDocument();
+  } finally {
+    now.mockRestore();
+  }
 });

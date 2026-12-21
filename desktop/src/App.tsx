@@ -3,6 +3,7 @@ import DeleteDialog from "./DeleteDialog";
 import Settings, { type SettingsSection } from "./SettingsPanel";
 import MasterPasswordForm from "./MasterPasswordForm";
 import Backup from "./RecoveryPanel";
+import { useBackupReminderDue } from "./BackupReminderSettings";
 import CsvImportPanel from "./CsvImportPanel";
 import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
@@ -38,6 +39,7 @@ const messages: Record<string, string> = {
     "Couldn’t open this backup. Check the backup password or choose another file.",
   BackupUnreadable:
     "Couldn’t read this backup. Check the file is accessible or choose another encrypted backup.",
+  BackupReminderUnavailable: "Couldn’t save backup reminders for this vault.",
   BackupExportUnavailable:
     "Couldn’t confirm the export. Check the backup destination.",
   Locked: "The vault is locked. Please unlock it again.",
@@ -119,7 +121,14 @@ export default function App() {
     detailsHeading = useRef<HTMLHeadingElement>(null),
     focusRecord = useRef(""),
     favoriteFilter = useRef<HTMLButtonElement>(null),
-    focusFavoriteFilter = useRef(false);
+    focusFavoriteFilter = useRef(false),
+    exportButton = useRef<HTMLButtonElement>(null),
+    focusBackupExport = useRef(false);
+  const backupReminderDue = useBackupReminderDue(
+    !status || status.locked || vaultPrompt || creatingVault
+      ? null
+      : (status.backupReminder?.dueAt ?? null),
+  );
   const reset = useCallback(() => {
     revision.current++;
     selection.current = "";
@@ -130,6 +139,7 @@ export default function App() {
     setFavoritesOnly(false);
     focusRecord.current = "";
     focusFavoriteFilter.current = false;
+    focusBackupExport.current = false;
     setEditing(false);
     setDeleting(false);
     setBusy(false);
@@ -144,7 +154,13 @@ export default function App() {
     const value = await request(operation);
     if (
       version === revision.current &&
-      ["save", "delete", "recovery_import", "export"].includes(operation.kind)
+      [
+        "save",
+        "delete",
+        "recovery_import",
+        "export",
+        "set_backup_reminder",
+      ].includes(operation.kind)
     ) {
       const next = (await request({ kind: "status" }).catch(
         () => null,
@@ -283,6 +299,16 @@ export default function App() {
       focusFavoriteFilter.current = false;
     }
   }, [busy, selected]);
+  useEffect(() => {
+    if (
+      page === "settings" &&
+      settingsSection === "backup" &&
+      focusBackupExport.current
+    ) {
+      exportButton.current?.focus();
+      focusBackupExport.current = false;
+    }
+  }, [page, settingsSection]);
   const choose = (row: Summary, fromKeyboard: boolean) => {
     focusRecord.current = fromKeyboard ? row.id : "";
     selection.current = row.id;
@@ -404,6 +430,10 @@ export default function App() {
           : undefined
       }
       lastBackupExport={status.lastBackupExport}
+      backupReminder={status.backupReminder}
+      backupReminderDue={backupReminderDue}
+      backupReminderUnavailable={status.backupReminderUnavailable}
+      exportButton={exportButton}
       trackingMessage={
         status.trackingIssue
           ? trackingMessages[status.trackingIssue]
@@ -512,6 +542,27 @@ export default function App() {
             {notice}
           </div>
         )}
+        {backupReminderDue &&
+          !editing &&
+          !deleting &&
+          !(page === "settings" && settingsSection === "backup") && (
+            <section className="backup-due-notice" aria-label="Backup reminder">
+              <span role="status">
+                <strong>Backup overdue.</strong> Export a new encrypted backup
+                for this vault.
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  focusBackupExport.current = true;
+                  navigate("settings", "backup");
+                }}
+              >
+                Go to backup export
+              </button>
+            </section>
+          )}
         {creatingVault ? (
           <VaultNameForm
             key={revision.current}

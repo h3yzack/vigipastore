@@ -4,6 +4,11 @@ export interface VaultOption {
   missing?: boolean;
 }
 
+export interface BackupReminder {
+  days: number;
+  dueAt: number | null;
+}
+
 export interface Status {
   vaults?: VaultOption[];
   vaultId?: string;
@@ -13,6 +18,8 @@ export interface Status {
   csvImportAvailable?: boolean;
   csvImportError?: string | null;
   lastBackupExport?: number | null;
+  backupReminder?: BackupReminder | null;
+  backupReminderUnavailable?: boolean;
   trackingIssue?:
     "StorageUnavailable" | "RecoveryRequired" | "UnsupportedPlatform" | null;
   epoch: number;

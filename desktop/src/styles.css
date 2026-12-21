@@ -532,6 +532,63 @@ footer span:first-child {
   border-radius: 7px;
   background: #eff4eb;
 }
+.backup-reminder-settings h2 {
+  margin-bottom: 8px;
+}
+.backup-reminder-settings > p {
+  margin: 0 0 12px;
+}
+.reminder-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.reminder-form label {
+  margin: 0;
+}
+.reminder-form select {
+  display: block;
+  margin-top: 7px;
+  min-width: 168px;
+  padding: 10px 12px;
+  border: 1px solid #c7cec8;
+  border-radius: 6px;
+  background: #fff;
+  color: #202a24;
+  font: inherit;
+}
+.reminder-form select:focus-visible {
+  outline: 3px solid #79a779;
+  outline-offset: 2px;
+}
+.backup-reminder-settings .reminder-status {
+  margin: 14px 0 0;
+}
+.reminder-overdue {
+  color: #70551d;
+}
+.backup-due-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 10px 16px;
+  background: #fff4dc;
+  color: #654c19;
+  border-bottom: 1px solid #e9d9ad;
+  grid-column: 1 / -1;
+}
+.page-content > .backup-due-notice {
+  margin-bottom: 20px;
+}
+.vault-content:has(> .backup-due-notice) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.vault-content:has(> .backup-due-notice):has(> .feedback) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
 .recovery-review-footer {
   margin-top: 24px;
   padding-top: 16px;
