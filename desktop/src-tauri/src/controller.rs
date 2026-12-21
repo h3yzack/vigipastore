@@ -1,4 +1,8 @@
 mod backup_reminder;
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod browser_access;
+#[cfg(all(feature = "native", target_os = "macos"))]
+pub(crate) use browser_access::valid_origin;
 mod csv;
 mod favorites;
 mod vault_switch;

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "VigiPastore",
+  "version": "0.1.0",
+  "description": "Fill a selected login from the unlocked VigiPastore desktop vault.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArrjGPqBQQ1t2z3e7yHF31VOW9iHtPSjnuCeIZ4kQSIVfHMgItHUCQfhB6n3A9OuReBjwbrj8GqfXDXNlU8CEopRcgyjtPuPlHyblyNODywxnjjGOTvETj54QleFJRcK2shgihTrZIV1YgXs054Me70RWKQJPJirewyZ7OtYtL2pDarnxsDMc17uYeRuJaymnstkTX5RCrSq5LgsiTPQ4Q5uODlAC+9et+T2qIykMGoX5inEU6+TuSt9aNnmnoFJ9WBZ/56pzPMNiaIkCiw45MRz8ToAmy18JQbasg2WCYIUBS603PBhmDsJGBT+1qzze1D7Z2f0jKAiELMRNOunMQwIDAQAB",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "storage"],
+  "action": {
+    "default_title": "VigiPastore",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "icons": {
+    "128": "icon.png"
+  },
+  "minimum_chrome_version": "106",
+  "incognito": "not_allowed"
+}

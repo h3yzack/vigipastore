@@ -2,10 +2,11 @@ import { render, screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi, test, expect } from "vitest";
 import App from "./App";
-import { request, onLocked, pairingRequest } from "./api";
+import { request, onLocked, pairingRequest, browserRequest } from "./api";
 vi.mock("./api", () => ({
   request: vi.fn(),
   pairingRequest: vi.fn(),
+  browserRequest: vi.fn(),
   onLocked: vi.fn(() => Promise.resolve(() => {})),
   onVaultPrepared: vi.fn(() => Promise.resolve(() => {})),
   onVaultSynced: vi.fn(() => Promise.resolve(() => {})),
@@ -1391,4 +1392,49 @@ test("the app shows a backup reminder at the deadline and clears it when the act
   } finally {
     now.mockRestore();
   }
+});
+
+test("Chrome setup requires desktop approval and can revoke the connected profile", async () => {
+  call.mockImplementation(async ({ kind }) => {
+    if (kind === "status")
+      return { ...status, locked: false, browserAutofillSupported: true };
+    if (kind === "list") return [];
+    return null;
+  });
+  const bridge = vi.mocked(browserRequest);
+  bridge.mockClear();
+  let accepting = false;
+  let connected = false;
+  bridge.mockImplementation(async (kind, code) => {
+    if (kind === "setup") accepting = true;
+    if (kind === "approve") {
+      expect(code).toBe("483 271");
+      connected = true;
+      accepting = false;
+    }
+    if (kind === "disconnect") connected = false;
+    return {
+      available: true,
+      accepting,
+      connected,
+      code: accepting ? "483 271" : null,
+    };
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Browser" }));
+  expect(bridge.mock.calls.map(([kind]) => kind)).toEqual(["status"]);
+  await user.click(
+    await screen.findByRole("button", { name: "Set up Chrome autofill" }),
+  );
+  expect(await screen.findByLabelText("Connection code")).toHaveTextContent(
+    "483 271",
+  );
+  expect(bridge).not.toHaveBeenCalledWith("approve", expect.anything());
+  await user.click(screen.getByRole("button", { name: "Approve connection" }));
+  await screen.findByText("Connected on this computer");
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  await screen.findByText("Chrome autofill is off.");
+  expect(bridge).toHaveBeenCalledWith("disconnect", undefined);
 });

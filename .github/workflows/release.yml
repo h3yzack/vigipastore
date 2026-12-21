@@ -58,6 +58,7 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.100.1
       DRY_RUN: ${{ needs.validate.outputs.dry_run }}
       SOURCE_REF: ${{ github.ref_name }}
+      VIGIPASTORE_CHROME_EXTENSION_ID: ${{ vars.VIGIPASTORE_CHROME_EXTENSION_ID }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/release-target
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8

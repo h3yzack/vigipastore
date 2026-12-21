@@ -35,6 +35,8 @@ struct Desktop {
     controller: Arc<Controller>,
     #[cfg(target_os = "macos")]
     pairing: crate::pairing::Pairing,
+    #[cfg(target_os = "macos")]
+    browser: Option<Arc<crate::browser::Browser>>,
     clipboard: Mutex<Option<Clipboard>>,
 }
 fn lock(app: &tauri::AppHandle) {
@@ -56,6 +58,10 @@ fn lock_session(app: &tauri::AppHandle, expected: Option<u64>) -> Option<u64> {
 fn clear_locked_resources(state: &Desktop) {
     #[cfg(target_os = "macos")]
     state.pairing.stop();
+    #[cfg(target_os = "macos")]
+    if let Some(browser) = &state.browser {
+        browser.clear_session();
+    }
     if let Ok(mut clipboard) = state.clipboard.lock() {
         if let Some(c) = clipboard.as_mut() {
             c.cleanup(true);
@@ -88,7 +94,9 @@ async fn request(
     let state = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         if matches!(operation, Operation::Status {}) {
-            return Ok(state.controller.status());
+            let mut status = state.controller.status();
+            status["browserAutofillSupported"] = serde_json::json!(cfg!(target_os = "macos"));
+            return Ok(status);
         }
         if !state.controller.gate.valid(epoch) {
             return Err("Locked".into());
@@ -217,6 +225,28 @@ async fn pairing_request(
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn browser_request(
+    state: State<'_, Arc<Desktop>>,
+    epoch: u64,
+    action: crate::browser::DesktopAction,
+) -> Result<Value, String> {
+    let Some(browser) = state.browser.clone() else {
+        return Ok(serde_json::json!({"available":false}));
+    };
+    tauri::async_runtime::spawn_blocking(move || browser.desktop(action, epoch))
+        .await
+        .map_err(|_| "BrowserUnavailable".to_owned())?
+        .map_err(str::to_owned)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn browser_request() -> Value {
+    serde_json::json!({"available":false})
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -238,8 +268,11 @@ pub fn run() {
                 native,
                 copied: None,
             });
+            let controller = Arc::new(Controller::with_catalog(directory.clone())?);
             app.manage(Arc::new(Desktop {
-                controller: Arc::new(Controller::with_catalog(directory)?),
+                #[cfg(target_os = "macos")]
+                browser: crate::browser::Browser::new(Arc::clone(&controller), &directory),
+                controller,
                 clipboard: Mutex::new(clipboard),
                 #[cfg(target_os = "macos")]
                 pairing: crate::pairing::Pairing::new(app.handle().clone()),
@@ -308,7 +341,8 @@ pub fn run() {
             request,
             lock_now,
             activity,
-            pairing_request
+            pairing_request,
+            browser_request
         ])
         .run(tauri::generate_context!())
         .expect("unable to start desktop application");

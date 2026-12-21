@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "test": "vitest run",
+    "test": "vitest run && node --test browser/tests/fill.check.mjs",
     "lint": "eslint src && tsc --noEmit",
     "tauri": "tauri",
     "format:check": "prettier --check src vite.config.ts",

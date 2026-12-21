@@ -1,0 +1,93 @@
+:root {
+  font:
+    14px -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  color: #202a24;
+  background: #fff;
+}
+body {
+  margin: 0;
+  width: 328px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 15px;
+  border-bottom: 1px solid #e1e7df;
+}
+header img {
+  width: 23px;
+  height: 23px;
+}
+main {
+  padding: 15px;
+}
+h1 {
+  margin: 0 0 7px;
+  font-size: 16px;
+}
+p {
+  margin: 0 0 12px;
+  color: #526256;
+  overflow-wrap: anywhere;
+}
+button {
+  background: #fff;
+  color: #253b2b;
+  border: 1px solid #c7cec8;
+  border-radius: 7px;
+  padding: 9px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover {
+  background: #e9f0e6;
+}
+button:focus-visible {
+  outline: 3px solid #79a779;
+  outline-offset: 2px;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+button.primary {
+  background: #246b2d;
+  color: white;
+  border-color: #246b2d;
+}
+.login-choice {
+  width: 100%;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+.login-choice strong,
+.login-choice small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.login-choice small {
+  margin-top: 4px;
+  color: #526256;
+}
+.fill-label {
+  color: #246b2d;
+  font-weight: 650;
+}
+output {
+  display: block;
+  font-size: 24px;
+  font-weight: 650;
+  margin: 12px 0;
+  letter-spacing: 0.14em;
+}
+[hidden] {
+  display: none;
+}
