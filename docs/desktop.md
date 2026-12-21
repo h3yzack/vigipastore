@@ -176,6 +176,18 @@ separate vault with a new master password. The new vault contains all records
 from the backup and starts with no paired devices. Vault creation and restore
 as a new vault follow the desktop build's creation policy.
 
+## Favorites and keyboard access
+
+Select the star in a record’s details to add or remove it from **Favorites**.
+The **All** and **Favorites** filters work with the search field. Favorites are
+stored separately for each vault on the current desktop. They are separate
+from the vault file, Wi-Fi sync, and backups.
+
+Press **⌘F** on macOS or **Ctrl+F** on Windows to focus search. Use the up and
+down arrow keys to move through the results and **Enter** to open one. From the
+record heading, use **Tab** to reach the record actions, including **Copy
+username** and **Copy password**.
+
 ## Locking and clipboard
 
 Rust enforces five-minute inactivity locking; the timeout can be changed from

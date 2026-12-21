@@ -189,6 +189,71 @@ main {
 .record-list .search {
   margin: 10px 0 20px;
 }
+.record-list .records-search {
+  position: relative;
+  margin: 10px 0 12px;
+}
+.records-search input {
+  padding-right: 74px;
+}
+.records-search-shortcut {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  font-size: 11px;
+  color: #526256;
+  background: #eef2eb;
+  border: 1px solid #d5ded2;
+  border-radius: 5px;
+  padding: 3px 5px;
+  white-space: nowrap;
+}
+.record-filters {
+  display: flex;
+  width: fit-content;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid #dde2db;
+  border-radius: 8px;
+  background: #f6f8f4;
+}
+.record-filters button {
+  border: 0;
+  padding: 6px 10px;
+  background: transparent;
+  font-size: 13px;
+}
+.record-filters button:hover,
+.record-filters button[aria-pressed="true"] {
+  background: #e1eddb;
+  color: #1e5727;
+}
+.record-filters button[aria-pressed="true"] {
+  font-weight: 600;
+}
+.records-count {
+  margin: 16px 0 6px;
+}
+.records-keyboard-hint {
+  display: none;
+  margin: 0 0 8px;
+  color: #697268;
+  font-size: 12px;
+}
+.record-list:has(:focus-visible) .records-keyboard-hint {
+  display: block;
+}
+.record-favorite-indicator {
+  color: #725519;
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 15px;
+}
+.record-row > span:nth-child(2) {
+  min-width: 0;
+}
 .record-row {
   display: flex;
   gap: 14px;
@@ -295,6 +360,41 @@ main {
   font-size: 12px;
   border: 0;
   background: #f2f5f0;
+}
+.details .record-icon-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  padding: 0;
+}
+.record-icon-button svg {
+  width: 17px;
+  height: 17px;
+}
+.record-icon-button:focus-visible::after {
+  content: attr(title);
+  z-index: 1;
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: #203127;
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.favorite-star {
+  color: #725519;
+  font-size: 17px;
+  line-height: 1;
+}
+.details-actions {
+  flex-shrink: 0;
 }
 .password-value {
   font-family: monospace;
