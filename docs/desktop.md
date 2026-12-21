@@ -134,6 +134,20 @@ the active vault only when the destination and its SQLite sidecars are unused.
 The restored vault opens locked and uses the backup’s master password.
 See the [core backup limitations](../core/README.md#encrypted-backup-and-recovery).
 
+### Backup reminders
+
+Open **Settings → Backup & restore** to set an in-app reminder for the current
+vault. Reminders are off by default. Choose every 7, 14, or 30 days and select
+**Save reminder**. The interval runs from the last successful manual export,
+or from the day the reminder was enabled if this desktop has no export history
+for that vault. An overdue reminder in the unlocked app links to the existing
+backup export controls.
+
+The frequency is stored on this desktop for each vault. A cancelled or
+unconfirmed export leaves an overdue reminder in place. When an encrypted
+backup is saved but its export time cannot be recorded, the reminder uses the
+confirmed time until the vault locks. Backups are exported manually.
+
 ## Import login records from CSV
 
 In an unlocked standalone vault, open **Settings → Import** and choose a CSV
