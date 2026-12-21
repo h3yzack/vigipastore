@@ -190,10 +190,19 @@ separate vault with a new master password. The new vault contains all records
 from the backup and starts with no paired devices. Vault creation and restore
 as a new vault follow the desktop build's creation policy.
 
-## Touch ID on macOS
+## Touch ID hardware verification on macOS
 
-In a supported build, open **Settings → General → Set up Touch ID** while the
-vault is unlocked. Confirm its master password and complete the macOS prompt.
+Desktop release builds use master-password unlock, including signed macOS
+packages. Touch ID is available for hardware verification with an explicitly
+opted-in debug build. From `desktop/`, run
+`npm run tauri -- build --debug --features development-touch-id`.
+The test app must also have an Apple development signature, an authorized
+macOS application identifier and access to its Data Protection Keychain group.
+Use a dummy vault on a Mac with Touch ID. Hardware verification is tracked in
+[issue #63](https://github.com/h3yzack/vigipastore/issues/63).
+
+In the provisioned test app, open **Settings → General → Set up Touch ID** while
+the vault is unlocked. Confirm its master password and complete the macOS prompt.
 The setting applies to the current vault on this Mac. **Unlock with Touch ID**
 appears alongside the master-password option after enrollment. **Turn off
 Touch ID** removes the local enrollment.
@@ -203,11 +212,6 @@ Data Protection Keychain, protected by the current set of enrolled fingerprints.
 The master password is never stored for this feature. Changing the master
 password or the fingerprints requires setting up Touch ID again. A vault,
 backup, or sync transfer does not carry the Touch ID enrollment.
-
-Ad-hoc builds use master-password unlock. Touch ID requires a signed bundle
-with a team, an authorized macOS application identifier and access to its
-Data Protection Keychain group. An appropriately provisioned build on a
-Touch ID Mac is required to verify the system prompt and biometric storage.
 
 ## Favorites and keyboard access
 

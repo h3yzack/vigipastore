@@ -18,6 +18,7 @@ required-features = ["native"]
 default = ["native"]
 native = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-idlemonitor", "dep:arboard"]
 development-vault-creation = []
+development-touch-id = []
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]

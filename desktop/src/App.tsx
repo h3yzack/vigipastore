@@ -133,10 +133,12 @@ export default function App() {
     [touchIdRevision, setTouchIdRevision] = useState(0);
   const touchTarget = vaultPrompt?.id ?? status?.vaultId;
   const currentTouchId =
-    touchId?.target === touchTarget ? touchId?.status : undefined;
+    status?.touchIdEnabledInBuild && touchId?.target === touchTarget
+      ? touchId?.status
+      : undefined;
   const updateTouchId = () => setTouchIdRevision((value) => value + 1);
   useEffect(() => {
-    if (!status?.touchIdPlatform) return;
+    if (!status?.touchIdEnabledInBuild) return;
     let current = true;
     void touchIdStatus(touchTarget)
       .then((value) => {
@@ -153,7 +155,7 @@ export default function App() {
       current = false;
     };
   }, [
-    status?.touchIdPlatform,
+    status?.touchIdEnabledInBuild,
     status?.locked,
     status?.epoch,
     touchTarget,
@@ -895,7 +897,7 @@ export default function App() {
             section={settingsSection}
             select={(section) => navigate("settings", section)}
             touchId={
-              status.touchIdPlatform && (
+              status.touchIdEnabledInBuild && (
                 <TouchIdPanel
                   key={status.vaultId}
                   status={currentTouchId}

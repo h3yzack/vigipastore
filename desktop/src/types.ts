@@ -16,7 +16,7 @@ export interface TouchIdStatus {
 }
 
 export interface Status {
-  touchIdPlatform?: boolean;
+  touchIdEnabledInBuild?: boolean;
   browserAutofillSupported?: boolean;
   vaults?: VaultOption[];
   vaultId?: string;

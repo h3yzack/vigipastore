@@ -10,6 +10,15 @@ use std::{
 use tauri::{Emitter, Listener, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
+
+fn touch_id_enabled_in_build() -> bool {
+    cfg!(all(
+        target_os = "macos",
+        vigipastore_development_profile,
+        feature = "development-touch-id"
+    ))
+}
+
 struct Clipboard {
     native: arboard::Clipboard,
     copied: Option<CopiedSecret>,
@@ -98,7 +107,7 @@ async fn request(
         if matches!(operation, Operation::Status {}) {
             let mut status = state.controller.status();
             status["browserAutofillSupported"] = serde_json::json!(cfg!(target_os = "macos"));
-            status["touchIdPlatform"] = serde_json::json!(cfg!(target_os = "macos"));
+            status["touchIdEnabledInBuild"] = serde_json::json!(touch_id_enabled_in_build());
             return Ok(status);
         }
         if !state.controller.gate.valid(epoch) {
@@ -162,7 +171,7 @@ async fn request(
         );
         let changes_password = matches!(operation, Operation::ChangeMasterPassword { .. });
         #[cfg(target_os = "macos")]
-        let prior_touch_id = changes_password
+        let prior_touch_id = (changes_password && touch_id_enabled_in_build())
             .then(|| state.controller.current_touch_enrollment())
             .flatten();
         #[cfg(target_os = "macos")]
@@ -269,6 +278,10 @@ async fn touch_id_request(
     action: crate::touch_id::Action,
 ) -> Result<Value, String> {
     use crate::touch_id::{Action, Keychain};
+
+    if !touch_id_enabled_in_build() {
+        return Err("TouchIdUnavailable".into());
+    }
 
     let state = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -417,4 +430,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("unable to start desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touch_id_enabled_in_build;
+
+    #[cfg(not(feature = "development-touch-id"))]
+    #[test]
+    fn touch_id_requires_an_explicit_opt_in() {
+        assert!(!touch_id_enabled_in_build());
+    }
+
+    #[test]
+    #[ignore = "run in the release profile with development-touch-id enabled"]
+    #[allow(clippy::assertions_on_constants)]
+    fn release_touch_id_is_disabled_even_with_development_feature() {
+        assert!(cfg!(feature = "development-touch-id"));
+        assert!(!touch_id_enabled_in_build());
+    }
 }
