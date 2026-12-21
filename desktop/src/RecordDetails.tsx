@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { VaultRecord } from "./types";
 import LocalDateTime from "./LocalDateTime";
+import RecordIconButton from "./RecordIconButton";
 
 export default function Details({
   record,
@@ -19,9 +20,11 @@ export default function Details({
         Username
         <div className="field-value">
           <span>{record.login || "—"}</span>
-          <button aria-label="Copy username" onClick={() => copy("login")}>
-            Copy
-          </button>
+          <RecordIconButton
+            icon="copy"
+            label="Copy username"
+            onClick={() => copy("login")}
+          />
         </div>
       </label>
       <label>
@@ -30,15 +33,16 @@ export default function Details({
           <span className="password-value">
             {reveal ? record.password : "••••••••••••••••"}
           </span>
-          <button
-            aria-label={reveal ? "Hide password" : "Reveal password"}
-            onClick={() => setReveal(!reveal)}
-          >
-            {reveal ? "Hide" : "Reveal"}
-          </button>
-          <button aria-label="Copy password" onClick={() => copy("password")}>
-            Copy
-          </button>
+          <RecordIconButton
+            icon={reveal ? "hide" : "reveal"}
+            label={reveal ? "Hide password" : "Reveal password"}
+            onClick={() => setReveal((shown) => !shown)}
+          />
+          <RecordIconButton
+            icon="copy"
+            label="Copy password"
+            onClick={() => copy("password")}
+          />
         </div>
         <small>Copied secrets clear after 30 seconds if unchanged.</small>
       </label>

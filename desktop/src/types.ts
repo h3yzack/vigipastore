@@ -25,6 +25,7 @@ export interface Summary {
   id: string;
   title: string;
   login: string;
+  favorite?: boolean;
 }
 export interface VaultRecord extends Summary {
   createdAt: number;
@@ -34,7 +35,10 @@ export interface VaultRecord extends Summary {
   notes: string;
   tags: string[];
 }
-export type RecordInput = Omit<VaultRecord, "id" | "createdAt" | "modifiedAt">;
+export type RecordInput = Omit<
+  VaultRecord,
+  "id" | "createdAt" | "modifiedAt" | "favorite"
+>;
 
 export interface Operation {
   kind: string;

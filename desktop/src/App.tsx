@@ -6,6 +6,8 @@ import Backup from "./RecoveryPanel";
 import CsvImportPanel from "./CsvImportPanel";
 import Generator from "./GeneratorPanel";
 import Details from "./RecordDetails";
+import RecordIconButton from "./RecordIconButton";
+import RecordQuickAccess from "./RecordQuickAccess";
 import Unlock from "./UnlockForm";
 import VaultSwitcher from "./VaultSwitcher";
 import { VaultNameForm, VaultPasswordPrompt } from "./VaultAccessForm";
@@ -77,6 +79,7 @@ const messages: Record<string, string> = {
   InvalidConfiguration: "Check the length, character classes or timeout.",
   UnresolvedConflicts:
     "Resolve vault conflicts in Settings → Devices before exporting a backup.",
+  FavoritesUnavailable: "Couldn’t save favorites for this vault.",
   ClipboardUnavailable: "The clipboard is unavailable.",
   NotFound: "The selected record or recovery copy is no longer available.",
   TrackingUnavailable:
@@ -97,6 +100,8 @@ export default function App() {
       useState<SettingsSection>("general"),
     [rows, setRows] = useState<Summary[]>([]),
     [query, setQuery] = useState(""),
+    [loadedQuery, setLoadedQuery] = useState<string | null>(null),
+    [favoritesOnly, setFavoritesOnly] = useState(false),
     [selected, setSelected] = useState<VaultRecord | null>(null),
     [editing, setEditing] = useState(false),
     [deleting, setDeleting] = useState(false),
@@ -110,13 +115,21 @@ export default function App() {
   const revision = useRef(0),
     selection = useRef(""),
     searchRevision = useRef(0),
-    switchPromptVisible = useRef(false);
+    switchPromptVisible = useRef(false),
+    detailsHeading = useRef<HTMLHeadingElement>(null),
+    focusRecord = useRef(""),
+    favoriteFilter = useRef<HTMLButtonElement>(null),
+    focusFavoriteFilter = useRef(false);
   const reset = useCallback(() => {
     revision.current++;
     selection.current = "";
     setRows([]);
     setSelected(null);
     setQuery("");
+    setLoadedQuery(null);
+    setFavoritesOnly(false);
+    focusRecord.current = "";
+    focusFavoriteFilter.current = false;
     setEditing(false);
     setDeleting(false);
     setBusy(false);
@@ -234,7 +247,10 @@ export default function App() {
   const reload = useCallback(async () => {
     const n = ++searchRevision.current;
     const data = (await run({ kind: "list", query })) as Summary[];
-    if (n === searchRevision.current) setRows(data);
+    if (n === searchRevision.current) {
+      setRows(data);
+      setLoadedQuery(query);
+    }
   }, [query, run]);
   useEffect(() => {
     if (
@@ -257,7 +273,18 @@ export default function App() {
     vaultPrompt,
     creatingVault,
   ]);
-  const choose = (row: Summary) => {
+  useEffect(() => {
+    if (selected && focusRecord.current === selected.id) {
+      detailsHeading.current?.focus();
+      focusRecord.current = "";
+    }
+    if (!busy && focusFavoriteFilter.current) {
+      favoriteFilter.current?.focus();
+      focusFavoriteFilter.current = false;
+    }
+  }, [busy, selected]);
+  const choose = (row: Summary, fromKeyboard: boolean) => {
+    focusRecord.current = fromKeyboard ? row.id : "";
     selection.current = row.id;
     setSelected(null);
     setEditing(false);
@@ -268,6 +295,8 @@ export default function App() {
   };
   const navigate = (next: string, section: SettingsSection = "general") => {
     selection.current = "";
+    focusRecord.current = "";
+    if (next === "records") setFavoritesOnly(false);
     setPage(next);
     setSettingsSection(section);
     setSelected(null);
@@ -305,6 +334,8 @@ export default function App() {
     selection.current = "";
     setSelected(null);
     setRows([]);
+    setLoadedQuery(null);
+    focusRecord.current = "";
     setEditing(false);
     setDeleting(false);
     setError("");
@@ -579,45 +610,28 @@ export default function App() {
                   <p className="muted">This prepared vault is read-only.</p>
                 )
               )}
-              <label className="search">
-                <span className="sr-only">Search records</span>
-                <input
-                  placeholder="Search records"
-                  value={query}
-                  maxLength={1024}
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-              </label>
-              <p className="muted">{rows.length} records</p>
-              <div aria-label="Records">
-                {rows.map((row) => (
-                  <button
-                    key={row.id}
-                    disabled={busy}
-                    className={
-                      "record-row " + (selected?.id === row.id ? "active" : "")
-                    }
-                    onClick={() => choose(row)}
-                  >
-                    <span className="avatar">
-                      {row.title.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span>
-                      <strong>{row.title}</strong>
-                      <small>{row.login}</small>
-                    </span>
-                  </button>
-                ))}
-                {!rows.length && (
-                  <p className="empty">
-                    {query
-                      ? "No matching records."
-                      : status.readOnly
-                        ? "Your vault is empty."
-                        : "Your vault is empty. Add your first record."}
-                  </p>
-                )}
-              </div>
+              <RecordQuickAccess
+                rows={favoritesOnly ? rows.filter((row) => row.favorite) : rows}
+                query={query}
+                changeQuery={setQuery}
+                ready={loadedQuery === query}
+                favoritesOnly={favoritesOnly}
+                favoritesButton={favoriteFilter}
+                changeFilter={(favorites) => {
+                  setFavoritesOnly(favorites);
+                  if (favorites && !selected?.favorite) {
+                    selection.current = "";
+                    focusRecord.current = "";
+                    setSelected(null);
+                    setEditing(false);
+                  }
+                }}
+                selected={selected?.id}
+                isReadOnly={status.readOnly}
+                busy={busy}
+                shortcutsBlocked={editing || deleting}
+                open={choose}
+              />
             </section>
             <section className="details">
               {editing ? (
@@ -650,27 +664,67 @@ export default function App() {
                         {selected.title.slice(0, 1)}
                       </span>
                       <div>
-                        <h1>{selected.title}</h1>
+                        <h1 ref={detailsHeading} tabIndex={-1}>
+                          {selected.title}
+                        </h1>
                         <p className="muted">Login record</p>
                       </div>
                     </div>
-                    {!status.readOnly && (
-                      <div className="actions">
-                        <button
-                          disabled={busy}
-                          onClick={() => setEditing(true)}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          className="danger"
-                          disabled={busy}
-                          onClick={() => setDeleting(true)}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    )}
+                    <div className="actions details-actions">
+                      <RecordIconButton
+                        className="favorite-star"
+                        icon={selected.favorite ? "favorite" : "unfavorite"}
+                        label="Favorite record"
+                        tooltip={
+                          selected.favorite
+                            ? "Remove from favorites"
+                            : "Add to favorites"
+                        }
+                        aria-pressed={Boolean(selected.favorite)}
+                        disabled={busy}
+                        onClick={() =>
+                          void perform(async () => {
+                            const favorite = (await run({
+                              kind: "set_favorite",
+                              id: selected.id,
+                              favorite: !selected.favorite,
+                            })) as boolean;
+                            setRows((current) =>
+                              current.map((row) =>
+                                row.id === selected.id
+                                  ? { ...row, favorite }
+                                  : row,
+                              ),
+                            );
+                            if (favoritesOnly && !favorite) {
+                              selection.current = "";
+                              setSelected(null);
+                              focusFavoriteFilter.current = true;
+                            } else {
+                              setSelected({ ...selected, favorite });
+                            }
+                            await reload();
+                          })
+                        }
+                      />
+                      {!status.readOnly && (
+                        <>
+                          <RecordIconButton
+                            icon="edit"
+                            label="Edit record"
+                            disabled={busy}
+                            onClick={() => setEditing(true)}
+                          />
+                          <RecordIconButton
+                            className="danger"
+                            icon="delete"
+                            label="Delete record"
+                            disabled={busy}
+                            onClick={() => setDeleting(true)}
+                          />
+                        </>
+                      )}
+                    </div>
                   </header>
                   <Details
                     key={selected.id}

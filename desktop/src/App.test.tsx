@@ -254,19 +254,33 @@ test("CRUD requires an explicit deletion confirmation and reveals passwords only
   });
   render(<App />);
   await userEvent.click(await screen.findByRole("button", { name: /Example/ }));
-  await screen.findByRole("button", { name: "Reveal password" });
+  const edit = await screen.findByRole("button", { name: "Edit record" });
+  expect(edit).toHaveAttribute("title", "Edit record");
+  await userEvent.click(edit);
+  expect(
+    screen.getByRole("heading", { name: "Edit record" }),
+  ).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  const reveal = screen.getByRole("button", { name: "Reveal password" });
+  expect(reveal).toHaveAttribute("title", "Reveal password");
   expect(screen.queryByText("hidden-test-password")).not.toBeInTheDocument();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Reveal password" }),
-  );
+  await userEvent.click(reveal);
   expect(screen.getByText("hidden-test-password")).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+  const hide = screen.getByRole("button", { name: "Hide password" });
+  expect(hide).toHaveAttribute("title", "Hide password");
+  await userEvent.click(hide);
+  expect(screen.queryByText("hidden-test-password")).not.toBeInTheDocument();
+
+  const remove = screen.getByRole("button", { name: "Delete record" });
+  expect(remove).toHaveAttribute("title", "Delete record");
+  await userEvent.click(remove);
   expect(call).not.toHaveBeenCalledWith(
     expect.objectContaining({ kind: "delete" }),
   );
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await userEvent.click(screen.getByRole("button", { name: "Delete record" }));
   await userEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
   await screen.findByText("Record deleted.");
   expect(deleted).toBe(true);
@@ -1128,4 +1142,82 @@ test("the Import tab explains why a vault set up for Wi-Fi sync is ineligible", 
   expect(
     screen.queryByRole("button", { name: "Choose CSV file…" }),
   ).not.toBeInTheDocument();
+});
+
+test("favorites filter the active search and keyboard opens and copies a record", async () => {
+  call.mockClear();
+  let rows = [
+    { id: "mail", title: "Example mail", login: "alex", favorite: true },
+    { id: "forum", title: "Example forum", login: "sample", favorite: false },
+  ];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "list")
+      return rows.filter((row) =>
+        row.title.toLowerCase().includes(String(op.query ?? "").toLowerCase()),
+      );
+    if (op.kind === "read")
+      return {
+        ...rows.find((row) => row.id === op.id),
+        password: "example-password",
+        website: "",
+        notes: "",
+        tags: [],
+        createdAt: 1,
+        modifiedAt: 1,
+      };
+    if (op.kind === "set_favorite") {
+      rows = rows.map((row) =>
+        row.id === op.id ? { ...row, favorite: Boolean(op.favorite) } : row,
+      );
+      return op.favorite;
+    }
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("button", { name: /Example forum/ });
+  await user.click(screen.getByRole("button", { name: "Favorites" }));
+  expect(
+    screen.queryByRole("button", { name: /Example forum/ }),
+  ).not.toBeInTheDocument();
+
+  await user.keyboard("{Control>}f{/Control}");
+  expect(
+    screen.getByRole("searchbox", { name: "Search records" }),
+  ).toHaveFocus();
+  await user.keyboard("forum");
+  await screen.findByText("No matching records.");
+  await user.clear(screen.getByRole("searchbox", { name: "Search records" }));
+  await screen.findByRole("button", { name: /Example mail/ });
+  await user.keyboard("{ArrowDown}{Enter}");
+  const heading = await screen.findByRole("heading", { name: "Example mail" });
+  await waitFor(() => expect(heading).toHaveFocus());
+  const copy = screen.getByRole("button", { name: "Copy username" });
+  expect(copy).toHaveAttribute("title", "Copy username");
+  const favorite = screen.getByRole("button", { name: "Favorite record" });
+  expect(favorite).toHaveAttribute("aria-pressed", "true");
+  expect(favorite).toHaveAttribute("title", "Remove from favorites");
+  for (const name of [
+    "Favorite record",
+    "Edit record",
+    "Delete record",
+    "Copy username",
+  ]) {
+    await user.tab();
+    expect(screen.getByRole("button", { name })).toHaveFocus();
+  }
+  await user.keyboard("{Enter}");
+  expect(call).toHaveBeenCalledWith({
+    kind: "copy",
+    id: "mail",
+    field: "login",
+  });
+
+  await user.click(screen.getByRole("button", { name: "Favorite record" }));
+  expect(await screen.findByText(/No favorites yet/)).toBeInTheDocument();
+  expect(
+    screen.queryByRole("heading", { name: "Example mail" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Favorites" })).toHaveFocus();
 });

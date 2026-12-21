@@ -1,4 +1,5 @@
 mod csv;
+mod favorites;
 mod vault_switch;
 
 use crate::vault_catalog::{VaultCatalog, VaultEntry};
@@ -184,6 +185,10 @@ pub(crate) enum Operation {
     Read {
         id: String,
     },
+    SetFavorite {
+        id: String,
+        favorite: bool,
+    },
     Save {
         id: Option<String>,
         record: RecordInput,
@@ -355,6 +360,7 @@ struct Data {
     generated: Option<Zeroizing<String>>,
     csv_draft: Option<crate::csv_import::Draft>,
     csv_draft_sequence: u64,
+    favorites: Option<favorites::Favorites>,
 }
 impl Data {
     fn entry(&self) -> Option<&VaultEntry> {
@@ -389,6 +395,7 @@ impl Data {
         self.recovery = None;
         self.generated = None;
         self.csv_draft = None;
+        self.favorites = None;
     }
 }
 
@@ -446,6 +453,7 @@ impl Controller {
                 generated: None,
                 csv_draft: None,
                 csv_draft_sequence: 0,
+                favorites: None,
             }),
             handoff: RwLock::new(()),
             cancellation: Mutex::new(None),
@@ -897,7 +905,17 @@ impl Controller {
             Operation::List { query } => {
                 let v = data.vault.as_ref().ok_or("Locked")?;
                 let rows = v.search(query.as_deref().unwrap_or("")).map_err(error)?;
-                Ok(Value::Array(rows.into_iter().map(summary).collect()))
+                let favorites = data.favorites().ok();
+                Ok(Value::Array(
+                    rows.into_iter()
+                        .map(|row| {
+                            let favorite = favorites.is_some_and(|ids| ids.contains(&row.id));
+                            let mut value = summary(row);
+                            value["favorite"] = json!(favorite);
+                            value
+                        })
+                        .collect(),
+                ))
             }
             Operation::Read { id: record_id } => {
                 let r = data
@@ -906,9 +924,17 @@ impl Controller {
                     .ok_or("Locked")?
                     .record(id(&record_id)?)
                     .map_err(error)?;
+                let favorite = data.favorites().is_ok_and(|ids| ids.contains(&r.id));
                 Ok(
-                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags,"createdAt":r.record.created_at,"modifiedAt":r.record.modified_at}),
+                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"favorite":favorite,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags,"createdAt":r.record.created_at,"modifiedAt":r.record.modified_at}),
                 )
+            }
+            Operation::SetFavorite {
+                id: record_id,
+                favorite,
+            } => {
+                self.set_favorite(epoch, &mut data, id(&record_id)?, favorite)?;
+                Ok(json!(favorite))
             }
             Operation::Save {
                 id: record_id,
@@ -1291,7 +1317,9 @@ mod workflow_tests {
     #[test]
     fn change_master_password_requires_confirmation_and_locks_on_success() {
         let fixture = Fixture::new();
-        drop(fixture.source());
+        let mut vault = fixture.source();
+        let record_id = hex(&vault.create_record(&record()).unwrap());
+        drop(vault);
         let controller = fixture.controller("source");
         let unlock = |password: &str| {
             controller.apply(
@@ -1312,6 +1340,16 @@ mod workflow_tests {
         };
         unlock("test password").unwrap();
         assert_eq!(controller.status()["passwordChangeAvailable"], true);
+        controller
+            .apply(
+                0,
+                Operation::SetFavorite {
+                    id: record_id,
+                    favorite: true,
+                },
+                None,
+            )
+            .unwrap();
         controller
             .apply(
                 0,
@@ -1336,6 +1374,12 @@ mod workflow_tests {
         assert_eq!(unlock("test password").unwrap_err(), "UnlockFailed");
         unlock("replacement password").unwrap();
         assert_eq!(controller.status()["lastBackupExport"], last_export);
+        assert_eq!(
+            controller
+                .apply(1, Operation::List { query: None }, None)
+                .unwrap()[0]["favorite"],
+            true
+        );
     }
 
     #[cfg(all(feature = "native", target_os = "macos"))]
@@ -1456,6 +1500,66 @@ mod workflow_tests {
         )
         .unwrap();
         (f, c)
+    }
+
+    #[test]
+    fn favorites_persist_and_failed_replacement_keeps_the_current_preference() {
+        let (f, c) = export_fixture();
+        let list = |controller: &Controller| {
+            controller
+                .apply(0, Operation::List { query: None }, None)
+                .unwrap()
+        };
+        let row = &list(&c)[0];
+        let record_id = row["id"].as_str().unwrap();
+        let set = |favorite| Operation::SetFavorite {
+            id: record_id.to_owned(),
+            favorite,
+        };
+        assert_eq!(row["favorite"], false);
+        assert_eq!(c.apply(0, set(true), None).unwrap(), true);
+        assert_eq!(list(&c)[0]["favorite"], true);
+        drop(c);
+
+        let c = f.controller("source");
+        c.apply(
+            0,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(list(&c)[0]["favorite"], true);
+        assert_eq!(
+            c.apply(
+                0,
+                Operation::Read {
+                    id: record_id.to_owned()
+                },
+                None
+            )
+            .unwrap()["favorite"],
+            true
+        );
+
+        let identity = {
+            let data = c.data.lock().unwrap();
+            Controller::vault_identity(data.vault.as_ref().unwrap()).unwrap()
+        };
+        let sidecar = f.path(&format!("favorites-{}", hex(&identity)));
+        let original = f.path("saved-favorites");
+        std::fs::rename(&sidecar, &original).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        assert_eq!(
+            c.apply(0, set(false), None).unwrap_err(),
+            "FavoritesUnavailable"
+        );
+        assert_eq!(list(&c)[0]["favorite"], true);
+        std::fs::remove_dir(&sidecar).unwrap();
+        std::fs::rename(original, sidecar).unwrap();
+        assert_eq!(c.apply(0, set(false), None).unwrap(), false);
+        assert_eq!(list(&c)[0]["favorite"], false);
     }
 
     #[test]
@@ -1600,7 +1704,7 @@ mod workflow_tests {
     }
 
     #[test]
-    fn handoff_locks_on_submission_and_isolates_records_and_export_history() {
+    fn handoff_locks_on_submission_and_isolates_records_favorites_and_export_history() {
         let f = Fixture::new();
         let legacy = f.source();
         drop(legacy);
@@ -1684,10 +1788,15 @@ mod workflow_tests {
                 .unwrap_err(),
             "Locked"
         );
-        assert_eq!(
-            c.apply(2, Operation::List { query: None }, None).unwrap()[0]["title"],
-            "Work account"
-        );
+        let work_rows = c.apply(2, Operation::List { query: None }, None).unwrap();
+        assert_eq!(work_rows[0]["title"], "Work account");
+        assert_eq!(work_rows[0]["favorite"], false);
+        let work_record_id = work_rows[0]["id"].as_str().unwrap().to_owned();
+        let favorite_work_record = || Operation::SetFavorite {
+            id: work_record_id.clone(),
+            favorite: true,
+        };
+        c.apply(2, favorite_work_record(), None).unwrap();
         c.handoff(
             2,
             op(json!({"kind":"switch_vault","id":"default","password":"test password"})),
@@ -1702,6 +1811,10 @@ mod workflow_tests {
                 .unwrap()
                 .len(),
             0
+        );
+        assert_eq!(
+            c.apply(3, favorite_work_record(), None).unwrap_err(),
+            "NotFound"
         );
         drop(c);
 
@@ -1727,6 +1840,10 @@ mod workflow_tests {
         .unwrap();
         assert_eq!(c.status()["vaultId"], work_id);
         assert_eq!(c.status()["vaults"][1]["missing"], false);
+        assert_eq!(
+            c.apply(1, Operation::List { query: None }, None).unwrap()[0]["favorite"],
+            true
+        );
     }
 
     #[test]
