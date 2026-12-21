@@ -27,7 +27,7 @@ function button(text, handler, primary = false) {
   element.type = "button";
   if (primary) element.className = "primary";
   if (typeof text === "string") element.textContent = text;
-  else element.append(text);
+  else element.append(...text);
   element.addEventListener("click", (event) => {
     if (!event.isTrusted || running) return;
     void run(handler);
