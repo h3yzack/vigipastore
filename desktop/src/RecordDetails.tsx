@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { VaultRecord } from "./types";
 import LocalDateTime from "./LocalDateTime";
 import RecordIconButton from "./RecordIconButton";
+import { passwordDateLabel } from "./passwordDate";
 
 export default function Details({
   record,
@@ -70,6 +71,18 @@ export default function Details({
             <LocalDateTime value={record.modifiedAt} />
           </dd>
         </div>
+        {record.password && (
+          <div>
+            <dt>{passwordDateLabel(record.passwordDate)}</dt>
+            <dd>
+              {record.passwordDate ? (
+                <LocalDateTime value={record.passwordDate.at} />
+              ) : (
+                "Unknown"
+              )}
+            </dd>
+          </div>
+        )}
       </dl>
     </div>
   );

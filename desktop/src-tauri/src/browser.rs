@@ -535,6 +535,7 @@ mod tests {
                 tags: vec![],
                 created_at: 1,
                 modified_at: 1,
+                password_date: None,
             })
             .unwrap();
         drop(vault);

@@ -2,7 +2,7 @@ pub use crate::storage::CancellationToken;
 use crate::{
     storage::{self, Snapshot, Storage, TABLES},
     tracking::{self, LocalTracking, VerifiedHistory},
-    Error, KdfParams, LockedVault, Record, Result, UnlockedVault,
+    Error, KdfParams, LockedVault, PasswordDate, Record, Result, UnlockedVault,
 };
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -893,6 +893,7 @@ impl Vault {
             let mut record = record.clone();
             record.created_at = timestamp;
             record.modified_at = timestamp;
+            record.password_date = None;
             let mut created = None;
             for _ in 0..8 {
                 op.check()?;
@@ -1106,6 +1107,7 @@ impl Vault {
                 }
                 record.created_at = now;
                 record.modified_at = now;
+                record.password_date = None;
                 let mut created = None;
                 for _ in 0..8 {
                     op.check()?;
@@ -1132,7 +1134,8 @@ impl Vault {
                     .rows
                     .binary_search_by_key(&id, |r| r.id)
                     .map_err(|_| Error::NotFound)?;
-                if existing[position].same_content(record) {
+                let previous = &existing[position];
+                if previous.same_content(record) {
                     op.check()?;
                     return Ok(Some(id));
                 }
@@ -1141,8 +1144,17 @@ impl Vault {
                 if now > crate::format::MAX_TIMESTAMP_MS {
                     return Err(Error::ClockUnavailable);
                 }
-                record.created_at = existing[position].created_at;
+                record.created_at = previous.created_at;
                 record.modified_at = now;
+                record.password_date = if record.password.is_empty() {
+                    None
+                } else if record.password == previous.password {
+                    previous.password_date
+                } else if previous.password.is_empty() {
+                    Some(PasswordDate::TrackedSince(now))
+                } else {
+                    Some(PasswordDate::Updated(now))
+                };
                 snapshot.rows[position] = session.encrypt_record_with_id(id, &record)?;
                 id
             }
@@ -1351,6 +1363,7 @@ mod tests {
         Record {
             created_at: 1700000000000,
             modified_at: 1700000000123,
+            password_date: None,
             login: String::new(),
             notes: String::new(),
             password: String::new(),
@@ -1399,6 +1412,64 @@ mod tests {
 
         vault.lock();
         assert!(matches!(vault.reused_password_groups(), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn password_dates_follow_exact_changes_and_clear_when_the_password_is_removed() {
+        let fixture = Fixture::new();
+        let mut vault = fixture.vault();
+        let mut input = record("login with no password");
+        input.password_date = Some(PasswordDate::Updated(9));
+        let id = vault
+            .change_with_clock(Change::Create(&input), || Ok(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(vault.record(id).unwrap().record.saved_password_date(), None);
+        input.password = "case sensitive".into();
+        vault
+            .change_with_clock(Change::Update(id, &input), || Ok(20))
+            .unwrap();
+        assert_eq!(
+            vault.record(id).unwrap().record.password_date,
+            Some(PasswordDate::TrackedSince(20))
+        );
+        input.title = "renamed".into();
+        vault
+            .change_with_clock(Change::Update(id, &input), || Ok(30))
+            .unwrap();
+        assert_eq!(
+            vault.record(id).unwrap().record.password_date,
+            Some(PasswordDate::TrackedSince(20))
+        );
+        vault
+            .change_with_clock(Change::Update(id, &input), || {
+                panic!("same content changed its date")
+            })
+            .unwrap();
+        input.password = "Case sensitive".into();
+        vault.storage.db.commit_hook(Some(|| true)).unwrap();
+        assert!(vault
+            .change_with_clock(Change::Update(id, &input), || Ok(39))
+            .is_err());
+        vault.storage.db.commit_hook(None::<fn() -> bool>).unwrap();
+        let unchanged = vault.record(id).unwrap().record;
+        assert_eq!(unchanged.password, "case sensitive");
+        assert_eq!(
+            unchanged.password_date,
+            Some(PasswordDate::TrackedSince(20))
+        );
+        vault
+            .change_with_clock(Change::Update(id, &input), || Ok(40))
+            .unwrap();
+        assert_eq!(
+            vault.record(id).unwrap().record.password_date,
+            Some(PasswordDate::Updated(40))
+        );
+        input.password.clear();
+        vault
+            .change_with_clock(Change::Update(id, &input), || Ok(50))
+            .unwrap();
+        assert_eq!(vault.record(id).unwrap().record.password_date, None);
     }
 
     #[test]

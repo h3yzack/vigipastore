@@ -373,6 +373,18 @@ version 2 vault for device transfer upgrades its database to schema version 3.
 Earlier development formats require a fresh vault. Editable IPC inputs reject
 creation/modification timestamps.
 
+**Password Health → Password age** lists records with saved passwords and can
+sort them by date. **Tracked since** uses the record's known creation or import
+date, or the date a password was first added to an otherwise blank record.
+**Saved password updated** records when VigiPastore observed a replacement.
+The same date appears in the record details. These dates describe the saved copy
+and do not act as expiration alerts.
+
+Backup, restore and Wi-Fi sync preserve the date with its saved password. Update
+both devices before pairing, transferring or syncing with builds that support
+password dates. Existing pairings resume with updated builds. Keep an earlier
+encrypted backup if you need to return to a build that predates password dates.
+
 ## Pair a Device
 
 Unlock the macOS vault and open **Settings → Devices**. Choose **Pair a

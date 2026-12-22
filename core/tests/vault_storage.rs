@@ -38,6 +38,7 @@ fn record(title: &str) -> Record {
     Record {
         created_at: 1700000000000,
         modified_at: 1700000000123,
+        password_date: None,
         title: title.into(),
         login: "SENTINEL-login-61c187".into(),
         password: "SENTINEL-password-8ad3b2".into(),

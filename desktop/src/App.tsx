@@ -939,7 +939,8 @@ export default function App() {
           </>
         ) : page === "password-health" ? (
           <PasswordHealthPanel
-            key={`${status.vaultId}-${status.epoch}-${syncRevision}`}
+            key={`${status.vaultId}-${status.epoch}`}
+            syncRevision={syncRevision}
             busy={busy}
             run={run}
             onLocked={report}

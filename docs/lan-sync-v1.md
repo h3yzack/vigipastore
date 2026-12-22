@@ -25,7 +25,10 @@ Any authorized peer can exchange edits directly with another authorized peer.
   pinned during initial pairing and never changes within a group.
 - Use TLS 1.3 with a maintained TLS implementation, mandatory proof of
   possession, no early data, resumption, or protocol downgrade. Use separate
-  ALPN identifiers `vpg-pair/1` and `vpg-sync/1`. Validate certificate structure,
+  ALPN identifiers `vpg-pair/2` and `vpg-sync/2` for builds supporting encrypted
+  password dates. Both devices must update before connecting. Existing pairing
+  identities and membership remain valid. Peers advertising the older ALPNs
+  are rejected before record exchange. Validate certificate structure,
   expiry, key usage, and the exact SHA-256 of the leaf certificate's DER SPKI.
   Use one self-signed Ed25519 leaf per TLS identity. Verify its self-signature
   and the handshake CertificateVerify. Public CA trust, common names,

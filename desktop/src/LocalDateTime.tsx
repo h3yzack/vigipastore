@@ -1,10 +1,16 @@
-export default function LocalDateTime({ value }: { value: number }) {
+export default function LocalDateTime({
+  value,
+  dateOnly = false,
+}: {
+  value: number;
+  dateOnly?: boolean;
+}) {
   const date = new Date(value);
   return (
     <time dateTime={date.toISOString()}>
       {new Intl.DateTimeFormat(undefined, {
         dateStyle: "medium",
-        timeStyle: "long",
+        timeStyle: dateOnly ? undefined : "long",
       }).format(date)}
     </time>
   );

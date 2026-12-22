@@ -982,6 +982,64 @@ dialog::backdrop {
   height: 14px;
   color: #497654;
 }
+.password-age-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.password-age-header label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.password-age-header select {
+  font: inherit;
+  color: #253b2b;
+  background: #fff;
+  border: 1px solid #c7cec8;
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.password-age-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0 20px 10px;
+}
+.password-age-rows li + li {
+  border-top: 1px solid #edf0eb;
+}
+.password-age-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(130px, 190px) auto;
+}
+.password-age-date {
+  display: grid;
+  gap: 3px;
+}
+.password-age-date time {
+  font-weight: 500;
+  color: #202a24;
+}
+.password-age-unknown {
+  border-top: 1px solid #dde2db;
+  margin: 0;
+  padding: 12px 20px 0;
+  color: #526256;
+  font-size: 13px;
+}
+.password-age-feedback {
+  margin: 0;
+  padding: 0 20px 20px;
+}
+@media (max-width: 950px) {
+  .password-age-row {
+    grid-template-columns: minmax(0, 1fr) minmax(110px, 150px) auto;
+    gap: 9px;
+  }
+}
 .timeout-control {
   display: flex;
   flex-wrap: wrap;

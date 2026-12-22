@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use vigipastore_core::{Error, KdfParams, Record, Result, TrackingCheckpoint, Vault};
+use vigipastore_core::{Error, KdfParams, PasswordDate, Record, Result, TrackingCheckpoint, Vault};
 use vigipastore_pairing::{
     decode_bootstrap, envelope_hash, AdministratorState, DeviceKeys, Grant, Group, Membership,
 };
@@ -150,6 +150,7 @@ fn example(title: &str) -> Record {
         tags: Vec::new(),
         created_at: 0,
         modified_at: 0,
+        password_date: None,
     }
 }
 
@@ -446,7 +447,12 @@ fn concurrent_edits_survive_reopen_and_require_explicit_resolution() {
         .source
         .update_record(id, &example("desktop version"))
         .unwrap();
-    phone.update_record(id, &example("phone version")).unwrap();
+    let mut phone_edit = example("phone version");
+    phone_edit.password = "dummy replacement from phone".into();
+    phone.update_record(id, &phone_edit).unwrap();
+    let local_phone_record = phone.record(id).unwrap().record;
+    let phone_date = Some(PasswordDate::Updated(local_phone_record.modified_at));
+    assert_eq!(local_phone_record.password_date, phone_date);
 
     let mac_entry = fixture.source.sync_entry(admin, 2).unwrap();
     let phone_entry = phone.sync_entry(phone_origin, 1).unwrap();
@@ -482,6 +488,16 @@ fn concurrent_edits_survive_reopen_and_require_explicit_resolution() {
         .find(|version| version.change.0 == phone_origin)
         .unwrap();
     assert_eq!(selected.record.as_ref().unwrap().title, "phone version");
+    assert_eq!(selected.record.as_ref().unwrap().password_date, phone_date);
+    let desktop = conflict
+        .iter()
+        .find(|version| version.change.0 == admin)
+        .unwrap();
+    let desktop_record = desktop.record.as_ref().unwrap();
+    assert_eq!(
+        desktop_record.saved_password_date(),
+        Some(PasswordDate::TrackedSince(desktop_record.created_at))
+    );
     assert_eq!(
         fixture
             .source
@@ -499,6 +515,11 @@ fn concurrent_edits_survive_reopen_and_require_explicit_resolution() {
     let resolution = fixture.source.sync_entry(admin, 3).unwrap();
     assert_eq!(phone.sync_receive(&[resolution]).unwrap(), 1);
     assert_eq!(phone.record(id).unwrap().record.title, "phone version");
+    for vault in [&fixture.source, &phone] {
+        let resolved = vault.record(id).unwrap().record;
+        assert_eq!(resolved.password, phone_edit.password);
+        assert_eq!(resolved.password_date, phone_date);
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use std::{fs, path::PathBuf};
-use vigipastore_core::{Error, Header, Record, RecoveredVault, Vault};
+use vigipastore_core::{Error, Header, PasswordDate, Record, RecoveredVault, Vault};
 
 fn dated_json() -> String {
     r#"{"created_at":1700000000000,"login":"","modified_at":1700000000123,"notes":"","password":"","tags":[],"title":"Example","website":""}"#.into()
@@ -36,6 +36,57 @@ fn timestamp_record_encoding_is_canonical_and_strictly_bounded() {
     let duplicate = good.replace("\"created_at\":", "\"created_at\":1,\"created_at\":");
     assert!(Record::parse(duplicate.as_bytes()).is_err());
     assert!(Record::parse(good.replace("\"created_at\":1700000000000,", "").as_bytes()).is_err());
+}
+
+#[test]
+fn password_date_extension_preserves_the_legacy_record_and_rejects_malformed_values() {
+    let legacy = dated_json().replace(r#""password":"""#, r#""password":"demo""#);
+    let parsed = Record::parse(legacy.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.saved_password_date(),
+        Some(PasswordDate::TrackedSince(1700000000000))
+    );
+    assert_eq!(
+        parsed.canonical_bytes().unwrap().as_slice(),
+        legacy.as_bytes()
+    );
+    let unknown = legacy.replace("1700000000000", "0");
+    assert_eq!(
+        Record::parse(unknown.as_bytes())
+            .unwrap()
+            .saved_password_date(),
+        None
+    );
+
+    let with_date =
+        |field: &str| legacy.replace(r#""tags":"#, &format!(r#""password_date":{field},"tags":"#));
+    let extended = with_date("[1,1700000000123]");
+    let parsed = Record::parse(extended.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.saved_password_date(),
+        Some(PasswordDate::Updated(1700000000123))
+    );
+    assert_eq!(
+        parsed.canonical_bytes().unwrap().as_slice(),
+        extended.as_bytes()
+    );
+    for malformed in [
+        "null",
+        "[2,10]",
+        "[1,-1]",
+        "[1,1.0]",
+        "[1,253402300800000]",
+        "[1]",
+        "[1,1,2]",
+    ] {
+        assert!(Record::parse(with_date(malformed).as_bytes()).is_err());
+    }
+    assert!(Record::parse(
+        extended
+            .replace(r#""password":"demo""#, r#""password":"""#)
+            .as_bytes()
+    )
+    .is_err());
 }
 
 struct Files(PathBuf);

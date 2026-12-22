@@ -652,7 +652,7 @@ mod tests {
         net::{TcpListener, UdpSocket},
         sync::{Arc, Mutex},
     };
-    use vigipastore_core::{KdfParams, Record, RecoveredVault, Vault};
+    use vigipastore_core::{KdfParams, PasswordDate, Record, RecoveredVault, Vault};
     use vigipastore_pairing::{
         enroll_on_mac, envelope_hash, send_requested_transfer, serve_membership, sync_on_mac,
         AdministratorState, Channel, Cursor, DeviceKeys, Enrollment, Grant, Invitation, Revoke,
@@ -808,9 +808,24 @@ mod tests {
                 tags: Vec::new(),
                 created_at: 0,
                 modified_at: 0,
+                password_date: None,
             })
             .unwrap();
+        let mut seeded = vault.record(id).unwrap().record;
+        seeded.password = "desktop replacement before transfer".into();
+        vault.update_record(id, &seeded).unwrap();
         let before = vault.record(id).unwrap().record;
+        let seed_date = Some(PasswordDate::Updated(before.modified_at));
+        let read_password_date = |mobile: &MobileVault, id| {
+            mobile
+                .with_records(|vault| {
+                    vault
+                        .record(id)
+                        .map(|row| row.record.password_date)
+                        .map_err(Into::into)
+                })
+                .unwrap()
+        };
         let envelope = vault.authenticated_envelope().unwrap();
         let admin = AdministratorState::create(
             envelope.header().vault_id(),
@@ -985,6 +1000,7 @@ mod tests {
         assert_eq!(before.password, after.fields.password);
         assert_eq!(before.created_at as i64, after.created_at);
         assert_eq!(before.modified_at as i64, after.modified_at);
+        assert_eq!(read_password_date(&imported, record_id), seed_date);
         assert!(imported.delete_record(id.clone()).is_err());
 
         imported.lock();
@@ -995,11 +1011,15 @@ mod tests {
                 Some(id.clone()),
                 RecordInput {
                     title: "Edited offline".into(),
+                    password: "phone replacement while offline".into(),
                     ..after.fields
                 },
             )
             .unwrap();
         assert_eq!(updated, id);
+        let edited = imported.read_record(id.clone()).unwrap();
+        let phone_date = Some(PasswordDate::Updated(edited.modified_at as u64));
+        assert_eq!(read_password_date(&imported, record_id), phone_date);
         imported.lock();
         assert!(matches!(unlock(Some(protected.read())), Outcome::Unlocked));
         assert!(!imported.is_read_only());
@@ -1083,6 +1103,9 @@ mod tests {
             vault.record(record_id).unwrap().record.title,
             "Edited offline"
         );
+        let resolved = vault.record(record_id).unwrap().record;
+        assert_eq!(resolved.password, "phone replacement while offline");
+        assert_eq!(resolved.password_date, phone_date);
         assert!(vault.sync_status().unwrap().conflicts.is_empty());
         assert_eq!(imported.sync_status().unwrap().unwrap().pending, 0);
 
@@ -1420,6 +1443,8 @@ mod tests {
                 .title,
             "Local edit after last sync"
         );
+        let recovered_id = crate::records::decode_id(&imported[0]).unwrap();
+        assert_eq!(read_password_date(&resumed, recovered_id), phone_date);
         archive.lock_archive();
         assert_eq!(
             vault.record(record_id).unwrap().record.title,
@@ -1447,5 +1472,6 @@ mod tests {
             restored.list_records(String::new()).unwrap()[0].title,
             "Example record"
         );
+        assert_eq!(read_password_date(&restored, record_id), seed_date);
     }
 }

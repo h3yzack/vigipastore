@@ -160,6 +160,7 @@ fn to_record(columns: [&str; 5], order: [usize; 5]) -> Result<Record, &'static s
         tags: Vec::new(),
         created_at: 0,
         modified_at: 0,
+        password_date: None,
     };
     record.canonical_bytes().map_err(|_| "RecordTooLarge")?;
     Ok(record)
