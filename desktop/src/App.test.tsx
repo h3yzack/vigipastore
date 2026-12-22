@@ -332,6 +332,78 @@ test("generator sends configurable length and classes to Rust and copies through
     field: "generated",
   });
 });
+test("the desktop generator preserves both modes and copies only the current result", async () => {
+  let locked = false;
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked };
+    if (op.kind === "list") return [];
+    if (op.kind === "generate") return "Ab12!xyz";
+    if (op.kind === "generate_passphrase") return "maple orbit river pencil";
+    if (op.kind === "lock") locked = true;
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(
+    await screen.findByRole("button", { name: "Password generator" }),
+  );
+  expect(screen.getByRole("button", { name: "Password" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await user.clear(screen.getByLabelText("Length"));
+  await user.type(screen.getByLabelText("Length"), "8");
+  await user.click(screen.getByRole("button", { name: "Generate password" }));
+  await screen.findByLabelText("Generated password");
+
+  await user.click(screen.getByRole("button", { name: "Passphrase" }));
+  expect(
+    screen.queryByRole("button", { name: "Copy generated password" }),
+  ).not.toBeInTheDocument();
+  const wordCount = screen.getByRole("spinbutton", { name: "Word count" });
+  expect(wordCount).toHaveValue(6);
+  expect(screen.getByLabelText("Separator")).toHaveValue("-");
+  await user.clear(wordCount);
+  await user.type(wordCount, "4");
+  await user.selectOptions(screen.getByLabelText("Separator"), " ");
+  await user.click(screen.getByRole("button", { name: "Generate passphrase" }));
+  expect(
+    await screen.findByLabelText("Generated passphrase"),
+  ).toHaveTextContent("maple orbit river pencil");
+  expect(call).toHaveBeenCalledWith({
+    kind: "generate_passphrase",
+    word_count: 4,
+    separator: " ",
+  });
+  await user.click(
+    screen.getByRole("button", { name: "Copy generated passphrase" }),
+  );
+  expect(call).toHaveBeenCalledWith({
+    kind: "copy",
+    id: null,
+    field: "generated",
+  });
+  expect(
+    await screen.findByText("Copied. Clears after 30 seconds if unchanged."),
+  ).toBeVisible();
+
+  await user.click(screen.getByRole("button", { name: "Password" }));
+  expect(screen.getByLabelText("Length")).toHaveValue(8);
+  await user.click(screen.getByRole("button", { name: "Passphrase" }));
+  expect(screen.getByRole("spinbutton", { name: "Word count" })).toHaveValue(4);
+  expect(screen.getByLabelText("Separator")).toHaveValue(" ");
+  expect(
+    screen.queryByLabelText("Generated passphrase"),
+  ).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Generate passphrase" }));
+  await screen.findByLabelText("Generated passphrase");
+  await user.click(screen.getByRole("button", { name: "Lock vault" }));
+  await screen.findByRole("button", { name: "Unlock vault" });
+  expect(
+    screen.queryByText("maple orbit river pencil"),
+  ).not.toBeInTheDocument();
+});
+
 test("clean installation recovery requires explicit activation after verification", async () => {
   let exists = false;
   call.mockImplementation(async (op) => {
