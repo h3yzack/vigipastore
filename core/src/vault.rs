@@ -33,6 +33,12 @@ pub struct StoredRecord {
     pub record: Record,
 }
 
+/// Record metadata safe to return from a password reuse report.
+pub struct PasswordReuseEntry {
+    pub id: [u8; 16],
+    pub title: String,
+}
+
 impl std::fmt::Debug for Vault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Vault([REDACTED])")
@@ -416,6 +422,40 @@ impl Vault {
         }
         op.check()?;
         Ok(output)
+    }
+
+    pub fn reused_password_groups(&self) -> Result<Vec<Vec<PasswordReuseEntry>>> {
+        let mut records = self.records()?;
+        let operation = self.storage.operation()?;
+        records.retain(|row| !row.record.password.is_empty());
+        records.sort_unstable_by(|left, right| left.record.password.cmp(&right.record.password));
+
+        let mut groups = Vec::new();
+        for matching in
+            records.chunk_by(|left, right| left.record.password == right.record.password)
+        {
+            operation.check()?;
+            if matching.len() < 2 {
+                continue;
+            }
+            let mut group: Vec<_> = matching
+                .iter()
+                .map(|row| PasswordReuseEntry {
+                    id: row.id,
+                    title: row.record.title.clone(),
+                })
+                .collect();
+            group.sort_unstable_by(|left, right| {
+                (&left.title, left.id).cmp(&(&right.title, right.id))
+            });
+            groups.push(group);
+        }
+        // Never expose the internal order of the compared password values.
+        groups.sort_unstable_by(|left, right| {
+            (&left[0].title, left[0].id).cmp(&(&right[0].title, right[0].id))
+        });
+        operation.check()?;
+        Ok(groups)
     }
 
     pub fn record(&self, id: [u8; 16]) -> Result<StoredRecord> {
@@ -1318,6 +1358,47 @@ mod tests {
             title: title.into(),
             website: String::new(),
         }
+    }
+
+    #[test]
+    fn password_reuse_groups_exact_nonempty_matches_and_reflects_edits() {
+        let fixture = Fixture::new();
+        let mut vault = fixture.vault();
+        let mut add = |title: &str, password: &str| {
+            let mut input = record(title);
+            input.password = password.into();
+            vault.create_record(&input).unwrap()
+        };
+        let second = add("Photo library", "demo-a");
+        let first = add("Personal email", "demo-a");
+        let third = add("Bookstore", "demo-z");
+        let fourth = add("Travel rewards", "demo-z");
+        add("Different case", "DEMO-A");
+        add("Leading space", " demo-a");
+        add("Trailing space", "demo-a ");
+        add("Empty one", "");
+        add("Empty two", "");
+
+        let group_ids = |vault: &Vault| {
+            vault
+                .reused_password_groups()
+                .unwrap()
+                .into_iter()
+                .map(|group| group.into_iter().map(|row| row.id).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            group_ids(&vault),
+            vec![vec![third, fourth], vec![first, second]]
+        );
+
+        let mut edited = record("Personal email");
+        edited.password = "replacement".into();
+        vault.update_record(first, &edited).unwrap();
+        assert_eq!(group_ids(&vault), vec![vec![third, fourth]]);
+
+        vault.lock();
+        assert!(matches!(vault.reused_password_groups(), Err(Error::Locked)));
     }
 
     #[test]

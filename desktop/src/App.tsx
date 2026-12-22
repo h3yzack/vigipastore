@@ -6,6 +6,7 @@ import Backup from "./RecoveryPanel";
 import { useBackupReminderDue } from "./BackupReminderSettings";
 import CsvImportPanel from "./CsvImportPanel";
 import Generator from "./GeneratorPanel";
+import PasswordHealthPanel from "./PasswordHealthPanel";
 import Details from "./RecordDetails";
 import RecordIconButton from "./RecordIconButton";
 import RecordQuickAccess from "./RecordQuickAccess";
@@ -356,7 +357,7 @@ export default function App() {
       focusBackupExport.current = false;
     }
   }, [page, settingsSection]);
-  const choose = (row: Summary, fromKeyboard: boolean) => {
+  const choose = (row: Pick<Summary, "id">, fromKeyboard: boolean) => {
     focusRecord.current = fromKeyboard ? row.id : "";
     selection.current = row.id;
     setSelected(null);
@@ -542,6 +543,7 @@ export default function App() {
             {[
               ["records", "All records"],
               ["generator", "Password generator"],
+              ["password-health", "Password Health"],
               ["settings", "Settings"],
             ].map(([key, label]) => (
               <button
@@ -880,6 +882,18 @@ export default function App() {
               )}
             </section>
           </>
+        ) : page === "password-health" ? (
+          <PasswordHealthPanel
+            key={`${status.vaultId}-${status.epoch}-${syncRevision}`}
+            busy={busy}
+            run={run}
+            onLocked={report}
+            open={(row) => {
+              navigate("records");
+              setQuery("");
+              choose(row, true);
+            }}
+          />
         ) : page === "generator" ? (
           <Generator
             key={revision.current}

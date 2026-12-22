@@ -790,6 +790,65 @@ dialog::backdrop {
 .settings-card form {
   max-width: 460px;
 }
+.health-intro {
+  margin: 0 0 24px;
+}
+.health-report {
+  padding: 0;
+  overflow: hidden;
+}
+.health-report > header {
+  padding: 20px;
+}
+.health-report > header p {
+  margin: 0;
+}
+.health-report > header button {
+  margin-top: 12px;
+}
+.health-group {
+  padding: 10px 20px 8px;
+  border-top: 1px solid #dde2db;
+}
+.health-group h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 5px 0 6px;
+  color: #526256;
+}
+.health-group ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.health-group li + li {
+  border-top: 1px solid #edf0eb;
+}
+.health-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 16px;
+  padding: 12px 9px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.health-row strong {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.health-row span {
+  flex-shrink: 0;
+  color: #526256;
+}
+.health-row svg {
+  flex: 0 0 14px;
+  height: 14px;
+  color: #497654;
+}
 .timeout-control {
   display: flex;
   flex-wrap: wrap;
