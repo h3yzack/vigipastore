@@ -117,6 +117,9 @@ export default function App() {
     [query, setQuery] = useState(""),
     [loadedQuery, setLoadedQuery] = useState<string | null>(null),
     [favoritesOnly, setFavoritesOnly] = useState(false),
+    [tagOptions, setTagOptions] = useState<string[]>([]),
+    [activeTag, setActiveTag] = useState(""),
+    [tagRevision, setTagRevision] = useState(0),
     [selected, setSelected] = useState<VaultRecord | null>(null),
     [editing, setEditing] = useState(false),
     [deleting, setDeleting] = useState(false),
@@ -185,6 +188,8 @@ export default function App() {
     setQuery("");
     setLoadedQuery(null);
     setFavoritesOnly(false);
+    setTagOptions([]);
+    setActiveTag("");
     focusRecord.current = "";
     focusFavoriteFilter.current = false;
     focusBackupExport.current = false;
@@ -216,6 +221,12 @@ export default function App() {
       if (version === revision.current && next) setStatus(next);
     }
     if (version !== revision.current) throw "Cancelled";
+    if (
+      ["save", "delete", "recovery_import", "csv_commit"].includes(
+        operation.kind,
+      )
+    )
+      setTagRevision((value) => value + 1);
     return value;
   }, []);
   const refreshStatus = useCallback(async () => {
@@ -338,6 +349,40 @@ export default function App() {
     creatingVault,
   ]);
   useEffect(() => {
+    if (
+      status?.locked !== false ||
+      vaultPrompt ||
+      creatingVault ||
+      page !== "records"
+    )
+      return;
+    let current = true;
+    void run({ kind: "list_tags" })
+      .then((value) => {
+        if (!current) return;
+        const next = (value as string[] | null) ?? [];
+        setTagOptions(next);
+        setActiveTag((tag) => (next.includes(tag) ? tag : ""));
+      })
+      .catch((error) => {
+        if (current && error !== "Cancelled") report(error);
+      });
+    return () => {
+      current = false;
+    };
+  }, [
+    status?.locked,
+    status?.vaultId,
+    status?.epoch,
+    vaultPrompt,
+    creatingVault,
+    page,
+    run,
+    report,
+    tagRevision,
+    syncRevision,
+  ]);
+  useEffect(() => {
     if (selected && focusRecord.current === selected.id) {
       detailsHeading.current?.focus();
       focusRecord.current = "";
@@ -409,6 +454,8 @@ export default function App() {
     setSelected(null);
     setRows([]);
     setLoadedQuery(null);
+    setTagOptions([]);
+    setActiveTag("");
     focusRecord.current = "";
     setEditing(false);
     setDeleting(false);
@@ -740,12 +787,19 @@ export default function App() {
                 )
               )}
               <RecordQuickAccess
-                rows={favoritesOnly ? rows.filter((row) => row.favorite) : rows}
+                rows={rows.filter(
+                  (row) =>
+                    (!favoritesOnly || row.favorite) &&
+                    (!activeTag || row.tags?.includes(activeTag)),
+                )}
                 query={query}
                 changeQuery={setQuery}
                 ready={loadedQuery === query}
                 favoritesOnly={favoritesOnly}
                 favoritesButton={favoriteFilter}
+                tagOptions={tagOptions}
+                activeTag={activeTag}
+                changeTag={setActiveTag}
                 changeFilter={(favorites) => {
                   setFavoritesOnly(favorites);
                   if (favorites && !selected?.favorite) {
@@ -767,6 +821,7 @@ export default function App() {
                 <RecordForm
                   key={selected?.id ?? "new"}
                   initial={selected ?? emptyRecord}
+                  tagOptions={tagOptions}
                   busy={busy}
                   onCancel={() => setEditing(false)}
                   onSave={(record) =>
@@ -891,6 +946,7 @@ export default function App() {
             open={(row) => {
               navigate("records");
               setQuery("");
+              setActiveTag("");
               choose(row, true);
             }}
           />

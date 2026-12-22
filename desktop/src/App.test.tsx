@@ -390,7 +390,7 @@ test("record form sends title, optional fields and tags without losing Unicode",
   );
   await userEvent.type(screen.getByLabelText("Title"), "家");
   await userEvent.type(
-    screen.getByLabelText("Tags, separated by commas"),
+    screen.getByRole("combobox", { name: "Tags" }),
     "Personal, 家",
   );
   await userEvent.click(screen.getByRole("button", { name: "Save record" }));
@@ -407,6 +407,174 @@ test("record form sends title, optional fields and tags without losing Unicode",
       tags: ["Personal", "家"],
     },
   });
+});
+
+test("tag filtering combines with Favorites and search and can be cleared independently", async () => {
+  const taggedRows = [
+    {
+      id: "one",
+      title: "Work email",
+      login: "alex",
+      favorite: true,
+      tags: ["仕事"],
+    },
+    {
+      id: "two",
+      title: "Work notes",
+      login: "",
+      favorite: false,
+      tags: ["仕事"],
+    },
+    {
+      id: "three",
+      title: "Work calendar",
+      login: "",
+      favorite: true,
+      tags: ["Personal"],
+    },
+    {
+      id: "four",
+      title: "Photo library",
+      login: "",
+      favorite: true,
+      tags: ["仕事"],
+    },
+  ];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "list_tags") return ["Personal", "仕事"];
+    if (op.kind === "list") {
+      const query = String(op.query).toLowerCase();
+      return taggedRows.filter((row) =>
+        row.title.toLowerCase().includes(query),
+      );
+    }
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const filter = await screen.findByRole("combobox", { name: "Filter by tag" });
+  await user.click(screen.getByRole("button", { name: "Favorites" }));
+  await user.selectOptions(filter, "仕事");
+  await user.type(
+    screen.getByRole("searchbox", { name: "Search records" }),
+    "Work",
+  );
+  expect(
+    await screen.findByRole("button", { name: /Work email/ }),
+  ).toBeVisible();
+  for (const title of ["Work notes", "Work calendar", "Photo library"])
+    expect(
+      screen.queryByRole("button", { name: new RegExp(title) }),
+    ).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "Clear tag" }));
+  expect(filter).toHaveValue("");
+  expect(filter).toHaveFocus();
+  expect(screen.getByRole("button", { name: "Favorites" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(screen.getByRole("searchbox", { name: "Search records" })).toHaveValue(
+    "Work",
+  );
+  expect(screen.getByRole("button", { name: /Work calendar/ })).toBeVisible();
+  expect(screen.getByRole("option", { name: "仕事" })).toBeInTheDocument();
+});
+
+test("a pending old vault's tags cannot populate the new vault or its editor", async () => {
+  let active = "personal";
+  let started = 0;
+  let resolveOld: (value: string[]) => void = () => {};
+  const vaults = [
+    { id: "personal", name: "My vault" },
+    { id: "work", name: "Work vault" },
+  ];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status")
+      return {
+        ...status,
+        locked: false,
+        vaultId: active,
+        vaults,
+        vaultName: vaults.find((vault) => vault.id === active)?.name,
+      };
+    if (op.kind === "list") return [];
+    if (op.kind === "list_tags") {
+      if (active === "work") return ["Workspace"];
+      if (started++ === 0) return ["Private"];
+      return new Promise<string[]>((resolve) => {
+        resolveOld = resolve;
+      });
+    }
+    if (op.kind === "switch_vault") active = String(op.id);
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.selectOptions(
+    await screen.findByRole("combobox", { name: "Filter by tag" }),
+    "Private",
+  );
+  await user.click(screen.getByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: /All records/ }));
+  await waitFor(() => expect(started).toBe(2));
+  await user.click(screen.getByRole("button", { name: /Switch vault/ }));
+  await user.click(screen.getByRole("button", { name: "Work vault" }));
+  await user.type(screen.getByLabelText("Master password"), "dummy password");
+  await user.click(screen.getByRole("button", { name: "Unlock vault" }));
+  await screen.findByRole("option", { name: "Workspace" });
+  await act(async () => resolveOld(["Private", "Prior vault only"]));
+  expect(screen.getByRole("combobox", { name: "Filter by tag" })).toHaveValue(
+    "",
+  );
+  expect(
+    screen.queryByRole("option", { name: "Private" }),
+  ).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "+ New record" }));
+  await user.type(screen.getByRole("combobox", { name: "Tags" }), "w");
+  expect(
+    within(screen.getByRole("listbox", { name: "Tag suggestions" })).getByRole(
+      "option",
+      { name: "Workspace" },
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText("Prior vault only")).not.toBeInTheDocument();
+});
+
+test("a tag catalog refresh clears a vanished filter without discarding an editor draft", async () => {
+  let sync: () => void = () => {};
+  vi.mocked(onVaultSynced).mockImplementation(async (callback) => {
+    sync = callback;
+    return () => {};
+  });
+  let tags = ["Old tag"];
+  call.mockImplementation(async (op) => {
+    if (op.kind === "status") return { ...status, locked: false };
+    if (op.kind === "list_tags") return tags;
+    if (op.kind === "list") return [];
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const filter = await screen.findByRole("combobox", { name: "Filter by tag" });
+  await user.selectOptions(filter, "Old tag");
+  await user.click(screen.getByRole("button", { name: "+ New record" }));
+  await user.type(screen.getByLabelText("Title"), "Draft title");
+  const field = screen.getByRole("combobox", { name: "Tags" });
+  await user.type(field, "New");
+
+  tags = ["New tag"];
+  act(sync);
+  const suggestions = await screen.findByRole("listbox", {
+    name: "Tag suggestions",
+  });
+  expect(
+    await within(suggestions).findByRole("option", { name: "New tag" }),
+  ).toBeVisible();
+  expect(filter).toHaveValue("");
+  expect(screen.getByLabelText("Title")).toHaveValue("Draft title");
+  expect(field).toHaveValue("New");
 });
 
 test("a pending save prevents navigation and additional edits until its result arrives", async () => {

@@ -9,6 +9,9 @@ export default function RecordQuickAccess({
   favoritesOnly,
   changeFilter,
   favoritesButton,
+  tagOptions,
+  activeTag,
+  changeTag,
   selected,
   isReadOnly,
   busy,
@@ -22,6 +25,9 @@ export default function RecordQuickAccess({
   favoritesOnly: boolean;
   changeFilter: (favorites: boolean) => void;
   favoritesButton: Ref<HTMLButtonElement>;
+  tagOptions: string[];
+  activeTag: string;
+  changeTag: (tag: string) => void;
   selected?: string;
   isReadOnly?: boolean;
   busy: boolean;
@@ -29,6 +35,7 @@ export default function RecordQuickAccess({
   open: (row: Summary, fromKeyboard: boolean) => void;
 }) {
   const search = useRef<HTMLInputElement>(null);
+  const tagFilter = useRef<HTMLSelectElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const shortcut = navigator.platform.includes("Mac") ? "⌘F" : "Ctrl+F";
 
@@ -136,6 +143,39 @@ export default function RecordQuickAccess({
           Favorites
         </button>
       </div>
+      {tagOptions.length > 0 && (
+        <div className="record-tag-filter">
+          <label>
+            Tag
+            <select
+              ref={tagFilter}
+              aria-label="Filter by tag"
+              value={activeTag}
+              disabled={busy}
+              onChange={(event) => changeTag(event.target.value)}
+            >
+              <option value="">All tags</option>
+              {tagOptions.map((tag) => (
+                <option key={tag} value={tag}>
+                  {tag}
+                </option>
+              ))}
+            </select>
+          </label>
+          {activeTag && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                changeTag("");
+                tagFilter.current?.focus();
+              }}
+            >
+              Clear tag
+            </button>
+          )}
+        </div>
+      )}
       <p className="muted records-count">
         {ready
           ? `${rows.length} ${rows.length === 1 ? "record" : "records"}`
@@ -175,7 +215,7 @@ export default function RecordQuickAccess({
           ))}
         {ready && !rows.length && (
           <p className="empty">
-            {query
+            {query || activeTag
               ? "No matching records."
               : favoritesOnly
                 ? "No favorites yet. Open a record and select the star to add it."
