@@ -43,9 +43,11 @@ export interface Summary {
   tags?: string[];
   favorite?: boolean;
 }
+export type PasswordDate = { kind: "tracked_since" | "updated"; at: number };
 export interface VaultRecord extends Summary {
   createdAt: number;
   modifiedAt: number;
+  passwordDate?: PasswordDate | null;
   password: string;
   website: string;
   notes: string;
@@ -53,7 +55,7 @@ export interface VaultRecord extends Summary {
 }
 export type RecordInput = Omit<
   VaultRecord,
-  "id" | "createdAt" | "modifiedAt" | "favorite"
+  "id" | "createdAt" | "modifiedAt" | "passwordDate" | "favorite"
 >;
 
 export interface Operation {

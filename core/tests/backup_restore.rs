@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
-use vigipastore_core::{BackupWriteMode, Error, KdfParams, Record, RecoveredVault, Vault};
+use vigipastore_core::{
+    BackupWriteMode, Error, KdfParams, PasswordDate, Record, RecoveredVault, Vault,
+};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -34,6 +36,7 @@ fn record(title: &str) -> Record {
     Record {
         created_at: 1700000000000,
         modified_at: 1700000000123,
+        password_date: None,
         title: title.into(),
         login: "üser@example.test".into(),
         password: "backup-SECRET-sentinel-秘密".into(),
@@ -41,6 +44,32 @@ fn record(title: &str) -> Record {
         website: String::new(),
         tags: vec!["家".into()],
     }
+}
+
+#[test]
+fn saved_password_date_survives_backup_restore_and_selected_import() {
+    let f = Fixture::new();
+    let mut source = f.vault("source");
+    let mut entry = record("dated");
+    let id = source.create_record(&entry).unwrap();
+    entry.password = "dummy replacement".into();
+    source.update_record(id, &entry).unwrap();
+    let saved = source.record(id).unwrap().record;
+    let date = Some(PasswordDate::Updated(saved.modified_at));
+    assert_eq!(saved.password_date, date);
+    let path = f.path("backup");
+    source
+        .export_backup(&path, BackupWriteMode::CreateNew)
+        .unwrap();
+    let recovery = RecoveredVault::open(path, b"test password").unwrap();
+    assert_eq!(recovery.records().unwrap()[0].record.password_date, date);
+    let mut restored = recovery.create_vault(f.path("restored")).unwrap();
+    restored.unlock(b"test password").unwrap();
+    assert_eq!(restored.record(id).unwrap().record.password_date, date);
+    let mut other = f.vault("other");
+    assert_eq!(other.import_records(&recovery, &[id]).unwrap().len(), 1);
+    assert_eq!(other.records().unwrap()[0].record.password_date, date);
+    assert_eq!(other.records().unwrap()[0].record.password, entry.password);
 }
 
 #[test]

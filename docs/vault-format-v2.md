@@ -37,7 +37,7 @@ conversion or fallback reader for earlier development formats.
 
 ## Encrypted record plaintext
 
-A record contains exactly eight fields in this canonical key order:
+A record has eight required fields in this canonical key order:
 
 ```json
 {"created_at":1700000000000,"login":"","modified_at":1700000000123,"notes":"","password":"","tags":[],"title":"Example","website":""}
@@ -51,7 +51,14 @@ unknown, negative, fractional, string, boolean, null and out-of-range timestamp
 values are rejected. The remaining six fields retain their existing string/tag
 validation and Unicode behavior.
 
-All eight fields are encrypted and authenticated together. No timestamp column,
+The optional `password_date` member follows `password` in canonical key order.
+Its value is a two-element array `[kind, milliseconds]`. Kind `0` means tracking
+started on the recorded date, and kind `1` means VigiPastore observed the saved
+password change. The date accepts the same bounds as the required timestamps.
+The member is omitted when unset and is invalid on a record with an empty
+password. Existing eight-field records remain readable without a rewrite.
+
+Every field is encrypted and authenticated together. No timestamp column,
 plaintext index or log is added. The 1 MiB canonical plaintext limit includes the
 timestamp fields; ciphertext and aggregate backup limits remain unchanged.
 Record debug output remains redacted. Returned plaintext still has the existing
@@ -65,6 +72,13 @@ the core preserves the authenticated creation date and assigns a modification
 date only for changed content. Equality considers title, login, password, website,
 notes and ordered tags. An unchanged save performs no row/inventory write and
 does not request the clock. Reading, searching and copying do not update dates.
+
+The core derives the initial password date from the creation or CSV import date
+for a non-empty saved password. A zero legacy creation date is treated as unknown
+for this display. Adding a password to an existing blank field records when
+tracking started. Replacing a non-empty password records the update date.
+Saving the same password or editing unrelated fields preserves the password date.
+Removing the password clears it. Editable input cannot supply password dates.
 
 The content, dates and replacement inventory commit in one SQLite transaction.
 A failed or cancelled edit cannot publish a new date independently of its content.
@@ -88,6 +102,11 @@ numbers. Editable record IPC input remains the six content fields and rejects
 additional timestamp properties. Record details display Created and Last modified
 using the user's local date/time settings and timezone. The date values are not
 editable form inputs.
+
+Password age uses the same date as record details and returns only record IDs,
+titles and date metadata. An older build can reject any vault or backup containing
+the new member. Use an updated build to open it. Recovery keeps the original
+encrypted source and does not reset password tracking dates.
 
 ## Reference data
 

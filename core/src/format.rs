@@ -122,12 +122,41 @@ pub(crate) fn validate_ciphertext(len: usize) -> Result<()> {
     Ok(())
 }
 
+/// The locally observed date associated with a saved password.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PasswordDate {
+    TrackedSince(u64),
+    Updated(u64),
+}
+
+impl PasswordDate {
+    pub fn timestamp(self) -> u64 {
+        match self {
+            Self::TrackedSince(at) | Self::Updated(at) => at,
+        }
+    }
+
+    fn parse(value: &serde_json::Value) -> Result<Self> {
+        let parts = value.as_array().ok_or(Error::InvalidFormat)?;
+        let [kind, at] = parts.as_slice() else {
+            return Err(Error::InvalidFormat);
+        };
+        let at = at.as_u64().ok_or(Error::InvalidFormat)?;
+        match kind.as_u64() {
+            Some(0) => Ok(Self::TrackedSince(at)),
+            Some(1) => Ok(Self::Updated(at)),
+            _ => Err(Error::InvalidFormat),
+        }
+    }
+}
+
 /// Plaintext owned by the caller. Drop wipes owned strings on a best-effort
 /// basis; external copies, allocator/OS copies and crash dumps are not covered.
 #[derive(Clone)]
 pub struct Record {
     pub created_at: u64,
     pub modified_at: u64,
+    pub password_date: Option<PasswordDate>,
     pub login: String,
     pub notes: String,
     pub password: String,
@@ -146,6 +175,11 @@ impl Drop for Record {
     fn drop(&mut self) {
         self.created_at.zeroize();
         self.modified_at.zeroize();
+        if let Some(PasswordDate::TrackedSince(at) | PasswordDate::Updated(at)) =
+            &mut self.password_date
+        {
+            at.zeroize();
+        }
         self.login.zeroize();
         self.notes.zeroize();
         self.password.zeroize();
@@ -177,6 +211,15 @@ impl Drop for JsonInput {
 }
 
 impl Record {
+    pub fn saved_password_date(&self) -> Option<PasswordDate> {
+        if self.password.is_empty() {
+            return None;
+        }
+        self.password_date.or_else(|| {
+            (self.created_at != 0).then_some(PasswordDate::TrackedSince(self.created_at))
+        })
+    }
+
     pub(crate) fn same_content(&self, other: &Self) -> bool {
         self.title == other.title
             && self.login == other.login
@@ -220,7 +263,7 @@ impl Record {
         }
         let mut input = JsonInput(serde_json::from_slice(bytes).map_err(|_| Error::InvalidFormat)?);
         let obj = input.0.as_object_mut().ok_or(Error::InvalidFormat)?;
-        if obj.len() != 8 {
+        if obj.len() != 8 + usize::from(obj.contains_key("password_date")) {
             return Err(Error::InvalidFormat);
         }
         let mut output = Self {
@@ -232,6 +275,10 @@ impl Record {
                 .get("modified_at")
                 .and_then(|v| v.as_u64())
                 .ok_or(Error::InvalidFormat)?,
+            password_date: obj
+                .get("password_date")
+                .map(PasswordDate::parse)
+                .transpose()?,
             login: String::new(),
             notes: String::new(),
             password: String::new(),
@@ -284,7 +331,12 @@ impl Record {
     }
 
     pub fn canonical_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        if self.created_at > MAX_TIMESTAMP_MS || self.modified_at > MAX_TIMESTAMP_MS {
+        if self.created_at > MAX_TIMESTAMP_MS
+            || self.modified_at > MAX_TIMESTAMP_MS
+            || self
+                .password_date
+                .is_some_and(|date| self.password.is_empty() || date.timestamp() > MAX_TIMESTAMP_MS)
+        {
             return Err(Error::InvalidFormat);
         }
         if self.title.is_empty() {
@@ -328,6 +380,14 @@ impl Record {
         write_string(&self.notes, write)?;
         write(b",\"password\":")?;
         write_string(&self.password, write)?;
+        if let Some(date) = self.password_date {
+            write(match date {
+                PasswordDate::TrackedSince(_) => b",\"password_date\":[0,",
+                PasswordDate::Updated(_) => b",\"password_date\":[1,",
+            })?;
+            write(date.timestamp().to_string().as_bytes())?;
+            write(b"]")?;
+        }
         write(b",\"tags\":[")?;
         for (i, tag) in self.tags.iter().enumerate() {
             if i != 0 {

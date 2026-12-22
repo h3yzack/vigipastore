@@ -27,8 +27,8 @@ pub enum TlsMode {
 impl TlsMode {
     pub(crate) fn protocol(self) -> &'static [u8] {
         match self {
-            Self::Pair => b"vpg-pair/1",
-            Self::Reconnect => b"vpg-sync/1",
+            Self::Pair => b"vpg-pair/2",
+            Self::Reconnect => b"vpg-sync/2",
         }
     }
 

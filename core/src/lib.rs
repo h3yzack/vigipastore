@@ -13,7 +13,7 @@ mod vault;
 pub use backup::{BackupWriteMode, PreparedRestore, PublishedTransfer, RecoveredVault};
 pub use creation_policy::{creation_profile, CreationProfile};
 pub use crypto::{LockedVault, UnlockedVault};
-pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
+pub use format::{EncryptedRecord, Header, Inventory, KdfParams, PasswordDate, Record};
 pub use password_generator::{
     generate_passphrase, generate_password, GeneratedPassword, PassphraseOptions, PasswordOptions,
 };

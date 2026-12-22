@@ -25,6 +25,7 @@ fn record() -> Record {
     Record {
         created_at: 1700000000000,
         modified_at: 1700000000123,
+        password_date: None,
         login: "person@example.test".into(),
         notes: "private note".into(),
         password: "secret credential".into(),

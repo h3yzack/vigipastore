@@ -1800,6 +1800,125 @@ const reusedRecords = [
   { id: "02".repeat(16), title: "Photo library" },
 ];
 
+test("Password age sorts dated records, keeps unknown dates separate, and opens record details", async () => {
+  const ageRows = [
+    {
+      id: "work",
+      title: "Work email",
+      passwordDate: { kind: "updated", at: 1700000001000 },
+    },
+    { id: "archive", title: "Archived mailbox", passwordDate: null },
+    {
+      id: "photos",
+      title: "Photo library",
+      passwordDate: { kind: "tracked_since", at: 1700000000000 },
+    },
+  ];
+  let sync = () => {};
+  vi.mocked(onVaultSynced).mockImplementation(async (callback) => {
+    sync = callback;
+    return () => {};
+  });
+  const scan = vi.fn(() => ageRows);
+  call.mockImplementation(async ({ kind }) => {
+    if (kind === "status") return { ...status, locked: false };
+    if (kind === "list" || kind === "list_tags" || kind === "password_reuse")
+      return [];
+    if (kind === "password_age") return scan();
+    if (kind === "read")
+      return {
+        ...ageRows[0],
+        login: "",
+        website: "",
+        notes: "",
+        tags: [],
+        password: "dummy",
+        createdAt: 1700000000000,
+        modifiedAt: 1700000003000,
+      };
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(
+    await screen.findByRole("button", { name: "Password Health" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Password age" }));
+  await screen.findByRole("button", { name: "Open Photo library" });
+  const order = () =>
+    screen
+      .getAllByRole("button", {
+        name: /^Open (Work email|Photo library|Archived mailbox)$/,
+      })
+      .map((button) => button.getAttribute("aria-label"));
+  expect(order()).toEqual([
+    "Open Photo library",
+    "Open Work email",
+    "Open Archived mailbox",
+  ]);
+  expect(
+    within(screen.getByRole("region", { name: "Date unavailable" })).getByText(
+      "Unknown",
+    ),
+  ).toBeVisible();
+  const sort = screen.getByRole("combobox", { name: "Sort by" });
+  await user.selectOptions(sort, "newest");
+  expect(order()).toEqual([
+    "Open Work email",
+    "Open Photo library",
+    "Open Archived mailbox",
+  ]);
+  act(sync);
+  await screen.findByRole("button", { name: "Open Work email" });
+  expect(scan).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("button", { name: "Password age" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(screen.getByRole("combobox", { name: "Sort by" })).toHaveValue(
+    "newest",
+  );
+
+  await user.click(screen.getByRole("button", { name: "Open Work email" }));
+  await screen.findByRole("heading", { name: "Work email" });
+  const date = screen.getByText("Saved password updated").closest("div")!;
+  expect(date.querySelector("time")).toHaveAttribute(
+    "datetime",
+    "2023-11-14T22:13:21.000Z",
+  );
+});
+
+test("Password age discards a report that finishes after locking", async () => {
+  let locked = false;
+  let resolveScan: (value: unknown) => void = () => {};
+  call.mockImplementation(async ({ kind }) => {
+    if (kind === "status") return { ...status, locked };
+    if (kind === "list" || kind === "list_tags" || kind === "password_reuse")
+      return [];
+    if (kind === "password_age")
+      return new Promise((resolve) => {
+        resolveScan = resolve;
+      });
+    if (kind === "lock") locked = true;
+    return null;
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(
+    await screen.findByRole("button", { name: "Password Health" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Password age" }));
+  await screen.findByText("Checking saved password dates…");
+  await user.click(screen.getByRole("button", { name: "Lock vault" }));
+  await screen.findByRole("button", { name: "Unlock vault" });
+  await act(async () =>
+    resolveScan([
+      { id: "private", title: "Prior vault title", passwordDate: null },
+    ]),
+  );
+  expect(screen.queryByText("Prior vault title")).not.toBeInTheDocument();
+});
+
 test("Password Health opens a record by keyboard and rechecks after an edit", async () => {
   let password = "dummy shared password";
   call.mockImplementation(async (op) => {

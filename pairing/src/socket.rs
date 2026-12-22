@@ -71,8 +71,14 @@ impl Channel {
             let hello = accepted.client_hello();
             let mut advertised = hello.alpn().ok_or(PairingError::Unauthorized)?;
             match (advertised.next(), advertised.next()) {
-                (Some(b"vpg-pair/1"), None) if invite_open => TlsMode::Pair,
-                (Some(b"vpg-sync/1"), None) if !allowed_peers.is_empty() => TlsMode::Reconnect,
+                (Some(protocol), None) if invite_open && protocol == TlsMode::Pair.protocol() => {
+                    TlsMode::Pair
+                }
+                (Some(protocol), None)
+                    if !allowed_peers.is_empty() && protocol == TlsMode::Reconnect.protocol() =>
+                {
+                    TlsMode::Reconnect
+                }
                 _ => return Err(PairingError::Unauthorized),
             }
         };
@@ -276,6 +282,36 @@ fn transport<T>(_: T) -> PairingError {
 mod tests {
     use super::*;
     use std::{net::TcpListener, sync::mpsc, thread};
+
+    #[test]
+    fn old_pairing_and_reconnect_protocols_are_rejected_at_admission() {
+        for (mode, old) in [
+            (TlsMode::Pair, b"vpg-pair/1".as_slice()),
+            (TlsMode::Reconnect, b"vpg-sync/1".as_slice()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let mac = TlsIdentity::generate().unwrap();
+            let pin = mac.spki();
+            let phone = TlsIdentity::generate().unwrap();
+            let phone_pin = phone.spki();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                Channel::accept(stream, &mac, true, vec![phone_pin]).map(|_| ())
+            });
+            let mut config = phone.client_config(mode, pin).unwrap();
+            config.alpn_protocols = vec![old.to_vec()];
+            let mut client = ClientConnection::new(
+                Arc::new(config),
+                ServerName::IpAddress(endpoint.ip().into()),
+            )
+            .unwrap();
+            client
+                .write_tls(&mut TcpStream::connect(endpoint).unwrap())
+                .unwrap();
+            assert_eq!(server.join().unwrap(), Err(PairingError::Unauthorized));
+        }
+    }
 
     #[test]
     fn accepted_nonblocking_socket_waits_for_delayed_client_hello() {

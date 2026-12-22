@@ -36,6 +36,7 @@ impl From<RecordInput> for Record {
             tags: fields.tags,
             created_at: 0,
             modified_at: 0,
+            password_date: None,
         }
     }
 }

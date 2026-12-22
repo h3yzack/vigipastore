@@ -24,7 +24,7 @@ use std::{
 };
 use vigipastore_core::{
     BackupWriteMode, CancellationToken, GeneratedPassword, KdfParams, PassphraseOptions,
-    PasswordOptions, Record, RecoveredVault, Vault,
+    PasswordDate, PasswordOptions, Record, RecoveredVault, Vault,
 };
 use zeroize::Zeroizing;
 
@@ -192,6 +192,7 @@ pub(crate) enum Operation {
     },
     ListTags {},
     PasswordReuse {},
+    PasswordAge {},
     Read {
         id: String,
     },
@@ -268,6 +269,7 @@ impl From<RecordInput> for Record {
         Self {
             created_at: 0,
             modified_at: 0,
+            password_date: None,
             title: r.title,
             login: r.login,
             password: r.password,
@@ -304,6 +306,13 @@ fn password_change_error(failure: vigipastore_core::Error) -> String {
 }
 fn summary(r: vigipastore_core::StoredRecord) -> Value {
     json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"tags":r.record.tags})
+}
+fn saved_password_date(record: &Record) -> Value {
+    match record.saved_password_date() {
+        Some(PasswordDate::TrackedSince(at)) => json!({"kind":"tracked_since","at":at}),
+        Some(PasswordDate::Updated(at)) => json!({"kind":"updated","at":at}),
+        None => Value::Null,
+    }
 }
 const BACKUP_EXPORT_TIMESTAMP_MARKER: &[u8] = b"VPE1";
 const MAX_DESKTOP_TIMESTAMP_MS: u64 = 8_640_000_000_000_000;
@@ -974,6 +983,24 @@ impl Controller {
                         .collect(),
                 ))
             }
+            Operation::PasswordAge {} => {
+                let vault = data.vault.as_ref().ok_or("Locked")?;
+                Ok(Value::Array(
+                    vault
+                        .records()
+                        .map_err(error)?
+                        .into_iter()
+                        .filter(|row| !row.record.password.is_empty())
+                        .map(|row| {
+                            json!({
+                                "id":hex(&row.id),
+                                "title":row.record.title,
+                                "passwordDate":saved_password_date(&row.record),
+                            })
+                        })
+                        .collect(),
+                ))
+            }
             Operation::Read { id: record_id } => {
                 let r = data
                     .vault
@@ -983,7 +1010,7 @@ impl Controller {
                     .map_err(error)?;
                 let favorite = data.favorites().is_ok_and(|ids| ids.contains(&r.id));
                 Ok(
-                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"favorite":favorite,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags,"createdAt":r.record.created_at,"modifiedAt":r.record.modified_at}),
+                    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"favorite":favorite,"password":r.record.password,"website":r.record.website,"notes":r.record.notes,"tags":r.record.tags,"createdAt":r.record.created_at,"modifiedAt":r.record.modified_at,"passwordDate":saved_password_date(&r.record)}),
                 )
             }
             Operation::SetFavorite {
@@ -1388,6 +1415,7 @@ mod workflow_tests {
         Record {
             created_at: 1700000000000,
             modified_at: 1700000000123,
+            password_date: None,
             title: "Test 家".into(),
             login: "test@example.test".into(),
             password: "password sentinel".into(),
@@ -2370,7 +2398,14 @@ mod workflow_tests {
             .unwrap();
         assert!(before["createdAt"].as_u64().is_some());
         assert_eq!(before["createdAt"], before["modifiedAt"]);
-        for field in ["createdAt", "modifiedAt", "created_at", "modified_at"] {
+        for field in [
+            "createdAt",
+            "modifiedAt",
+            "created_at",
+            "modified_at",
+            "passwordDate",
+            "password_date",
+        ] {
             let mut payload = json!({"kind":"save","id":record_id,"record":{"title":"forged","login":"","password":"","website":"","notes":"","tags":[]}});
             payload["record"][field] = json!(1);
             assert!(serde_json::from_value::<Operation>(payload).is_err());
@@ -2379,6 +2414,50 @@ mod workflow_tests {
         let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
         assert_eq!(after["createdAt"], before["createdAt"]);
         assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn password_age_report_only_returns_titles_ids_and_saved_password_dates() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        let mut entry = record();
+        entry.title = "dated login".into();
+        entry.password = "dummy original".into();
+        let id = source.create_record(&entry).unwrap();
+        entry.password = "dummy replacement".into();
+        source.update_record(id, &entry).unwrap();
+        let updated_at = source.record(id).unwrap().record.modified_at;
+        entry.title = "without a password".into();
+        entry.password.clear();
+        source.create_record(&entry).unwrap();
+        drop(source);
+
+        let controller = f.controller("source");
+        let epoch = controller.gate.epoch();
+        let report = || controller.apply(epoch, Operation::PasswordAge {}, None);
+        assert_eq!(report(), Err("Locked".into()));
+        controller
+            .apply(
+                epoch,
+                Operation::Unlock {
+                    password: "test password".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let expected = json!({"kind":"updated","at":updated_at});
+        assert_eq!(
+            report().unwrap(),
+            json!([{"id":hex(&id),"title":"dated login","passwordDate":expected}])
+        );
+        assert_eq!(
+            controller
+                .apply(epoch, Operation::Read { id: hex(&id) }, None)
+                .unwrap()["passwordDate"],
+            expected
+        );
+        controller.lock();
+        assert_eq!(report(), Err("Locked".into()));
     }
 
     #[test]
