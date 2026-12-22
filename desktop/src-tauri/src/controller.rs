@@ -189,6 +189,7 @@ pub(crate) enum Operation {
     List {
         query: Option<String>,
     },
+    ListTags {},
     PasswordReuse {},
     Read {
         id: String,
@@ -297,7 +298,7 @@ fn password_change_error(failure: vigipastore_core::Error) -> String {
     }
 }
 fn summary(r: vigipastore_core::StoredRecord) -> Value {
-    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login})
+    json!({"id":hex(&r.id),"title":r.record.title,"login":r.record.login,"tags":r.record.tags})
 }
 const BACKUP_EXPORT_TIMESTAMP_MARKER: &[u8] = b"VPE1";
 const MAX_DESKTOP_TIMESTAMP_MS: u64 = 8_640_000_000_000_000;
@@ -939,6 +940,17 @@ impl Controller {
                         })
                         .collect(),
                 ))
+            }
+            Operation::ListTags {} => {
+                let vault = data.vault.as_ref().ok_or("Locked")?;
+                let tags: std::collections::BTreeSet<_> = vault
+                    .records()
+                    .map_err(error)?
+                    .into_iter()
+                    .flat_map(|mut row| std::mem::take(&mut row.record.tags))
+                    .filter(|tag| !tag.trim().is_empty())
+                    .collect();
+                Ok(json!(tags))
             }
             Operation::PasswordReuse {} => {
                 let vault = data.vault.as_ref().ok_or("Locked")?;
@@ -2345,6 +2357,55 @@ mod workflow_tests {
         let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
         assert_eq!(after["createdAt"], before["createdAt"]);
         assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn record_tag_catalog_is_distinct_and_independent_of_record_search() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        let mut entry = record();
+        entry.title = "Email".into();
+        entry.tags = vec!["Work".into(), "a,b".into(), " ".into()];
+        source.create_record(&entry).unwrap();
+        entry.title = "Photos".into();
+        entry.tags = vec!["Work".into(), "家".into()];
+        source.create_record(&entry).unwrap();
+        drop(source);
+
+        let c = f.controller("source");
+        let epoch = c.gate.epoch();
+        assert_eq!(
+            c.apply(epoch, Operation::ListTags {}, None),
+            Err("Locked".into())
+        );
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let rows = c
+            .apply(
+                epoch,
+                Operation::List {
+                    query: Some("Email".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["tags"], json!(["Work", "a,b", " "]));
+        assert_eq!(
+            c.apply(epoch, Operation::ListTags {}, None).unwrap(),
+            json!(["Work", "a,b", "家"])
+        );
+        c.lock();
+        assert_eq!(
+            c.apply(epoch, Operation::ListTags {}, None),
+            Err("Locked".into())
+        );
     }
 
     #[test]

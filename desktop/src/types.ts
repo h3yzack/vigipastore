@@ -40,6 +40,7 @@ export interface Summary {
   id: string;
   title: string;
   login: string;
+  tags?: string[];
   favorite?: boolean;
 }
 export interface VaultRecord extends Summary {

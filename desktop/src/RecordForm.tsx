@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { RecordInput } from "./types";
+import TagInput, { addTags } from "./TagInput";
 export const emptyRecord = {
   id: "",
   title: "",
@@ -11,17 +12,20 @@ export const emptyRecord = {
 };
 export default function RecordForm({
   initial,
+  tagOptions = [],
   onSave,
   onCancel,
   busy,
 }: {
   initial: RecordInput & { id: string };
+  tagOptions?: string[];
   onSave: (record: RecordInput) => void;
   onCancel: () => void;
   busy: boolean;
 }) {
   const [record, setRecord] = useState(initial);
-  const [tags, setTags] = useState(initial.tags.join(", "));
+  const [tags, setTags] = useState(initial.tags);
+  const [tagDraft, setTagDraft] = useState("");
   return (
     <form
       className="editor"
@@ -33,13 +37,10 @@ export default function RecordForm({
           password: record.password,
           website: record.website,
           notes: record.notes,
-          tags:
-            tags === initial.tags.join(", ")
-              ? initial.tags
-              : tags
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean),
+          tags: addTags(
+            tags,
+            tagDraft.split(",").map((tag) => tag.trim()),
+          ),
         });
       }}
     >
@@ -75,15 +76,14 @@ export default function RecordForm({
           onChange={(e) => setRecord({ ...record, notes: e.target.value })}
         />
       </label>
-      <label>
-        Tags, separated by commas
-        <input
-          disabled={busy}
-          value={tags}
-          maxLength={8192}
-          onChange={(e) => setTags(e.target.value)}
-        />
-      </label>
+      <TagInput
+        tags={tags}
+        draft={tagDraft}
+        options={tagOptions}
+        changeTags={setTags}
+        changeDraft={setTagDraft}
+        disabled={busy}
+      />
       <div className="actions">
         <button className="primary" disabled={busy}>
           Save record
