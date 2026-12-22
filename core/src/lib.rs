@@ -18,7 +18,7 @@ pub use password_generator::{generate_password, GeneratedPassword, PasswordOptio
 pub use tracking::TrackingCheckpoint;
 pub use vault::{
     ArchiveComparison, ArchiveSelection, ArchiveStatus, ArchiveVersion, CancellationToken,
-    ConflictVersion, DisconnectedArchive, StoredRecord, SyncStatus, Vault,
+    ConflictVersion, DisconnectedArchive, PasswordReuseEntry, StoredRecord, SyncStatus, Vault,
 };
 
 /// Stable, secret-free failure categories. No underlying parser or crypto errors

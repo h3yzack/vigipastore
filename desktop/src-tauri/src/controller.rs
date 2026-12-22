@@ -189,6 +189,7 @@ pub(crate) enum Operation {
     List {
         query: Option<String>,
     },
+    PasswordReuse {},
     Read {
         id: String,
     },
@@ -935,6 +936,23 @@ impl Controller {
                             let mut value = summary(row);
                             value["favorite"] = json!(favorite);
                             value
+                        })
+                        .collect(),
+                ))
+            }
+            Operation::PasswordReuse {} => {
+                let vault = data.vault.as_ref().ok_or("Locked")?;
+                let groups = vault.reused_password_groups().map_err(error)?;
+                Ok(Value::Array(
+                    groups
+                        .into_iter()
+                        .map(|group| {
+                            Value::Array(
+                                group
+                                    .into_iter()
+                                    .map(|row| json!({"id":hex(&row.id),"title":row.title}))
+                                    .collect(),
+                            )
                         })
                         .collect(),
                 ))
@@ -2327,6 +2345,38 @@ mod workflow_tests {
         let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
         assert_eq!(after["createdAt"], before["createdAt"]);
         assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn password_reuse_request_returns_only_record_ids_and_titles_while_unlocked() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        let mut entry = record();
+        entry.title = "Personal email".into();
+        entry.password = "demo shared password".into();
+        let first = source.create_record(&entry).unwrap();
+        entry.title = "Photo library".into();
+        let second = source.create_record(&entry).unwrap();
+        drop(source);
+
+        let c = f.controller("source");
+        let scan = |epoch| c.apply(epoch, op(json!({"kind":"password_reuse"})), None);
+        let epoch = c.gate.epoch();
+        assert_eq!(scan(epoch), Err("Locked".into()));
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scan(epoch).unwrap(),
+            json!([[{"id":hex(&first),"title":"Personal email"},{"id":hex(&second),"title":"Photo library"}]])
+        );
+        c.lock();
+        assert_eq!(scan(epoch), Err("Locked".into()));
     }
 
     #[test]
