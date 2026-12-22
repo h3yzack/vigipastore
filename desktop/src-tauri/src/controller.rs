@@ -23,7 +23,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use vigipastore_core::{
-    BackupWriteMode, CancellationToken, KdfParams, PasswordOptions, Record, RecoveredVault, Vault,
+    BackupWriteMode, CancellationToken, GeneratedPassword, KdfParams, PassphraseOptions,
+    PasswordOptions, Record, RecoveredVault, Vault,
 };
 use zeroize::Zeroizing;
 
@@ -211,6 +212,10 @@ pub(crate) enum Operation {
         lowercase: bool,
         digits: bool,
         symbols: bool,
+    },
+    GeneratePassphrase {
+        word_count: usize,
+        separator: char,
     },
     Export {
         replace: bool,
@@ -1017,22 +1022,24 @@ impl Controller {
                 lowercase,
                 digits,
                 symbols,
-            } => {
-                if !self.gate.is_unlocked() {
-                    return Err("Locked".into());
-                }
-                let p = vigipastore_core::generate_password(&PasswordOptions {
+            } => self.generate_secret(&mut data, || {
+                vigipastore_core::generate_password(&PasswordOptions {
                     length,
                     uppercase,
                     lowercase,
                     digits,
                     symbols,
                 })
-                .map_err(error)?;
-                let value = p.expose().to_owned();
-                data.generated = Some(Zeroizing::new(value.clone()));
-                Ok(json!(value))
-            }
+            }),
+            Operation::GeneratePassphrase {
+                word_count,
+                separator,
+            } => self.generate_secret(&mut data, || {
+                vigipastore_core::generate_passphrase(&PassphraseOptions {
+                    word_count,
+                    separator,
+                })
+            }),
             Operation::Export { replace } => {
                 let vault = data.vault.as_ref().ok_or("Locked")?;
                 let destination = path.ok_or("Cancelled")?;
@@ -1158,6 +1165,21 @@ impl Controller {
         }
         result
     }
+
+    fn generate_secret(
+        &self,
+        data: &mut Data,
+        generate: impl FnOnce() -> vigipastore_core::Result<GeneratedPassword>,
+    ) -> Result<Value> {
+        if !self.gate.is_unlocked() {
+            return Err("Locked".into());
+        }
+        data.generated = None;
+        let generated = generate().map_err(error)?;
+        data.generated = Some(Zeroizing::new(generated.expose().to_owned()));
+        Ok(json!(generated.expose()))
+    }
+
     pub(crate) fn secret(
         &self,
         epoch: u64,
@@ -2357,6 +2379,44 @@ mod workflow_tests {
         let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
         assert_eq!(after["createdAt"], before["createdAt"]);
         assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn passphrase_generation_is_unlocked_only_and_reuses_the_generated_clipboard_slot() {
+        let fixture = Fixture::new();
+        drop(fixture.source());
+        let c = fixture.controller("source");
+        let epoch = c.gate.epoch();
+        let generate = |word_count| {
+            c.apply(
+                epoch,
+                op(json!({"kind":"generate_passphrase","word_count":word_count,"separator":"_"})),
+                None,
+            )
+        };
+        assert_eq!(generate(6), Err("Locked".into()));
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let value = generate(6).unwrap();
+        let phrase = value.as_str().unwrap();
+        assert_eq!(phrase.split('_').count(), 6);
+        assert_eq!(
+            c.secret(epoch, None, "generated".into()).unwrap().as_str(),
+            phrase
+        );
+        assert_eq!(generate(3), Err("InvalidConfiguration".into()));
+        assert!(
+            matches!(c.secret(epoch, None, "generated".into()), Err(error) if error == "NotFound")
+        );
+        generate(4).unwrap();
+        c.lock();
+        assert!(c.secret(epoch, None, "generated".into()).is_err());
     }
 
     #[test]

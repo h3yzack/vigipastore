@@ -211,7 +211,8 @@ main {
   padding: 3px 5px;
   white-space: nowrap;
 }
-.record-filters {
+.record-filters,
+.generator-modes {
   display: flex;
   width: fit-content;
   gap: 4px;
@@ -220,14 +221,17 @@ main {
   border-radius: 8px;
   background: #f6f8f4;
 }
-.record-filters button {
+.record-filters button,
+.generator-modes button {
   border: 0;
   padding: 6px 10px;
   background: transparent;
   font-size: 13px;
 }
 .record-filters button:hover,
-.record-filters button[aria-pressed="true"] {
+.record-filters button[aria-pressed="true"],
+.generator-modes button:hover,
+.generator-modes button[aria-pressed="true"] {
   background: #e1eddb;
   color: #1e5727;
 }
@@ -260,7 +264,8 @@ main {
   white-space: nowrap;
   padding: 7px 9px;
 }
-.record-filters button[aria-pressed="true"] {
+.record-filters button[aria-pressed="true"],
+.generator-modes button[aria-pressed="true"] {
   font-weight: 600;
 }
 .records-count {
@@ -608,6 +613,32 @@ footer span:first-child {
   background: #edf4e8;
   padding: 20px;
   margin: 24px 0;
+}
+.generator-modes {
+  margin: 20px 0 4px;
+}
+.generator-modes button {
+  padding: 7px 13px;
+  font-size: inherit;
+}
+.passphrase-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.passphrase-options select {
+  width: 100%;
+  margin-top: 7px;
+  border: 1px solid #c7cec8;
+  background: #fff;
+  border-radius: 6px;
+  padding: 11px;
+  color: #202a24;
+  font: inherit;
+}
+.generated-passphrase {
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .card {
   border: 1px solid #dde2db;

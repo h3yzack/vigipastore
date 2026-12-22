@@ -91,7 +91,7 @@ const messages: Record<string, string> = {
   InvalidVaultName: "Enter a vault name of up to 64 characters.",
   ResourceLimit:
     "This operation exceeds the supported resource or time limits.",
-  InvalidConfiguration: "Check the length, character classes or timeout.",
+  InvalidConfiguration: "Check the generator or auto-lock settings.",
   UnresolvedConflicts:
     "Resolve vault conflicts in Settings → Devices before exporting a backup.",
   FavoritesUnavailable: "Couldn’t save favorites for this vault.",

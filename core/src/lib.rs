@@ -14,7 +14,9 @@ pub use backup::{BackupWriteMode, PreparedRestore, PublishedTransfer, RecoveredV
 pub use creation_policy::{creation_profile, CreationProfile};
 pub use crypto::{LockedVault, UnlockedVault};
 pub use format::{EncryptedRecord, Header, Inventory, KdfParams, Record};
-pub use password_generator::{generate_password, GeneratedPassword, PasswordOptions};
+pub use password_generator::{
+    generate_passphrase, generate_password, GeneratedPassword, PassphraseOptions, PasswordOptions,
+};
 pub use tracking::TrackingCheckpoint;
 pub use vault::{
     ArchiveComparison, ArchiveSelection, ArchiveStatus, ArchiveVersion, CancellationToken,

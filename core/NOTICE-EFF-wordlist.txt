@@ -1,0 +1,13 @@
+EFF Long Word List for random passphrases
+Copyright Joseph Bonneau and Electronic Frontier Foundation.
+Published 2016-07-18.
+
+Source: https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+Publication: https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases
+License: Creative Commons Attribution 3.0 United States (CC-BY-3.0-US).
+License terms: https://creativecommons.org/licenses/by/3.0/us/
+License attribution: https://manpages.debian.org/testing/diceware/diceware.1.en.html#COPYRIGHT
+SHA-256: addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e
+
+The bundled source file is unmodified. The generator uses the 7,772
+letter-only entries so the selected separator always marks a word boundary.

@@ -1,9 +1,14 @@
 use crate::{Error, Result};
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_LENGTH: usize = 1024;
 const MAX_CANDIDATES: usize = 1024;
 const MAX_SAMPLE_DRAWS: usize = 128;
+const MIN_PASSPHRASE_WORDS: usize = 4;
+const MAX_PASSPHRASE_WORDS: usize = 10;
+const MAX_WORD_BYTES: usize = 9;
+const WORD_LIST: &str = include_str!("../wordlists/eff_large_wordlist.txt");
 const CLASSES: [&[u8]; 4] = [
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
     b"abcdefghijklmnopqrstuvwxyz",
@@ -34,6 +39,21 @@ impl Default for PasswordOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PassphraseOptions {
+    pub word_count: usize,
+    pub separator: char,
+}
+
+impl Default for PassphraseOptions {
+    fn default() -> Self {
+        Self {
+            word_count: 6,
+            separator: '-',
+        }
+    }
+}
+
 /// A generated password with explicit borrowed access and redacted diagnostics.
 /// Drop wipes its owned buffer on a best-effort basis. Copies made by callers or
 /// the OS are outside that guarantee. There is deliberately no Display or Clone.
@@ -55,6 +75,50 @@ pub fn generate_password(options: &PasswordOptions) -> Result<GeneratedPassword>
     generate_with_entropy(options, |bytes| {
         getrandom::getrandom(bytes).map_err(|_| Error::EntropyFailed)
     })
+}
+
+/// Generate a word-based password offline from a fixed, bundled English word list.
+pub fn generate_passphrase(options: &PassphraseOptions) -> Result<GeneratedPassword> {
+    passphrase_with_entropy(options, |bytes| {
+        getrandom::getrandom(bytes).map_err(|_| Error::EntropyFailed)
+    })
+}
+
+fn passphrase_words() -> &'static [&'static str] {
+    static WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        WORD_LIST
+            .lines()
+            .filter_map(|line| line.split_once('\t').map(|(_, word)| word))
+            // Keep word boundaries unambiguous for every supported separator.
+            .filter(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()))
+            .collect()
+    })
+}
+
+fn passphrase_with_entropy(
+    options: &PassphraseOptions,
+    fill: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<GeneratedPassword> {
+    if !(MIN_PASSPHRASE_WORDS..=MAX_PASSPHRASE_WORDS).contains(&options.word_count)
+        || !matches!(options.separator, '-' | ' ' | '.' | '_')
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    let words = passphrase_words();
+    let mut random = RandomBytes::new(fill);
+    let mut phrase = Zeroizing::new(String::new());
+    phrase
+        .try_reserve_exact(options.word_count * (MAX_WORD_BYTES + 1) - 1)
+        .map_err(|_| Error::ResourceLimit)?;
+    for index in 0..options.word_count {
+        let word = words[random.index(words.len())?];
+        if index != 0 {
+            phrase.push(options.separator);
+        }
+        phrase.push_str(word);
+    }
+    Ok(GeneratedPassword(phrase))
 }
 
 fn generate_with_entropy(
@@ -89,11 +153,7 @@ fn generate_with_entropy(
             }
         }
     }
-    let mut random = RandomBytes {
-        fill,
-        bytes: Zeroizing::new([0u8; 64]),
-        position: 64,
-    };
+    let mut random = RandomBytes::new(fill);
     let mut candidate = Zeroizing::new(String::new());
     candidate
         .try_reserve_exact(options.length)
@@ -120,6 +180,15 @@ struct RandomBytes<F> {
     position: usize,
 }
 impl<F: FnMut(&mut [u8]) -> Result<()>> RandomBytes<F> {
+    fn new(fill: F) -> Self {
+        let bytes = Zeroizing::new([0u8; 64]);
+        Self {
+            fill,
+            position: bytes.len(),
+            bytes,
+        }
+    }
+
     fn byte(&mut self) -> Result<u8> {
         if self.position == self.bytes.len() {
             self.bytes.zeroize();
@@ -132,8 +201,14 @@ impl<F: FnMut(&mut [u8]) -> Result<()>> RandomBytes<F> {
         Ok(byte)
     }
     fn index(&mut self, length: usize) -> Result<usize> {
+        let wide = length > 256;
+        let range = if wide { 65_536 } else { 256 };
         for _ in 0..MAX_SAMPLE_DRAWS {
-            if let Some(index) = index_from_byte(self.byte()?, length) {
+            let mut value = usize::from(self.byte()?);
+            if wide {
+                value |= usize::from(self.byte()?) << 8;
+            }
+            if let Some(index) = index_from_sample(value, range, length) {
                 return Ok(index);
             }
         }
@@ -141,18 +216,105 @@ impl<F: FnMut(&mut [u8]) -> Result<()>> RandomBytes<F> {
     }
 }
 
-fn index_from_byte(byte: u8, length: usize) -> Option<usize> {
-    // All callers use a validated nonempty pool of at most 94 characters. Keep
-    // only the largest byte prefix whose length is a multiple of the pool size.
+fn index_from_sample(value: usize, range: usize, length: usize) -> Option<usize> {
+    // Keep only the largest prefix whose length is a multiple of the pool size.
     // Each output index then has exactly the same number of preimages.
-    let accepted = 256 - 256 % length;
-    let value = usize::from(byte);
+    let accepted = range - range % length;
     (value < accepted).then(|| value % length)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
+
+    fn index_from_byte(byte: u8, length: usize) -> Option<usize> {
+        index_from_sample(usize::from(byte), 256, length)
+    }
+
+    #[test]
+    fn passphrase_word_list_has_the_expected_source_and_unique_separator_free_words() {
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeSet;
+        assert_eq!(
+            format!("{:x}", Sha256::digest(WORD_LIST.as_bytes())),
+            "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e"
+        );
+        assert_eq!(WORD_LIST.lines().count(), 7776);
+        let words = passphrase_words();
+        assert_eq!(words.len(), 7772);
+        assert_eq!(words.iter().collect::<BTreeSet<_>>().len(), words.len());
+        assert!(words.iter().all(|word| {
+            !word.is_empty()
+                && word.len() <= MAX_WORD_BYTES
+                && word.bytes().all(|byte| byte.is_ascii_lowercase())
+        }));
+    }
+
+    #[test]
+    fn passphrase_draws_give_every_word_the_same_weight() {
+        let length = passphrase_words().len();
+        let mut counts = vec![0; length];
+        for value in 0..65_536 {
+            if let Some(index) = index_from_sample(value, 65_536, length) {
+                counts[index] += 1;
+            }
+        }
+        assert!(counts.iter().all(|&count| count == 65_536 / length));
+    }
+
+    #[test]
+    fn passphrase_matches_all_supported_separators_and_word_counts() {
+        for separator in ['-', ' ', '.', '_'] {
+            for word_count in MIN_PASSPHRASE_WORDS..=MAX_PASSPHRASE_WORDS {
+                let phrase = passphrase_with_entropy(
+                    &PassphraseOptions {
+                        word_count,
+                        separator,
+                    },
+                    |bytes| {
+                        bytes.fill(0);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let words: Vec<_> = phrase.expose().split(separator).collect();
+                // A repeated draw is accepted as an independent pick.
+                assert_eq!(words, vec![passphrase_words()[0]; word_count]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_passphrase_options_do_not_request_entropy() {
+        for (word_count, separator) in [(3, '-'), (11, '-'), (6, '\n'), (6, '/')] {
+            let result = passphrase_with_entropy(
+                &PassphraseOptions {
+                    word_count,
+                    separator,
+                },
+                |_| panic!("invalid request consumed entropy"),
+            );
+            assert!(matches!(result, Err(Error::InvalidConfiguration)));
+        }
+    }
+
+    #[test]
+    fn passphrase_entropy_failure_discards_partial_output() {
+        let mut calls = 0;
+        let result = passphrase_with_entropy(&PassphraseOptions::default(), |bytes| {
+            calls += 1;
+            if calls == 1 {
+                // Accept one word, then reject draws until the next refill.
+                bytes.fill(255);
+                bytes[..2].fill(0);
+                Ok(())
+            } else {
+                Err(Error::EntropyFailed)
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(result, Err(Error::EntropyFailed)));
+    }
 
     #[test]
     fn accepted_bytes_map_equally_to_each_character_without_modulo_bias() {
