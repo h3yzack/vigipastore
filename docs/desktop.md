@@ -385,6 +385,11 @@ both devices before pairing, transferring or syncing with builds that support
 password dates. Existing pairings resume with updated builds. Keep an earlier
 encrypted backup if you need to return to a build that predates password dates.
 
+**Password Health → Weak passwords** checks the saved passwords in the open
+vault offline. It flags exact matches in the bundled common-password list and
+non-empty passwords shorter than eight Unicode characters. Open a flagged
+record to edit it. Returning to the report checks the saved values again.
+
 ## Pair a Device
 
 Unlock the macOS vault and open **Settings → Devices**. Choose **Pair a

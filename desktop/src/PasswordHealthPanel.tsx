@@ -1,52 +1,55 @@
 import { useState } from "react";
 import PasswordAgeReport, { type AgeSort } from "./PasswordAgeReport";
+import WeakPasswordReport from "./WeakPasswordReport";
 import {
   usePasswordHealthReport,
   type HealthActions,
   type HealthRecord,
 } from "./usePasswordHealthReport";
 
+const views = {
+  reuse: "Reused passwords",
+  age: "Password age",
+  weak: "Weak passwords",
+} as const;
+
 export default function PasswordHealthPanel({
   syncRevision,
   ...actions
 }: HealthActions & { syncRevision: number }) {
-  const [view, setView] = useState<"reuse" | "age">("reuse");
+  const [view, setView] = useState<keyof typeof views>("reuse");
   const [sort, setSort] = useState<AgeSort>("oldest");
   return (
     <div className="panel">
       <h1>Password Health</h1>
-      <p className="health-intro">
-        Review reused passwords and when saved passwords were last updated.
-      </p>
+      <p className="health-intro">Review saved passwords in this vault.</p>
       <div
         className="settings-navigation"
         role="group"
         aria-label="Password Health views"
       >
-        <button
-          type="button"
-          aria-pressed={view === "reuse"}
-          onClick={() => setView("reuse")}
-        >
-          Reused passwords
-        </button>
-        <button
-          type="button"
-          aria-pressed={view === "age"}
-          onClick={() => setView("age")}
-        >
-          Password age
-        </button>
+        {(Object.keys(views) as (keyof typeof views)[]).map((key) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={view === key}
+            onClick={() => setView(key)}
+          >
+            {views[key]}
+          </button>
+        ))}
       </div>
-      {view === "age" ? (
+      {view === "age" && (
         <PasswordAgeReport
           key={syncRevision}
           {...actions}
           sort={sort}
           setSort={setSort}
         />
-      ) : (
-        <ReusedPasswords key={syncRevision} {...actions} />
+      )}
+      {view === "reuse" && <ReusedPasswords key={syncRevision} {...actions} />}
+      {view === "weak" && (
+        <WeakPasswordReport key={syncRevision} {...actions} />
       )}
     </div>
   );

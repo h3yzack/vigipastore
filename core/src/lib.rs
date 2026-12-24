@@ -6,6 +6,7 @@ mod creation_policy;
 mod crypto;
 mod format;
 mod password_generator;
+mod password_health;
 mod storage;
 mod tracking;
 mod vault;
@@ -17,6 +18,7 @@ pub use format::{EncryptedRecord, Header, Inventory, KdfParams, PasswordDate, Re
 pub use password_generator::{
     generate_passphrase, generate_password, GeneratedPassword, PassphraseOptions, PasswordOptions,
 };
+pub use password_health::{WeakPasswordFinding, WeakPasswordReason};
 pub use tracking::TrackingCheckpoint;
 pub use vault::{
     ArchiveComparison, ArchiveSelection, ArchiveStatus, ArchiveVersion, CancellationToken,

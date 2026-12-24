@@ -13,7 +13,7 @@ type Report<T> =
   { state: "loading" } | { state: "error" } | { state: "ready"; rows: T };
 
 export function usePasswordHealthReport<T>(
-  kind: "password_reuse" | "password_age",
+  kind: "password_reuse" | "password_age" | "weak_passwords",
   { run, onLocked }: HealthActions,
 ) {
   const [report, setReport] = useState<Report<T>>({ state: "loading" });

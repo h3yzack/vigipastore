@@ -1003,12 +1003,12 @@ dialog::backdrop {
   border-radius: 7px;
   padding: 7px 9px;
 }
-.password-age-rows {
+.password-report-rows {
   list-style: none;
   margin: 0;
   padding: 0 20px 10px;
 }
-.password-age-rows li + li {
+.password-report-rows li + li {
   border-top: 1px solid #edf0eb;
 }
 .password-age-row {
@@ -1018,6 +1018,23 @@ dialog::backdrop {
 .password-age-date {
   display: grid;
   gap: 3px;
+}
+.weak-password-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+}
+.weak-password-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.weak-password-reasons span {
+  background: #f0f3ed;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .password-age-date time {
   font-weight: 500;
