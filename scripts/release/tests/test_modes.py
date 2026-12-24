@@ -15,9 +15,9 @@ class ModeTests(unittest.TestCase):
     def test_policy_is_explicit_and_does_not_enable_windows_distribution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); policy(root)
-            self.assertEqual(release.load_release_policy(root), {'schema': 1, 'distribution_mode': 'experimental', 'platforms': ['macos-arm64']})
-            for patch in [{'distribution_mode': 'auto'}, {'platforms': ['windows-x64']}, {'platforms': ['macos-arm64', 'macos-arm64']}, {'schema': True}, {'distribution_mode': {}}]:
-                data = {'schema': 1, 'distribution_mode': 'experimental', 'platforms': ['macos-arm64']}; data.update(patch)
+            self.assertEqual(release.load_release_policy(root), {'schema': 1, 'distribution_mode': 'experimental', 'release_channel': 'experimental', 'platforms': ['macos-arm64']})
+            for patch in [{'distribution_mode': 'auto'}, {'release_channel': 'auto'}, {'platforms': ['windows-x64']}, {'platforms': ['macos-arm64', 'macos-arm64']}, {'schema': True}, {'distribution_mode': {}}]:
+                data = {'schema': 1, 'distribution_mode': 'experimental', 'release_channel': 'experimental', 'platforms': ['macos-arm64']}; data.update(patch)
                 (root / 'desktop/release/policy.json').write_text(json.dumps(data), encoding='utf-8')
                 with self.assertRaises(ValueError): release.load_release_policy(root)
 
@@ -86,6 +86,35 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(json.loads((root / 'stamp/config.json').read_text())['bundle']['macOS']['signingIdentity'], '-')
             with self.assertRaises(ValueError): release.prepare(root, root / 'stamp', '0.1.0', commit, 'macos-arm64', True)
             with self.assertRaisesRegex(ValueError, 'uncommitted'): release.validate_source(root, 'v0.1.0', False)
+
+    def test_stable_channel_has_stable_ui_with_ad_hoc_signing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); policy(root, channel='stable')
+            (root / 'docs').mkdir()
+            (root / 'docs/release-notes-template.md').write_text('Fixture notes')
+            commit = source(root)
+            identity = release.prepare(root, root / 'candidate', '0.1.0', commit, 'macos-arm64', False, candidate=True)
+            self.assertTrue(identity['local_candidate'])
+            self.assertEqual(identity['release_channel'], 'stable')
+            config = json.loads((root / 'candidate/config.json').read_text())
+            self.assertEqual(config['build']['beforeBuildCommand'], 'npm run build -- --mode stable-release')
+            self.assertEqual(config['bundle']['macOS']['signingIdentity'], '-')
+            run = release.prepare(root, root / 'dry', '0.1.0', commit, 'macos-arm64', True)
+            self.assertEqual(run['release_channel'], 'experimental')
+            self.assertNotIn('build', json.loads((root / 'dry/config.json').read_text()))
+            folder = inputs(root, commit, dry_run=False, channel='stable')
+            self.assertTrue((folder / 'VigiPastore-0.1.0-macos-arm64.dmg').exists())
+            release.assemble(root, root / 'inputs', root / 'out', '0.1.0', commit, False)
+            manifest = release.verify_output(root, root / 'out', '0.1.0', commit, False)
+            self.assertEqual(manifest['release_channel'], 'stable')
+            self.assertEqual(manifest['signing_mode'], 'ad-hoc')
+            self.assertFalse(manifest['notarized'])
+            release.notes(root, root / 'out', root / 'notes.md', '0.1.0', commit)
+            self.assertIn('Stable release for Apple silicon Macs.', (root / 'notes.md').read_text())
+            self.assertIn('not notarized', (root / 'notes.md').read_text())
+            self.assertNotIn('dummy credentials', (root / 'notes.md').read_text())
+            with self.assertRaisesRegex(ValueError, 'channel'):
+                release.verify_manifest(folder / 'manifest-macos-arm64.json', commit, '0.1.0')
 
     def test_tagged_experimental_cli_creates_verifiable_assets_and_honest_notes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,6 +29,30 @@ const status = {
   creationEnabled: true,
   timeout: 300,
 };
+
+test.each([
+  ["test", true, true],
+  ["stable-release", true, true],
+  ["stable-release", false, false],
+])(
+  "the %s build (development=%s) shows the expected release banner",
+  async (mode, development, showBanner) => {
+    vi.stubEnv("MODE", mode);
+    vi.stubEnv("DEV", development);
+    try {
+      call.mockImplementation(async ({ kind }) =>
+        kind === "status" ? status : null,
+      );
+      render(<App />);
+      await screen.findByRole("button", { name: "Unlock vault" });
+      const banner = screen.queryByText(/Experimental build/);
+      if (showBanner) expect(banner).toBeVisible();
+      else expect(banner).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 test.each([
   [true, "Unlock vault"],
   [false, "Create vault"],

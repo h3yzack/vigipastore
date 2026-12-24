@@ -21,6 +21,7 @@ jobs:
       commit: ${{ steps.identity.outputs.commit }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
       distribution_mode: ${{ steps.identity.outputs.distribution_mode }}
+      release_channel: ${{ steps.identity.outputs.release_channel }}
       signing_mode: ${{ steps.identity.outputs.signing_mode }}
       matrix: ${{ steps.identity.outputs.matrix }}
     steps:
@@ -99,7 +100,7 @@ jobs:
           args=()
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
           python3 scripts/release/release.py prepare --ref "$SOURCE_REF" "${args[@]}" --platform '${{ matrix.platform }}' --output release-work
-      - name: Build ad-hoc experimental package
+      - name: Build ad-hoc macOS package
         if: needs.validate.outputs.signing_mode == 'ad-hoc'
         env:
           APPLE_SIGNING_IDENTITY: '-'
@@ -171,6 +172,7 @@ jobs:
     environment: release-draft
     env:
       SOURCE_REF: ${{ github.ref_name }}
+      RELEASE_CHANNEL: ${{ needs.validate.outputs.release_channel }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -183,7 +185,7 @@ jobs:
           path: release-output
       - name: Verify downloaded assets
         run: python3 scripts/release/release.py verify --ref "$SOURCE_REF" --input release-output
-      - name: Generate notes and create draft prerelease
+      - name: Generate notes and create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -193,4 +195,14 @@ jobs:
           gh api --method POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$SOURCE_REF" -f previous_tag_name="$previous" --jq .body > generated-notes.md
           python3 scripts/release/release.py notes --ref "$SOURCE_REF" --input release-output --output release-notes.md
           cat generated-notes.md >> release-notes.md
-          gh release create "$SOURCE_REF" release-output/* --verify-tag --draft --prerelease --title "VigiPastore $SOURCE_REF (experimental)" --notes-file release-notes.md
+          title="VigiPastore $SOURCE_REF"
+          flags=()
+          case "$RELEASE_CHANNEL" in
+            stable) ;;
+            experimental)
+              flags+=(--prerelease)
+              title="$title (experimental)"
+              ;;
+            *) echo "Unsupported release channel" >&2; exit 1 ;;
+          esac
+          gh release create "$SOURCE_REF" release-output/* --verify-tag --draft "${flags[@]}" --title "$title" --notes-file release-notes.md

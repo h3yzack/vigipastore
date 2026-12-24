@@ -557,9 +557,11 @@ export default function App() {
   );
   return (
     <div className="shell">
-      <div className="experimental">
-        △ Experimental build — use test credentials only
-      </div>
+      {(import.meta.env.DEV || import.meta.env.MODE !== "stable-release") && (
+        <div className="experimental">
+          △ Experimental build — use test credentials only
+        </div>
+      )}
       <aside>
         <div className="brand">
           <Shield /> VigiPastore

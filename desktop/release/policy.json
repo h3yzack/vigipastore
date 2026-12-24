@@ -1,5 +1,6 @@
 {
   "schema": 1,
   "distribution_mode": "experimental",
+  "release_channel": "stable",
   "platforms": ["macos-arm64"]
 }

@@ -87,8 +87,11 @@ small,
   height: 100vh;
   display: grid;
   grid-template-columns: 235px 1fr;
-  grid-template-rows: 43px 1fr 44px;
+  grid-template-rows: 1fr 44px;
   overflow: hidden;
+}
+.shell:has(> .experimental) {
+  grid-template-rows: 43px 1fr 44px;
 }
 .experimental {
   grid-column: 1/-1;
