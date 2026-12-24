@@ -18,6 +18,7 @@ import tomllib
 SEMVER = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z')
 PLATFORMS = {'macos-arm64', 'windows-x64'}
 MODES = {'experimental', 'signed'}
+CHANNELS = {'experimental', 'stable'}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macos
 
@@ -25,10 +26,12 @@ import macos
 
 def load_release_policy(root):
     data = json.loads((root / 'desktop/release/policy.json').read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or set(data) != {'schema', 'distribution_mode', 'platforms'} or type(data['schema']) is not int or data['schema'] != 1:
+    if not isinstance(data, dict) or set(data) != {'schema', 'distribution_mode', 'release_channel', 'platforms'} or type(data['schema']) is not int or data['schema'] != 1:
         raise ValueError('Unsupported release policy')
     if not isinstance(data['distribution_mode'], str) or data['distribution_mode'] not in MODES or data['platforms'] != ['macos-arm64']:
         raise ValueError('Release policy must select experimental/signed mode and macOS ARM64 only')
+    if not isinstance(data['release_channel'], str) or data['release_channel'] not in CHANNELS:
+        raise ValueError('Release policy must select an experimental or stable channel')
     return data
 
 
@@ -51,9 +54,13 @@ def validate_signing(distribution_mode, dry_run, signed, notarized, source_dirty
     return mode
 
 
-def installer_name(version, platform, dry_run, distribution_mode):
-    mode = resolve_mode(distribution_mode, dry_run)
-    suffix = '-ad-hoc-dry-run' if dry_run else '-ad-hoc-experimental' if mode == 'experimental' else ''
+def release_channel(policy, dry_run):
+    return 'experimental' if dry_run else policy['release_channel']
+
+
+def installer_name(version, platform, dry_run, distribution_mode, channel):
+    experimental_ad_hoc = distribution_mode == 'experimental' and channel == 'experimental'
+    suffix = '-ad-hoc-dry-run' if dry_run else '-ad-hoc-experimental' if experimental_ad_hoc else ''
     return f'VigiPastore-{version}-{platform}{suffix}.dmg'
 
 
@@ -139,16 +146,18 @@ def load_creation_profile(root, platform):
 
 
 def write_manifest(root, version, commit, platform, dry_run, files, signed=False, creation_profile=None,
-                   distribution_mode='experimental', notarized=False, source_dirty=False):
+                   distribution_mode='experimental', notarized=False, source_dirty=False, channel='experimental'):
     if platform not in PLATFORMS or not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('Unknown platform or invalid commit')
     mode = validate_signing(distribution_mode, dry_run, signed, notarized, source_dirty)
+    if channel not in CHANNELS or (dry_run and channel != 'experimental'):
+        raise ValueError('Invalid artifact release channel')
     if not files:
         raise ValueError('Packages are required')
     if creation_profile is not None:
         validate_creation_profile(creation_profile)
     data = {'schema': 2, 'version': version, 'commit': commit, 'platform': platform, 'dry_run': dry_run,
-            'source_dirty': source_dirty, 'distribution_mode': mode,
+            'source_dirty': source_dirty, 'distribution_mode': mode, 'release_channel': channel,
             'signing_mode': 'developer-id' if mode == 'signed' else 'ad-hoc',
             'signed': signed, 'notarized': notarized,
             'vault_creation': 'enabled' if creation_profile else 'disabled',
@@ -164,13 +173,15 @@ def write_manifest(root, version, commit, platform, dry_run, files, signed=False
     return data
 
 
-def verify_manifest(path, commit, version, expected_profile=None, distribution_mode='experimental'):
+def verify_manifest(path, commit, version, expected_profile=None, distribution_mode='experimental', channel='experimental'):
     data = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 2 or data['commit'] != commit or data['version'] != version or data['platform'] not in PLATFORMS or path.name != f"manifest-{data['platform']}.json":
         raise ValueError('Artifact identity mismatch')
     mode = validate_signing(distribution_mode, data['dry_run'], data['signed'], data['notarized'], data['source_dirty'])
     if data.get('distribution_mode') != mode or data.get('signing_mode') != ('developer-id' if mode == 'signed' else 'ad-hoc'):
         raise ValueError('Artifact distribution/signing mode mismatch')
+    if data.get('release_channel') != channel or channel not in CHANNELS or (data['dry_run'] and channel != 'experimental'):
+        raise ValueError('Artifact release channel mismatch')
     if expected_profile is not None:
         validate_creation_profile(expected_profile)
     if data.get('creation_profile') is not None:
@@ -195,17 +206,24 @@ def release_identity(root, version, commit, platform, dry_run):
     return {'version': version, 'commit': commit, 'platform': platform,
             'source_dirty': bool(git(root, 'status', '--porcelain', '--untracked-files=all')),
             'distribution_mode': resolve_mode(policy['distribution_mode'], dry_run),
+            'release_channel': release_channel(policy, dry_run),
             'creation_profile': load_creation_profile(root, platform) or {}}
 
 
-def prepare(root, output, version, commit, platform, dry_run):
+def prepare(root, output, version, commit, platform, dry_run, candidate=False):
     identity = release_identity(root, version, commit, platform, dry_run)
+    if candidate:
+        if identity['release_channel'] != 'stable' or identity['distribution_mode'] != 'experimental':
+            raise ValueError('Local candidate packaging requires stable ad-hoc policy')
+        identity['local_candidate'] = True
     if output.exists():
         raise ValueError('Choose an unused identity output directory')
     output.mkdir(parents=True)
     info = output.resolve() / 'Info.plist'
     info.write_bytes(plistlib.dumps({'VigiPastoreReleaseIdentity': identity}))
     config = {'bundle': {'macOS': {'infoPlist': str(info)}}}
+    if identity['release_channel'] == 'stable':
+        config['build'] = {'beforeBuildCommand': 'npm run build -- --mode stable-release'}
     if identity['distribution_mode'] == 'experimental':
         config['bundle']['macOS']['signingIdentity'] = '-'
     (output / 'config.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
@@ -252,7 +270,7 @@ def stage(root, output, target_dir, version, commit, platform, dry_run, signed=N
     identity = release_identity(root, version, commit, platform, dry_run)
     receipt = macos.verify_dmg(packages[0], identity, config['productName'], config['identifier'], root / 'desktop/release-resources')
     output.mkdir(parents=True)
-    name = installer_name(version, platform, dry_run, policy['distribution_mode'])
+    name = installer_name(version, platform, dry_run, policy['distribution_mode'], identity['release_channel'])
     shutil.copy2(packages[0], output / name)
     archive_name = f'licenses-{platform}.tar.gz'
     with tarfile.open(output / archive_name, 'w:gz') as archive:
@@ -260,13 +278,14 @@ def stage(root, output, target_dir, version, commit, platform, dry_run, signed=N
     verify_notices(output / archive_name, (root / 'LICENSE').read_bytes())
     write_manifest(output, version, commit, platform, dry_run, [name, archive_name],
                    creation_profile=load_creation_profile(root, platform), distribution_mode=policy['distribution_mode'],
-                   source_dirty=identity['source_dirty'], **receipt)
+                   source_dirty=identity['source_dirty'], channel=identity['release_channel'], **receipt)
 
 
 def assemble(root, inputs, output, version, commit, dry_run):
     if output.exists():
         raise ValueError('Choose an unused output directory')
     policy = load_release_policy(root)
+    channel = release_channel(policy, dry_run)
     manifests = sorted(inputs.rglob('manifest-*.json'))
     if len(manifests) != len(policy['platforms']):
         raise ValueError('Expected exactly the selected platform manifests')
@@ -275,10 +294,10 @@ def assemble(root, inputs, output, version, commit, dry_run):
         platform = path.stem.removeprefix('manifest-')
         if platform not in policy['platforms']:
             raise ValueError('Unexpected artifact platform')
-        item = verify_manifest(path, commit, version, load_creation_profile(root, platform), policy['distribution_mode'])
+        item = verify_manifest(path, commit, version, load_creation_profile(root, platform), policy['distribution_mode'], channel)
         if item['dry_run'] != dry_run:
             raise ValueError('Dry-run and tagged artifacts cannot be mixed')
-        expected = {installer_name(version, platform, dry_run, policy['distribution_mode']), f'licenses-{platform}.tar.gz'}
+        expected = {installer_name(version, platform, dry_run, policy['distribution_mode'], channel), f'licenses-{platform}.tar.gz'}
         if {entry['name'] for entry in item['files']} != expected:
             raise ValueError('Expected installer and license archive exactly once')
         verify_notices(path.parent / f'licenses-{platform}.tar.gz', (root / 'LICENSE').read_bytes())
@@ -303,14 +322,15 @@ def assemble(root, inputs, output, version, commit, dry_run):
 
 def verify_output(root, folder, version, commit, dry_run):
     policy = load_release_policy(root)
+    channel = release_channel(policy, dry_run)
     if policy['platforms'] != ['macos-arm64']:
         raise ValueError('Unsupported release platform set')
     platform = 'macos-arm64'
     manifest_name = 'manifest-macos-arm64.json'
-    manifest = verify_manifest(folder / manifest_name, commit, version, load_creation_profile(root, platform), policy['distribution_mode'])
+    manifest = verify_manifest(folder / manifest_name, commit, version, load_creation_profile(root, platform), policy['distribution_mode'], channel)
     if manifest['dry_run'] != dry_run:
         raise ValueError('Output dry-run identity mismatch')
-    names = {installer_name(version, platform, dry_run, policy['distribution_mode']), 'licenses-macos-arm64.tar.gz', manifest_name, f'vigipastore-{version}-source.tar.gz', 'LICENSE'}
+    names = {installer_name(version, platform, dry_run, policy['distribution_mode'], channel), 'licenses-macos-arm64.tar.gz', manifest_name, f'vigipastore-{version}-source.tar.gz', 'LICENSE'}
     actual = list(folder.iterdir())
     if any(path.is_symlink() or not path.is_file() for path in actual) or {path.name for path in actual} != names | {'SHA256SUMS'}:
         raise ValueError('Unexpected or missing assembled asset')
@@ -340,9 +360,12 @@ def notes(root, folder, output, version, commit):
     manifest = verify_output(root, folder, version, commit, False)
     if output.exists():
         raise ValueError('Choose an unused notes path')
-    header = ('Experimental macOS build: ad-hoc signed and not notarized by Apple. macOS may display security warnings. Use dummy credentials only.'
-              if manifest['distribution_mode'] == 'experimental' else
-              'Experimental macOS build: Developer ID signature and Apple notarization verified. Use dummy credentials only; this is not a security-audit claim.')
+    signing = ('Developer ID signature and Apple notarization verified.' if manifest['notarized'] else
+               'Ad-hoc signed and not notarized by Apple. macOS may block the first launch.')
+    if manifest['release_channel'] == 'stable':
+        header = 'Stable release for Apple silicon Macs. ' + signing
+    else:
+        header = 'Experimental macOS build. ' + signing + ' Use dummy credentials only.'
     template = (root / 'docs/release-notes-template.md').read_text(encoding='utf-8')
     output.write_text(header + '\n\n' + template, encoding='utf-8', newline='\n')
 
@@ -353,18 +376,26 @@ def main():
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--ref', required=True)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--local-candidate', action='store_true',
+                        help='Stamp an untagged local candidate for testing, without release staging')
     parser.add_argument('--platform', choices=sorted(PLATFORMS))
     parser.add_argument('--target-dir', type=Path)
     parser.add_argument('--input', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     try:
-        version, commit = check(args.root, args.ref, args.dry_run)
+        if args.local_candidate and (args.command != 'prepare' or args.dry_run):
+            parser.error('--local-candidate applies only to prepare without --dry-run')
+        version, commit = check(args.root, args.ref, args.dry_run or args.local_candidate)
         policy = load_release_policy(args.root)
         mode = resolve_mode(policy['distribution_mode'], args.dry_run)
+        channel = release_channel(policy, args.dry_run)
+        if channel == 'stable' and SEMVER.fullmatch(version)[4] is not None:
+            raise ValueError('The stable channel requires a version without a prerelease suffix')
         if args.command == 'check':
             fields = {'version': version, 'commit': commit, 'dry_run': args.dry_run,
-                      'distribution_mode': mode, 'signing_mode': 'developer-id' if mode == 'signed' else 'ad-hoc',
+                      'distribution_mode': mode, 'release_channel': channel,
+                      'signing_mode': 'developer-id' if mode == 'signed' else 'ad-hoc',
                       'matrix': {'include': [{'os': 'macos-latest', 'platform': 'macos-arm64', 'target': 'aarch64-apple-darwin', 'config': 'macos'}]}}
             print(json.dumps(fields))
             if os.environ.get('GITHUB_OUTPUT'):
@@ -374,7 +405,7 @@ def main():
         elif args.command == 'prepare':
             if args.output is None or args.platform is None:
                 parser.error('prepare requires --output and --platform')
-            prepare(args.root, args.output, version, commit, args.platform, args.dry_run)
+            prepare(args.root, args.output, version, commit, args.platform, args.dry_run, args.local_candidate)
         elif args.command == 'credentials':
             if mode != 'signed':
                 raise ValueError('Experimental mode does not use signing credentials')

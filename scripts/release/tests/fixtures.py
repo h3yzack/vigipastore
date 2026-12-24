@@ -13,10 +13,10 @@ release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
 
-def policy(root, mode='experimental'):
+def policy(root, mode='experimental', channel='experimental'):
     folder = root / 'desktop/release'
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'policy.json').write_text(json.dumps({'schema': 1, 'distribution_mode': mode, 'platforms': ['macos-arm64']}), encoding='utf-8')
+    (folder / 'policy.json').write_text(json.dumps({'schema': 1, 'distribution_mode': mode, 'release_channel': channel, 'platforms': ['macos-arm64']}), encoding='utf-8')
     (root / 'core').mkdir(exist_ok=True)
     (root / 'core/creation-profile.json').write_text(json.dumps({'schema': 1, 'id': 'fixture-profile', 'algorithm': 'argon2id-v1.3', 'status': 'disabled', 'enabled_targets': [], 'params': {'memory_kib': 65536, 'iterations': 2, 'parallelism': 1}}), encoding='utf-8')
     (root / 'LICENSE').write_text('GPL fixture', encoding='utf-8')
@@ -37,13 +37,12 @@ def notices(path, license_bytes=b'GPL fixture'):
             archive.addfile(entry, io.BytesIO(content))
 
 
-def inputs(root, commit, dry_run=True, mode='experimental', signed=False, notarized=False):
+def inputs(root, commit, dry_run=True, mode='experimental', signed=False, notarized=False, channel='experimental'):
     folder = root / 'inputs/macos'; folder.mkdir(parents=True)
-    suffix = '-ad-hoc-dry-run' if dry_run else '-ad-hoc-experimental' if mode == 'experimental' else ''
-    name = 'VigiPastore-0.1.0-macos-arm64' + suffix + '.dmg'
+    name = release.installer_name('0.1.0', 'macos-arm64', dry_run, mode, channel)
     (folder / name).write_bytes(b'package fixture')
     notices(folder / 'licenses-macos-arm64.tar.gz', (root / 'LICENSE').read_bytes())
-    release.write_manifest(folder, '0.1.0', commit, 'macos-arm64', dry_run, [name, 'licenses-macos-arm64.tar.gz'], signed=signed, distribution_mode=mode, notarized=notarized)
+    release.write_manifest(folder, '0.1.0', commit, 'macos-arm64', dry_run, [name, 'licenses-macos-arm64.tar.gz'], signed=signed, distribution_mode=mode, notarized=notarized, channel=channel)
     return folder
 
 

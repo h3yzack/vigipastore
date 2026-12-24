@@ -1,19 +1,15 @@
 # Security policy
 
-VigiPastore is experimental. Use dummy credentials until the documented release
-security and recovery gates pass. No version currently carries a general-use
-security assurance or a promised support lifetime. Experimental vault creation is available on supported macOS and Android builds.
-The archived web application is for development reference. See the [legacy baseline](https://github.com/h3yzack/vigipastore/tree/baseline-pre-desktop).
+Use dummy credentials with development builds and unpublished release candidates.
+The release notes list supported systems, known limitations and compatibility
+information for public builds.
 
 ## Reporting vulnerabilities
 
-Do not put passwords, vault files, keys, private backups or exploit details into
-public issues. Use the repository's Security → Advisories → Report a vulnerability
-option if private vulnerability reporting is enabled. Its availability has not
-yet been verified. If that option is unavailable, open an issue requesting a
-private contact channel without describing the vulnerability; wait for a private
-channel before sending details. A verified private reporting route is a release
-readiness gate. Do not send sensitive reports to an unverified address.
+Report vulnerabilities through [GitHub's private reporting form](https://github.com/h3yzack/vigipastore/security/advisories/new).
+Keep passwords, vault files, keys, private backups and vulnerability details out
+of public issues. If the form is unavailable, open an issue requesting a private
+contact channel and wait for a reply before sending details.
 
 Include the affected version/commit and platform, impact and minimal reproduction
 using dummy data. Maintainers will assess reports and coordinate fixes; there is

@@ -1,41 +1,33 @@
 # Desktop releases
 
-The release pipeline prepares artifacts for review. It never publishes a release.
-The first planned prerelease is `v0.1.0-alpha.1`; no tag is created by the pipeline.
-Current application versions are `0.1.0` and must be changed together before that
-prerelease tag is created. Standard macOS ARM64 builds enable experimental vault creation using the measured source policy; other release targets keep it disabled.
+GitHub Actions builds release artifacts for maintainer review. A matching version
+tag creates an unpublished GitHub draft. Publication is a separate maintainer
+action after testing the downloaded draft.
 
-## Current release scope
+## macOS v0.4.0
 
-`v0.1.0` is planned for macOS ARM64 only. Android and macOS–Android LAN sync follow; Windows distribution and native release testing are deferred to a later milestone. Existing Windows CI remains portability coverage. `desktop/release/policy.json` selects macOS ARM64 and experimental distribution. Windows packaging is excluded; its existing PR checks remain enabled.
+The release targets Apple silicon. The DMG declares macOS 14.0 as its build floor.
+Release notes record the versions verified with the final package. Windows and
+mobile downloads follow their own release plans.
 
-## Build modes
+`desktop/release/policy.json` selects the release channel independently of the
+distribution mode. The stable channel uses stable UI and release notes. The
+current distribution mode uses ad-hoc signing without Apple notarization.
+macOS may block the first launch, and managed Macs may prohibit opening the app.
+See [Apple’s guidance on downloaded apps](https://support.apple.com/en-us/102445).
 
-| Mode | Source | Signing | Destination |
-| --- | --- | --- | --- |
-| Manual dry run (default) | Selected Actions commit | Ad-hoc; no Apple credentials | Actions artifacts, retained 14 days |
-| Experimental tagged preparation | Exact matching `v<version>` tag contained in `main` | Ad-hoc; no Apple credentials | Unpublished experimental draft prerelease |
-| Future signed tagged preparation | Exact matching tag on `main`, with reviewed policy changed to `signed` | Developer ID and notarization required; verification failures stop the job | Unpublished experimental draft prerelease |
+| Build | Source | Destination |
+| --- | --- | --- |
+| Manual dry run | Selected Actions commit | Experimental artifact retained for 14 days |
+| Local candidate | Current working tree | Local test DMG with stable UI and a candidate marker |
+| Tagged stable preparation | Exact matching version tag contained in main | Unpublished stable draft |
+| Tagged experimental preparation, when selected by policy | Exact matching version tag contained in main | Unpublished prerelease draft |
 
-The committed policy chooses the non-dry distribution mode. There is no automatic
-fallback from signed to experimental mode. Dry runs always select ad-hoc packaging,
-including when the policy selects signed distribution. Signing credentials are
-available only to the signed build step.
-
-Both modes run interface and core tests, formatting/type/lint checks, native
-controller tests and the optimized release creation-policy regressions. Neither mode
-uses `development-vault-creation` to package the application. The common packaging
-configuration is an override; normal development and desktop CI remain unchanged.
-
-The package is a macOS ARM64 DMG with a minimum deployment target of 14.0.
-This is a configured build floor, not proof of operation on every 14.x system.
-Intel Macs, Windows and mobile downloads are excluded from this release.
-
-Ad-hoc signing verifies package integrity but provides no Apple-verified publisher
-identity. These artifacts are not notarized; downloaded applications may be blocked
-by Gatekeeper. They are for experimental evaluation with dummy credentials.
-Developer ID signing and notarization remain deferred. An experimental draft does
-not resolve the broader security, license or clean-install gates in issue #7.
+The package workflow runs release tooling, frontend, core and native desktop
+checks. The normal macOS vault-creation profile is bundled with the app. Local
+candidates and dry-run artifacts are for dummy-data testing. Switching to future
+Developer ID packaging requires verified signing and notarization and has no ad-hoc
+fallback.
 
 ## Dry run
 
@@ -43,10 +35,8 @@ After the workflow has been pushed, open Actions → Desktop release preparation
 Run workflow. Select the release branch and leave `dry_run` enabled. No signing
 secrets are required or used. Do not create a test version tag for a dry run.
 Download `release-review-<commit>` when macOS packaging and assembly succeed.
-Dry-run filenames include `ad-hoc-dry-run`; tagged experimental filenames include
-`ad-hoc-experimental`; macOS ad-hoc signing is not Developer
-ID signing or notarization. Do not bypass OS security warnings to install these
-artifacts as if they were verified public releases.
+Dry-run filenames include `ad-hoc-dry-run`. The release assets carry their
+signing and channel status in the artifact manifest.
 
 For local validation:
 
@@ -70,6 +60,14 @@ Notice output must be a new directory. Move prior generated output aside before
 repeating collection; the tool refuses to overwrite it. Generated metadata,
 resources and staging folders are ignored by Git.
 
+## Local stable candidate
+
+After collecting notices, use a fresh output directory and pass
+`--local-candidate` to the `prepare` step instead of `--dry-run`. Pass the
+generated configuration to the same Tauri build command. The candidate carries
+the stable UI and an explicit local-candidate marker. Tagged staging checks
+the exact tagged source and rejects the local-candidate identity.
+
 ## Tagged draft preparation
 
 1. Resolve the readiness gates below before scheduling public distribution.
@@ -92,6 +90,15 @@ resources and staging folders are ignored by Git.
 If a draft already exists, creation fails rather than replacing its assets.
 Inspect it and decide whether to remove the unpublished draft or use a new
 version. Do not silently rebuild published artifacts under the same version.
+
+## Homebrew tap
+
+The project tap's cask uses the versioned GitHub DMG and its SHA-256 from the
+published release. Declare Apple silicon and the verified macOS requirement.
+Test installation and replacement with a disposable vault, and verify that
+normal uninstall preserves the vault. Publish the cask after the GitHub asset
+is live and the downloaded asset matches the verified checksum. Homebrew installs
+the same app, with the same first-launch behavior.
 
 ## Signing credentials and protected environments
 
@@ -155,15 +162,13 @@ review before publication.
 
 | Gate | Current evidence / remaining work |
 | --- | --- |
-| PR/main checks | Implemented; PR #13 core and desktop matrix passed before merge. |
-| Release tooling | Unit and local packaging results are recorded in the release review; hosted dry run remains required. |
-| Production vault creation | Measured experimental macOS ARM64 policy: Argon2id v1.3, 256 MiB, five iterations, one lane (#18). Existing vault parameters remain unchanged; final committed-build and release validation remain required. |
-| macOS native workflows | Earlier local verification plus maintainer-reported checklist success; signed clean-installer and upgrade checks remain. |
-| Windows native workflows | Deferred to #14 and later Windows release work; not a macOS v0.1.0 gate. |
-| Signing/notarization | Deferred for experimental ad-hoc artifacts; required and unverified for future signed distribution. |
-| License/source | Matching source and notice collection configured; review missing texts and platform components. |
-| Vulnerability reporting | Follow SECURITY.md; private reporting availability needs verification. |
-| Security review | See release-security-review.md; do not recommend real-password use while gates remain open. |
+| Source and CI | Verify the tag, build checks and exact source archive in the release draft. |
+| Vault creation | Verify the measured macOS ARM64 creation profile on the packaged build. |
+| Installation and vault recovery | Download the exact draft DMG and verify launch, unlock, recovery and replacement on clean macOS profiles. |
+| Signing and first launch | Verify the ad-hoc signature and document actual Gatekeeper behavior. |
+| License/source | Review unresolved notices and any platform components distributed in the package. |
+| Vulnerability reporting | Verify the private reporting route in SECURITY.md. |
+| Security review | Resolve and retest release-blocking findings before publishing. |
 
 For each clean-system test, record OS/build, architecture, source commit, artifact
 hash, signature result and pass/fail. Cover install/launch, wrong-password
