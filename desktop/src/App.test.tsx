@@ -1919,60 +1919,93 @@ test("Password age discards a report that finishes after locking", async () => {
   expect(screen.queryByText("Prior vault title")).not.toBeInTheDocument();
 });
 
-test("Password Health opens a record by keyboard and rechecks after an edit", async () => {
-  let password = "dummy shared password";
-  call.mockImplementation(async (op) => {
-    if (op.kind === "status") return { ...status, locked: false };
-    if (op.kind === "list")
-      return reusedRecords.map((row) => ({ ...row, login: "" }));
-    if (op.kind === "password_reuse")
-      return password === "dummy shared password" ? [reusedRecords] : [];
-    if (op.kind === "read")
-      return {
-        ...reusedRecords[0],
-        createdAt: 1700000000000,
-        modifiedAt: 1700000000123,
-        login: "",
-        password,
-        notes: "",
-        tags: [],
-        website: "",
-      };
-    if (op.kind === "save") {
-      password = (op.record as { password: string }).password;
-      return op.id;
+const weakFindings = [
+  { ...reusedRecords[0], reasons: ["common", "very_short"] },
+];
+
+test.each(["reuse", "weak"] as const)(
+  "Password Health %s opens a record by keyboard and rechecks after an edit",
+  async (view) => {
+    let password = "dummy shared password";
+    call.mockImplementation(async (op) => {
+      if (op.kind === "status") return { ...status, locked: false };
+      if (op.kind === "list")
+        return reusedRecords.map((row) => ({ ...row, login: "" }));
+      if (op.kind === "password_reuse")
+        return view === "reuse" && password === "dummy shared password"
+          ? [reusedRecords]
+          : [];
+      if (op.kind === "weak_passwords")
+        return password === "dummy shared password" ? weakFindings : [];
+      if (op.kind === "read")
+        return {
+          ...reusedRecords[0],
+          createdAt: 1700000000000,
+          modifiedAt: 1700000000123,
+          login: "",
+          password,
+          notes: "",
+          tags: [],
+          website: "",
+        };
+      if (op.kind === "save") {
+        password = (op.record as { password: string }).password;
+        return op.id;
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Password Health" }),
+    );
+    if (view === "weak") {
+      await user.click(screen.getByRole("button", { name: "Weak passwords" }));
+      expect(await screen.findByText("Common password")).toBeVisible();
+      expect(screen.getByText("Very short password")).toBeVisible();
+    } else {
+      expect(
+        await screen.findByText("2 records share 1 password."),
+      ).toBeVisible();
     }
-    return null;
-  });
+    expect(screen.queryByText("dummy shared password")).not.toBeInTheDocument();
+    screen.getByRole("button", { name: "Open Personal email" }).focus();
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByRole("heading", { name: "Personal email" }),
+    ).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Edit record" }));
+    await user.clear(screen.getByLabelText("Password"));
+    await user.type(screen.getByLabelText("Password"), "dummy replacement");
+    await user.click(screen.getByRole("button", { name: "Save record" }));
+    await screen.findByText("Record saved.");
 
-  const user = userEvent.setup();
-  render(<App />);
-  await user.click(
-    await screen.findByRole("button", { name: "Password Health" }),
-  );
-  expect(await screen.findByText("2 records share 1 password.")).toBeVisible();
-  expect(screen.queryByText("dummy shared password")).not.toBeInTheDocument();
-  screen.getByRole("button", { name: "Open Personal email" }).focus();
-  await user.keyboard("{Enter}");
-  expect(
-    await screen.findByRole("heading", { name: "Personal email" }),
-  ).toHaveFocus();
-  await user.click(screen.getByRole("button", { name: "Edit record" }));
-  await user.clear(screen.getByLabelText("Password"));
-  await user.type(screen.getByLabelText("Password"), "dummy replacement");
-  await user.click(screen.getByRole("button", { name: "Save record" }));
-  await screen.findByText("Record saved.");
+    await user.click(screen.getByRole("button", { name: "Password Health" }));
+    if (view === "weak")
+      await user.click(screen.getByRole("button", { name: "Weak passwords" }));
+    expect(
+      await screen.findByText(
+        view === "weak"
+          ? "No passwords flagged by these checks."
+          : "No reused passwords found.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Open Personal email" }),
+    ).not.toBeInTheDocument();
+  },
+);
 
-  await user.click(screen.getByRole("button", { name: "Password Health" }));
-  expect(await screen.findByText("No reused passwords found.")).toBeVisible();
-  expect(
-    screen.queryByRole("button", { name: "Open Personal email" }),
-  ).not.toBeInTheDocument();
-});
-
-test.each(["lock", "switch"] as const)(
-  "Password Health discards a late result after a vault %s",
-  async (transition) => {
+test.each([
+  ["reuse", "lock"],
+  ["reuse", "switch"],
+  ["weak", "lock"],
+  ["weak", "switch"],
+] as const)(
+  "Password Health %s discards a late result after a vault %s",
+  async (view, transition) => {
+    const scan = view === "weak" ? "weak_passwords" : "password_reuse";
     let lock: () => void = () => {};
     vi.mocked(onLocked).mockImplementation(async (callback) => {
       lock = callback;
@@ -1995,11 +2028,12 @@ test.each(["lock", "switch"] as const)(
           vaults,
         };
       if (op.kind === "list") return [];
-      if (op.kind === "password_reuse" && active === "personal")
+      if (op.kind === scan && active === "personal")
         return new Promise((resolve) => {
           resolveScan = resolve;
         });
-      if (op.kind === "password_reuse") return [];
+      if (op.kind === "password_reuse" || op.kind === "weak_passwords")
+        return [];
       if (op.kind === "switch_vault") active = String(op.id);
       return null;
     });
@@ -2009,8 +2043,14 @@ test.each(["lock", "switch"] as const)(
     await user.click(
       await screen.findByRole("button", { name: "Password Health" }),
     );
+    if (view === "weak")
+      await user.click(screen.getByRole("button", { name: "Weak passwords" }));
     expect(
-      await screen.findByText("Checking for reused passwords…"),
+      await screen.findByText(
+        view === "weak"
+          ? "Checking saved passwords…"
+          : "Checking for reused passwords…",
+      ),
     ).toBeVisible();
     if (transition === "lock") {
       locked = true;
@@ -2028,41 +2068,70 @@ test.each(["lock", "switch"] as const)(
         name: "Switch vault. Current vault Work vault",
       });
       await user.click(screen.getByRole("button", { name: "Password Health" }));
-      await screen.findByText("No reused passwords found.");
+      if (view === "weak")
+        await user.click(
+          screen.getByRole("button", { name: "Weak passwords" }),
+        );
+      await screen.findByText(
+        view === "weak"
+          ? "No passwords flagged by these checks."
+          : "No reused passwords found.",
+      );
     }
-    await act(async () => resolveScan([reusedRecords]));
+    await act(async () =>
+      resolveScan(
+        view === "weak"
+          ? [{ ...reusedRecords[0], reasons: ["common"] }]
+          : [reusedRecords],
+      ),
+    );
     expect(screen.queryByText("Personal email")).not.toBeInTheDocument();
   },
 );
 
-test("Password Health recovers from a scan error and refreshes after sync", async () => {
-  let sync: () => void = () => {};
-  vi.mocked(onVaultSynced).mockImplementation(async (callback) => {
-    sync = callback;
-    return () => {};
-  });
-  const scan = vi
-    .fn()
-    .mockRejectedValueOnce("Busy")
-    .mockResolvedValueOnce([reusedRecords])
-    .mockResolvedValueOnce([]);
-  call.mockImplementation(async ({ kind }) => {
-    if (kind === "status") return { ...status, locked: false };
-    if (kind === "list") return [];
-    if (kind === "password_reuse") return scan();
-    return null;
-  });
-  const user = userEvent.setup();
-  render(<App />);
-  await user.click(
-    await screen.findByRole("button", { name: "Password Health" }),
-  );
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Couldn’t check for reused passwords.",
-  );
-  await user.click(screen.getByRole("button", { name: "Try again" }));
-  await screen.findByRole("button", { name: "Open Personal email" });
-  act(sync);
-  expect(await screen.findByText("No reused passwords found.")).toBeVisible();
-  expect(scan).toHaveBeenCalledTimes(3);
-});
+test.each(["reuse", "weak"] as const)(
+  "Password Health %s recovers from a scan error and refreshes after sync",
+  async (view) => {
+    const weak = view === "weak";
+    let sync: () => void = () => {};
+    vi.mocked(onVaultSynced).mockImplementation(async (callback) => {
+      sync = callback;
+      return () => {};
+    });
+    const scan = vi
+      .fn()
+      .mockRejectedValueOnce("Busy")
+      .mockResolvedValueOnce(weak ? weakFindings : [reusedRecords])
+      .mockResolvedValueOnce([]);
+    call.mockImplementation(async ({ kind }) => {
+      if (kind === "status") return { ...status, locked: false };
+      if (kind === "list") return [];
+      if (kind === (weak ? "weak_passwords" : "password_reuse")) return scan();
+      if (kind === "password_reuse") return [];
+      return null;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Password Health" }),
+    );
+    if (weak)
+      await user.click(screen.getByRole("button", { name: "Weak passwords" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      weak
+        ? "Couldn’t check saved passwords."
+        : "Couldn’t check for reused passwords.",
+    );
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("button", { name: "Open Personal email" });
+    act(sync);
+    expect(
+      await screen.findByText(
+        weak
+          ? "No passwords flagged by these checks."
+          : "No reused passwords found.",
+      ),
+    ).toBeVisible();
+    expect(scan).toHaveBeenCalledTimes(3);
+  },
+);

@@ -193,6 +193,7 @@ pub(crate) enum Operation {
     ListTags {},
     PasswordReuse {},
     PasswordAge {},
+    WeakPasswords {},
     Read {
         id: String,
     },
@@ -997,6 +998,28 @@ impl Controller {
                                 "title":row.record.title,
                                 "passwordDate":saved_password_date(&row.record),
                             })
+                        })
+                        .collect(),
+                ))
+            }
+            Operation::WeakPasswords {} => {
+                use vigipastore_core::WeakPasswordReason;
+
+                let vault = data.vault.as_ref().ok_or("Locked")?;
+                let findings = vault.weak_password_findings().map_err(error)?;
+                Ok(Value::Array(
+                    findings
+                        .into_iter()
+                        .map(|finding| {
+                            let reasons: Vec<_> = finding
+                                .reasons
+                                .into_iter()
+                                .map(|reason| match reason {
+                                    WeakPasswordReason::Common => "common",
+                                    WeakPasswordReason::VeryShort => "very_short",
+                                })
+                                .collect();
+                            json!({"id":hex(&finding.id),"title":finding.title,"reasons":reasons})
                         })
                         .collect(),
                 ))
@@ -2414,6 +2437,49 @@ mod workflow_tests {
         let after = c.apply(0, Operation::Read { id: record_id }, None).unwrap();
         assert_eq!(after["createdAt"], before["createdAt"]);
         assert!(after["modifiedAt"].as_u64().unwrap() >= before["modifiedAt"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn weak_password_report_returns_only_reasons_and_metadata_until_lock() {
+        let f = Fixture::new();
+        let mut source = f.source();
+        let mut entry = record();
+        entry.title = "Review this login".into();
+        entry.password = "123456".into();
+        let id = source.create_record(&entry).unwrap();
+        entry.title = "Blank password".into();
+        entry.password.clear();
+        source.create_record(&entry).unwrap();
+        drop(source);
+
+        let c = f.controller("source");
+        let epoch = c.gate.epoch();
+        let scan = || c.apply(epoch, op(json!({"kind":"weak_passwords"})), None);
+        assert_eq!(scan(), Err("Locked".into()));
+        c.apply(
+            epoch,
+            Operation::Unlock {
+                password: "test password".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scan().unwrap(),
+            json!([{"id":hex(&id),"title":"Review this login","reasons":["common","very_short"]}])
+        );
+        c.apply(
+            epoch,
+            op(json!({
+                "kind":"save","id":hex(&id),"record":{"title":"Review this login","login":"",
+                "password":"fixture replacement only","website":"","notes":"","tags":[]}
+            })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scan().unwrap(), json!([]));
+        c.lock();
+        assert_eq!(scan(), Err("Locked".into()));
     }
 
     #[test]

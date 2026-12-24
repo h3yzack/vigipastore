@@ -3,6 +3,7 @@ use crate::{
     storage::{self, Snapshot, Storage, TABLES},
     tracking::{self, LocalTracking, VerifiedHistory},
     Error, KdfParams, LockedVault, PasswordDate, Record, Result, UnlockedVault,
+    WeakPasswordFinding,
 };
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -456,6 +457,28 @@ impl Vault {
         });
         operation.check()?;
         Ok(groups)
+    }
+
+    /// Inspect the current unlocked vault and return only findings and record metadata.
+    pub fn weak_password_findings(&self) -> Result<Vec<WeakPasswordFinding>> {
+        let records = self.records()?;
+        let operation = self.storage.operation()?;
+        let mut findings = Vec::new();
+        for row in records {
+            operation.check()?;
+            let reasons: Vec<_> = crate::password_health::reasons(&row.record.password).collect();
+            if !reasons.is_empty() {
+                findings.push(WeakPasswordFinding {
+                    id: row.id,
+                    title: row.record.title.clone(),
+                    reasons,
+                });
+            }
+        }
+        findings
+            .sort_unstable_by(|left, right| (&left.title, left.id).cmp(&(&right.title, right.id)));
+        operation.check()?;
+        Ok(findings)
     }
 
     pub fn record(&self, id: [u8; 16]) -> Result<StoredRecord> {

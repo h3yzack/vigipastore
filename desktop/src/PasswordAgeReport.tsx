@@ -33,7 +33,7 @@ export default function PasswordAgeReport({
   const unknown = rows.filter((row) => !row.passwordDate).sort(byTitle);
 
   const entries = (records: AgeEntry[]) => (
-    <ul className="password-age-rows">
+    <ul className="password-report-rows">
       {records.map((row) => (
         <li key={row.id}>
           <button
